@@ -9,7 +9,9 @@
 #                 pseudo-terminal - the logger (link/check_fastlog.py, 2 min)
 #                 and the web app's own serial code (link/check_page.js,
 #                 4 min) and its flashing, with the real esptool-js against
-#                 an emulated chip (link/check_page_flash.js, 90 s); the two
+#                 an emulated chip (link/check_page_flash.js, 90 s), and the web
+#                 app against lines a Meshtastic sender can cause
+#                 (link/check_page_inject.js, node or gjs); the two
 #                 web app tests need node 18+ and are skipped with a notice
 #                 without it, the second also without the esptool-js bundle
 #   make esptool-js    fetches that bundle (esptool-js 0.5.4, the version the
@@ -128,6 +130,9 @@ check: all
 	./test_wifi_sup
 	./test_pkc
 	./test_dm
+	@if command -v node >/dev/null 2>&1; then node link/check_page_inject.js; \
+	 elif command -v gjs >/dev/null 2>&1; then gjs link/check_page_inject.js; \
+	 else echo "SKIPPED: link/check_page_inject.js (the web app against lines a Meshtastic sender can cause) - neither node nor gjs is installed"; fi
 	$(PYTHON) link/check_fastlog.py
 	@if command -v node >/dev/null 2>&1; then node link/check_page_flash.js && node link/check_page.js; \
 	 else echo "SKIPPED: link/check_page_flash.js and link/check_page.js (the web app's own code) - node 18 or later is not installed"; fi
@@ -145,6 +150,9 @@ check-quick: all
 	./test_wifi_sup
 	./test_pkc
 	./test_dm
+	@if command -v node >/dev/null 2>&1; then node link/check_page_inject.js; \
+	 elif command -v gjs >/dev/null 2>&1; then gjs link/check_page_inject.js; \
+	 else echo "SKIPPED: link/check_page_inject.js (the web app against lines a Meshtastic sender can cause) - neither node nor gjs is installed"; fi
 	@if command -v node >/dev/null 2>&1; then ONLY=1,2,3,4,5,6,10,11 node link/check_page_flash.js; \
 	 else echo "SKIPPED: link/check_page_flash.js (the web app's flashing code) - node 18 or later is not installed"; fi
 
