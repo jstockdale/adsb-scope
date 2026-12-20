@@ -29,7 +29,7 @@ CC     ?= gcc
 PYTHON ?= python3
 CFLAGS := -std=gnu17 -O2 -Wall
 LDLIBS := -lm
-BINS   := host_mode_s host_mode_s_plain host_mode_s_df18off host_mode_s_baseline test_fix_c test_batch test_ring sim_gain test_fmt test_link test_wifi_sup sim_device
+BINS   := host_mode_s host_mode_s_plain host_mode_s_df18off host_mode_s_baseline test_fix_c test_batch test_ring sim_gain test_fmt test_link test_wifi_sup test_pkc test_dm sim_device
 
 all: $(BINS)
 
@@ -76,6 +76,36 @@ test_link: link/test_link.c $(APP)/console_link.c $(APP)/console_link.h
 test_wifi_sup: wifi/test_wifi_sup.c $(APP)/wifi_sup.c $(APP)/wifi_sup.h
 	$(CC) $(CFLAGS) -Wextra -I$(APP) -o $@ wifi/test_wifi_sup.c $(APP)/wifi_sup.c
 
+# The encryption of Meshtastic direct messages (meshtastic_pkc.c) against
+# answers from another implementation; meshy/pkc_vectors.h is committed.
+test_pkc: meshy/test_pkc.c meshy/pkc_port_host.c meshy/pkc_vectors.h $(APP)/meshtastic_pkc.c $(APP)/meshtastic_pkc.h
+	$(CC) $(CFLAGS) -Wextra -I$(APP) -o $@ meshy/test_pkc.c meshy/pkc_port_host.c $(APP)/meshtastic_pkc.c
+
+# Whole direct-message frames through meshtastic_dm.h, the code the radio
+# task calls (C++, like the rest of the Meshtastic headers).
+CXX ?= g++
+test_dm: meshy/test_dm.cpp meshy/pkc_port_host.c meshy/pkc_vectors.h $(APP)/meshtastic_dm.h $(APP)/meshtastic_pkc.c $(APP)/meshtastic_pkc.h $(APP)/meshtastic_pb.h $(APP)/meshtastic_packet.h
+	$(CC) $(CFLAGS) -I$(APP) -c -o meshy/pkc.o $(APP)/meshtastic_pkc.c
+	$(CC) $(CFLAGS) -I$(APP) -c -o meshy/pkc_port_host.o meshy/pkc_port_host.c
+	$(CXX) -std=gnu++17 -O2 -Wall -Wextra -I$(APP) -Imeshy -o $@ meshy/test_dm.cpp meshy/pkc.o meshy/pkc_port_host.o
+	rm -f meshy/pkc.o meshy/pkc_port_host.o
+
+# The same PKC checks as RV32 code, built with the firmware's compiler and run
+# under an emulator (optional, not part of check): needs ESP-IDF's
+# riscv32-esp-elf-gcc on the PATH and qemu-riscv32 (package qemu-user).
+pkc-rv32:
+	@command -v riscv32-esp-elf-gcc >/dev/null 2>&1 || { echo "pkc-rv32 needs riscv32-esp-elf-gcc: source ESP-IDF's export.sh first"; exit 1; }
+	@command -v qemu-riscv32 >/dev/null 2>&1 || { echo "pkc-rv32 needs qemu-riscv32: sudo apt install qemu-user"; exit 1; }
+	riscv32-esp-elf-gcc -march=rv32imac_zicsr_zifencei -mabi=ilp32 -O2 -std=gnu17 -Wall -ffreestanding -nostartfiles -static -mno-relax -Wl,--no-relax -I$(APP) -Imeshy -o /tmp/pkc_rv32 meshy/pkc_rv32.c meshy/pkc_port_host.c $(APP)/meshtastic_pkc.c -lc -lgcc
+	qemu-riscv32 /tmp/pkc_rv32
+
+# Regenerate meshy/pkc_vectors.h (needs the Python 'cryptography' package;
+# the output is reproducible, so this should change nothing).
+pkc-vectors:
+	@$(PYTHON) -c "import cryptography" 2>/dev/null || { echo "pkc-vectors needs the 'cryptography' package: $(PYTHON) -m pip install cryptography"; exit 1; }
+	$(PYTHON) meshy/gen_pkc_vectors.py > meshy/pkc_vectors.h.new
+	mv meshy/pkc_vectors.h.new meshy/pkc_vectors.h
+
 sim_device: link/sim_device.c $(APP)/console_link.c $(APP)/console_link.h
 	$(CC) $(CFLAGS) -Wextra -I$(APP) -o $@ link/sim_device.c $(APP)/console_link.c
 
@@ -96,6 +126,8 @@ check: all
 	./test_fmt
 	./test_link
 	./test_wifi_sup
+	./test_pkc
+	./test_dm
 	$(PYTHON) link/check_fastlog.py
 	@if command -v node >/dev/null 2>&1; then node link/check_page_flash.js && node link/check_page.js; \
 	 else echo "SKIPPED: link/check_page_flash.js and link/check_page.js (the web app's own code) - node 18 or later is not installed"; fi
@@ -111,6 +143,8 @@ check-quick: all
 	./test_fmt
 	./test_link
 	./test_wifi_sup
+	./test_pkc
+	./test_dm
 	@if command -v node >/dev/null 2>&1; then ONLY=1,2,3,4,5,6,10,11 node link/check_page_flash.js; \
 	 else echo "SKIPPED: link/check_page_flash.js (the web app's flashing code) - node 18 or later is not installed"; fi
 
@@ -147,4 +181,4 @@ page-profile:
 clean:
 	rm -f $(BINS) old_batch_size *.so
 
-.PHONY: all check check-quick bench clean esptool-js page-deps page-profile
+.PHONY: all check check-quick bench clean esptool-js page-deps page-profile pkc-vectors pkc-rv32

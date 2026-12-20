@@ -26,3 +26,5 @@ harness/old_batch_size
 harness/*.so
 harness/results/work/
 harness/.cache/
+harness/test_pkc
+harness/test_dm
