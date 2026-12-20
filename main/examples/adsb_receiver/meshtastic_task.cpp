@@ -18,6 +18,7 @@
 
 #include <stdio.h>
 #include <string.h>
+#include <strings.h>
 #include <math.h>
 #include <time.h>
 #include <errno.h>
@@ -49,6 +50,8 @@ extern "C" bool sd_is_mounted(void);
 // Meshtastic protocol library
 #define MESH_CRYPTO_USE_MBEDTLS 1
 #include "meshtastic.h"
+#include "meshtastic_dm.h"
+#include "esp_random.h"
 
 static const char *TAG = "MESHY";
 
@@ -84,8 +87,18 @@ static SemaphoreHandle_t s_spi_mutex = nullptr;
 typedef struct {
     uint32_t to;
     uint8_t  channel_idx;
+    bool     pkc;                      // direct message, encrypted for `to` alone
     char     text[MESHY_MAX_TEXT];
 } tx_request_t;
+
+// Direct messages sent and not yet answered: the addressee's acknowledgement
+// (a Routing packet naming the id) is matched against these.
+#define MESHY_DM_SENT 6
+static struct { bool used; uint32_t id, to, sent_ms; } s_dm_sent[MESHY_DM_SENT];
+static portMUX_TYPE s_dm_mux = portMUX_INITIALIZER_UNLOCKED;   // TX task files, RX task matches
+
+static int  s_pkc_selftest = -1;       // mpkc_selftest() at start: 0 passed
+static bool s_pkc_key_ok   = false;    // stored public key belongs to the private key
 
 // ─── Node Table ─────────────────────────────────────────────────────────────
 
@@ -461,9 +474,12 @@ static void update_node_from_packet(const MeshRxResult *result) {
 
 // ─── PKI DM Decryption Fallback ─────────────────────────────────────────────
 //
-// Called when channel-based decryption fails. Checks if the packet is
-// addressed to us, looks up the sender's public key, and attempts
-// XChaCha20-Poly1305 decryption with the X25519 shared secret.
+// Called when channel-based decryption fails. A Meshtastic direct message
+// has channel hash 0, is addressed to one node, and is encrypted for that
+// node alone (meshtastic_pkc.h: X25519, SHA-256, AES-256-CCM).
+//
+// Until coh8 this tried XChaCha20-Poly1305 with a 16-byte tag, which is not
+// what Meshtastic sends, so no real direct message could ever be opened.
 
 static bool try_pki_decrypt(const uint8_t *raw, size_t raw_len,
                              float rssi, float snr,
@@ -481,8 +497,7 @@ static bool try_pki_decrypt(const uint8_t *raw, size_t raw_len,
     result->packet.snr  = snr;
 
     // Only attempt PKI for packets addressed specifically to us (not broadcast)
-    if (result->packet.to != s_session.node_num) return false;
-    if (result->packet.to == MESH_ADDR_BROADCAST) return false;
+    if (!meshIsDmFor(&result->packet, s_session.node_num)) return false;
 
     // Look up sender's public key from node table
     uint8_t sender_pubkey[32];
@@ -499,25 +514,30 @@ static bool try_pki_decrypt(const uint8_t *raw, size_t raw_len,
     xSemaphoreGive(s_node_mutex);
 
     if (!found_key) {
-        ESP_LOGD(TAG, "PKI: no public key for !%08lx", (unsigned long)result->packet.from);
+        MESHY_LOGI("PKI: direct message id:%08lx from !%08lx cannot be opened - no public key for that node yet (it arrives with its NodeInfo)",
+                   (unsigned long)result->packet.id, (unsigned long)result->packet.from);
         return false;
     }
 
-    // Attempt XChaCha20-Poly1305 decryption
-    uint8_t plaintext[240];
-    size_t  plain_len = 0;
-
-    if (!meshDecryptPki(our_priv, sender_pubkey, result->packet.from, result->packet.id,
-                         result->packet.payload, result->packet.payload_len,
-                         plaintext, &plain_len)) {
-        ESP_LOGD(TAG, "PKI: decrypt failed for !%08lx id=%lu",
-                 (unsigned long)result->packet.from, (unsigned long)result->packet.id);
-        return false;
+    // The key for this sender: one X25519 (tens of milliseconds), kept for
+    // the next packet from the same node. Only the RX task comes here.
+    static uint8_t rx_peer[32], rx_mine[32], rx_key[32];
+    static bool    rx_key_valid = false;
+    if (!rx_key_valid || memcmp(rx_peer, sender_pubkey, 32) != 0 || memcmp(rx_mine, our_priv, 32) != 0) {
+        rx_key_valid = false;
+        if (mpkc_derive_key(our_priv, sender_pubkey, rx_key) != 0) {
+            MESHY_LOGI("PKI: the public key held for !%08lx cannot be used", (unsigned long)result->packet.from);
+            return false;
+        }
+        memcpy(rx_peer, sender_pubkey, 32);
+        memcpy(rx_mine, our_priv, 32);             // a key pair reset in Settings must not leave a stale key here
+        rx_key_valid = true;
     }
 
-    // Decode Data protobuf envelope
-    if (!meshDecodeData(plaintext, plain_len, &result->data)) {
-        ESP_LOGD(TAG, "PKI: Data decode failed after decrypt");
+    if (!meshOpenDm(&result->packet, rx_key, &result->data)) {
+        // Not an error by itself: the sender may hold an old key of ours, or we an old one of theirs.
+        MESHY_LOGI("PKI: packet id:%08lx from !%08lx is for this node but does not open with the key held for that node",
+                   (unsigned long)result->packet.id, (unsigned long)result->packet.from);
         return false;
     }
 
@@ -527,7 +547,7 @@ static bool try_pki_decrypt(const uint8_t *raw, size_t raw_len,
     result->packet.channel_index = -1;
 
     ESP_LOGI(TAG, "PKI DM decrypted from !%08lx (port=%d, %zu bytes)",
-             (unsigned long)result->packet.from, result->data.portnum, plain_len);
+             (unsigned long)result->packet.from, result->data.portnum, result->data.payload_len);
 
     return true;
 }
@@ -783,8 +803,101 @@ static void meshy_log_undecoded(const uint8_t *raw, size_t len, float rssi, floa
     }
 }
 
+// ─── Direct messages: what became of the ones we sent ───────────────────────
+
+static const char *meshy_routing_error_name(uint32_t e) {
+    switch (e) {                       // meshtastic.Routing.Error
+        case 0:  return "none";
+        case 1:  return "no route";
+        case 2:  return "got a NAK";
+        case 3:  return "timeout";
+        case 4:  return "no interface";
+        case 5:  return "gave up after retransmitting";
+        case 6:  return "no channel - the other node could not decrypt it";
+        case 7:  return "too large";
+        case 8:  return "no response";
+        case 9:  return "duty cycle limit";
+        case 32: return "bad request";
+        case 33: return "not authorized";
+        case 34: return "PKI failed";
+        case 35: return "the other node does not have this node's public key yet (it comes with our NodeInfo)";
+        case 38: return "rate limit exceeded";
+        case 39: return "PKI send failed: public key";
+        default: return "?";
+    }
+}
+
+// A Routing packet addressed to us that names one of our direct messages.
+static void meshy_dm_note_routing(const MeshRxResult *r) {
+    if (r->data.portnum != PORT_ROUTING || r->packet.to != s_session.node_num) return;
+    if (r->data.request_id == 0) return;
+
+    uint32_t to = 0, sent_ms = 0;
+    bool found = false;
+    taskENTER_CRITICAL(&s_dm_mux);
+    for (int i = 0; i < MESHY_DM_SENT; i++) {
+        if (s_dm_sent[i].used && s_dm_sent[i].id == r->data.request_id) {
+            to = s_dm_sent[i].to; sent_ms = s_dm_sent[i].sent_ms;
+            // Keep the entry when the answer is from a relay: the addressee's may still come.
+            if (r->packet.from == to) s_dm_sent[i].used = false;
+            found = true;
+            break;
+        }
+    }
+    taskEXIT_CRITICAL(&s_dm_mux);
+    if (!found) return;
+
+    uint32_t reason = meshRoutingError(r->data.payload, r->data.payload_len);
+
+    uint32_t took = esp_log_timestamp() - sent_ms;
+    if (reason == 0 && r->packet.from == to) {
+        MESHY_LOGI("[DM] id:%08lx delivered to !%08lx (acknowledged after %lu ms)",
+                   (unsigned long)r->data.request_id, (unsigned long)to, (unsigned long)took);
+    } else if (reason == 0) {
+        MESHY_LOGI("[DM] id:%08lx acknowledged by !%08lx, which is not the addressee !%08lx",
+                   (unsigned long)r->data.request_id, (unsigned long)r->packet.from, (unsigned long)to);
+    } else {
+        MESHY_LOGI("[DM] id:%08lx to !%08lx NOT delivered - !%08lx answered error %lu: %s",
+                   (unsigned long)r->data.request_id, (unsigned long)to, (unsigned long)r->packet.from,
+                   (unsigned long)reason, meshy_routing_error_name(reason));
+    }
+}
+
+extern "C" int meshy_pkc_status(bool *key_ok, uint8_t public_key[32]) {
+    if (key_ok) *key_ok = s_pkc_key_ok;
+    const uint8_t *pub = meshy_pki_public_key();
+    if (public_key) { if (pub) memcpy(public_key, pub, 32); else memset(public_key, 0, 32); }
+    return s_pkc_selftest;
+}
+
+// Direct-message encryption, checked once the radio's own task runs (this
+// needs about 1.6 KB of stack, more than the task that calls meshy_start()
+// may have): known answers through this build's own AES and SHA, once per
+// boot, and whether the stored public key is the one that belongs to the
+// private key - other nodes encrypt to what our NodeInfo tells them.
+static void meshy_pkc_check(void) {
+    if (s_pkc_selftest != 0) {
+        uint32_t t0 = esp_log_timestamp();
+        s_pkc_selftest = mpkc_selftest();
+        if (s_pkc_selftest == 0) MESHY_LOGI("PKC self-test passed (%lu ms)", (unsigned long)(esp_log_timestamp() - t0));
+        else ESP_LOGE(TAG, "PKC self-test FAILED at step %d - direct messages will not work", s_pkc_selftest);
+    }
+    const uint8_t *priv = meshy_pki_private_key();
+    const uint8_t *pub  = meshy_pki_public_key();
+    uint8_t derived[32];
+    s_pkc_key_ok = false;
+    if (priv && pub) {
+        mpkc_public_key(derived, priv);
+        s_pkc_key_ok = memcmp(derived, pub, 32) == 0;
+        if (s_pkc_key_ok) MESHY_LOGI("PKC key pair consistent");
+        else ESP_LOGE(TAG, "PKC: the stored public key does not belong to the private key - "
+                           "other nodes cannot reach this one with direct messages (reset the PKI key pair in Settings)");
+    }
+}
+
 static void meshy_rx_task(void *arg) {
     ESP_LOGI(TAG, "RX task started");
+    meshy_pkc_check();
 
     while (s_running) {
         // Poll DIO1 through XL9535 GPIO expander (I2C — no mutex needed)
@@ -869,6 +982,7 @@ static void meshy_rx_task(void *arg) {
 
                 // Update node table
                 update_node_from_packet(&result);
+                meshy_dm_note_routing(&result);
 
                 // Build message for UI
                 static meshy_msg_t msg;
@@ -1110,9 +1224,55 @@ static void meshy_tx_task(void *arg) {
                      (int)strlen(req.text), g_settings.meshy_hop_limit, ok_to_mqtt);
 
             static uint8_t frame[256];
-            size_t frame_len = s_session.buildTextTx(
-                req.channel_idx, req.to, req.text, false, ok_to_mqtt, frame,
-                g_settings.meshy_hop_limit);
+            size_t frame_len = 0;
+            if (req.pkc) {
+                // Direct message: a Data protobuf, encrypted for the addressee alone.
+                uint8_t dest_pub[32];
+                bool have_key = false;
+                xSemaphoreTake(s_node_mutex, portMAX_DELAY);
+                for (int i = 0; i < s_node_count; i++) {
+                    if (s_nodes[i].node_num == req.to && s_nodes[i].public_key_len == 32) {
+                        memcpy(dest_pub, s_nodes[i].public_key, 32);
+                        have_key = true;
+                        break;
+                    }
+                }
+                xSemaphoreGive(s_node_mutex);
+                const uint8_t *our_priv = meshy_pki_private_key();
+
+                uint8_t key[32], extra[4];
+                if (!have_key || !our_priv) {
+                    MESHY_LOGI("[DM] not sent: no public key for !%08lx any more", (unsigned long)req.to);
+                } else if (mpkc_derive_key(our_priv, dest_pub, key) != 0) {
+                    MESHY_LOGI("[DM] not sent: the public key held for !%08lx cannot be used", (unsigned long)req.to);
+                } else {
+                    uint32_t pkt_id = s_session.id_gen.next();
+                    s_session.last_tx_id = pkt_id;
+                    esp_fill_random(extra, sizeof(extra));
+                    frame_len = meshBuildDmFrame(frame, req.to, s_session.node_num, pkt_id,
+                                                 g_settings.meshy_hop_limit, key, extra,
+                                                 PORT_TEXT_MESSAGE,
+                                                 (const uint8_t *)req.text, strlen(req.text), ok_to_mqtt);
+                    memset(key, 0, sizeof(key));
+                    if (frame_len) {
+                        taskENTER_CRITICAL(&s_dm_mux);
+                        int slot = 0;                       // a free slot, else the oldest
+                        for (int i = 0; i < MESHY_DM_SENT; i++) {
+                            if (!s_dm_sent[i].used) { slot = i; break; }
+                            if ((int32_t)(s_dm_sent[i].sent_ms - s_dm_sent[slot].sent_ms) < 0) slot = i;
+                        }
+                        s_dm_sent[slot].used = true; s_dm_sent[slot].id = pkt_id;
+                        s_dm_sent[slot].to = req.to; s_dm_sent[slot].sent_ms = esp_log_timestamp();
+                        taskEXIT_CRITICAL(&s_dm_mux);
+                    } else {
+                        MESHY_LOGI("[DM] not sent: the text is too long for one packet");
+                    }
+                }
+            } else {
+                frame_len = s_session.buildTextTx(
+                    req.channel_idx, req.to, req.text, false, ok_to_mqtt, frame,
+                    g_settings.meshy_hop_limit);
+            }
 
             if (frame_len == 0) {
                 ESP_LOGE(TAG, "Failed to build TX frame");
@@ -1123,9 +1283,15 @@ static void meshy_tx_task(void *arg) {
 
             if (transmit_frame(frame, frame_len)) {
                 s_stats.tx_packets++;
-                MESHY_LOGI("[TX] !%08lx id:%08lx \"%s\"",
-                          (unsigned long)s_session.node_num,
-                          (unsigned long)s_session.last_tx_id, req.text);
+                if (req.pkc) {
+                    MESHY_LOGI("[TX:DM] to !%08lx id:%08lx \"%s\" (encrypted for that node; waiting for its acknowledgement)",
+                              (unsigned long)req.to,
+                              (unsigned long)s_session.last_tx_id, req.text);
+                } else {
+                    MESHY_LOGI("[TX] !%08lx id:%08lx \"%s\"",
+                              (unsigned long)s_session.node_num,
+                              (unsigned long)s_session.last_tx_id, req.text);
+                }
 
                 // Echo sent message into history so it appears on screen
                 if (s_msg_history) {
@@ -1139,6 +1305,8 @@ static void meshy_tx_task(void *arg) {
                     echo.text_len = strlen(req.text);
                     echo.rx_time_ms = esp_log_timestamp();
                     echo.rx_count = 1;
+                    echo.is_pki = req.pkc;
+                    if (req.pkc) echo.channel_idx = -1;
 
                     s_msg_history[s_msg_write_idx] = echo;
                     s_msg_write_idx = (s_msg_write_idx + 1) % MESHY_MSG_HISTORY;
@@ -1315,7 +1483,7 @@ extern "C" bool meshy_start(void) {
     // in internal RAM and copies to/from them — task stack location doesn't matter.
     // Using PSRAM stacks frees ~10KB of internal RAM for other allocations.
     xTaskCreateWithCaps(meshy_rx_task, "meshy_rx", 6144, NULL, 3, &s_rx_task_hdl, MALLOC_CAP_SPIRAM);
-    xTaskCreateWithCaps(meshy_tx_task, "meshy_tx", 4096, NULL, 2, &s_tx_task_hdl, MALLOC_CAP_SPIRAM);
+    xTaskCreateWithCaps(meshy_tx_task, "meshy_tx", 6144, NULL, 2, &s_tx_task_hdl, MALLOC_CAP_SPIRAM);   // 6144 since coh8: X25519 for direct messages (the stack is in PSRAM)
 
     MESHY_LOGI("Meshy started — listening on %.3f MHz", s_stats.freq_mhz);
     return true;
@@ -1354,22 +1522,63 @@ extern "C" bool meshy_send_text(const char *text) {
     tx_request_t req;
     req.to = MESH_ADDR_BROADCAST;
     req.channel_idx = 0;
+    req.pkc = false;
     strncpy(req.text, text, MESHY_MAX_TEXT - 1);
     req.text[MESHY_MAX_TEXT - 1] = '\0';
 
     return xQueueSend(s_tx_queue, &req, pdMS_TO_TICKS(100)) == pdTRUE;
 }
 
-extern "C" bool meshy_send_dm(uint32_t dest_node, const char *text) {
-    if (!s_running || !s_tx_queue) return false;
+extern "C" meshy_dm_result_t meshy_send_dm(uint32_t dest_node, const char *text) {
+    if (!s_running || !s_tx_queue || !s_node_mutex) return MESHY_DM_NOT_RUNNING;
+    if (!meshy_pki_private_key()) return MESHY_DM_NO_OWN_KEY;
+    if (strlen(text) > MESHY_DM_MAX_TEXT) return MESHY_DM_TOO_LONG;
+
+    bool known = false, has_key = false;
+    xSemaphoreTake(s_node_mutex, portMAX_DELAY);
+    for (int i = 0; i < s_node_count; i++) {
+        if (s_nodes[i].node_num == dest_node) {
+            known = true;
+            has_key = s_nodes[i].public_key_len == 32;
+            break;
+        }
+    }
+    xSemaphoreGive(s_node_mutex);
+    if (!known) return MESHY_DM_UNKNOWN_NODE;
+    if (!has_key) return MESHY_DM_NO_KEY;
 
     tx_request_t req;
+    memset(&req, 0, sizeof(req));
     req.to = dest_node;
     req.channel_idx = 0;
+    req.pkc = true;
     strncpy(req.text, text, MESHY_MAX_TEXT - 1);
-    req.text[MESHY_MAX_TEXT - 1] = '\0';
 
-    return xQueueSend(s_tx_queue, &req, pdMS_TO_TICKS(100)) == pdTRUE;
+    return xQueueSend(s_tx_queue, &req, pdMS_TO_TICKS(100)) == pdTRUE ? MESHY_DM_QUEUED : MESHY_DM_QUEUE_FULL;
+}
+
+extern "C" int meshy_find_node(const char *who, uint32_t *node_num) {
+    if (!who || !*who || !s_node_mutex) return 0;
+    const char *hex = who[0] == '!' ? who + 1 : who;
+    char *end = nullptr;
+    unsigned long v = strtoul(hex, &end, 16);
+    bool is_hex = strlen(hex) == 8 && end && *end == '\0';
+
+    int matches = 0;
+    xSemaphoreTake(s_node_mutex, portMAX_DELAY);
+    for (int i = 0; i < s_node_count; i++) {
+        if (is_hex && s_nodes[i].node_num == (uint32_t)v) { *node_num = s_nodes[i].node_num; matches = 1; break; }
+    }
+    if (!matches && who[0] != '!') {
+        for (int i = 0; i < s_node_count; i++) {
+            if (s_nodes[i].short_name[0] && strcasecmp(s_nodes[i].short_name, who) == 0) {
+                if (matches == 0) *node_num = s_nodes[i].node_num;
+                matches++;
+            }
+        }
+    }
+    xSemaphoreGive(s_node_mutex);
+    return matches > 1 ? 2 : matches;
 }
 
 extern "C" bool meshy_recv(meshy_msg_t *msg) {
@@ -1401,10 +1610,11 @@ extern "C" int meshy_format_nodes(char *buf, int bufsize) {
         uint32_t age_s = (esp_log_timestamp() - n->last_seen_ms) / 1000;
 
         pos += snprintf(buf + pos, bufsize - pos,
-            "!%08lX %-4s %-16s RSSI:%.0f %lus ago\n",
+            "!%08lX %-4s %-16s RSSI:%.0f %lus ago%s\n",
             (unsigned long)n->node_num, name,
             n->long_name[0] ? n->long_name : "",
-            n->last_rssi, (unsigned long)age_s);
+            n->last_rssi, (unsigned long)age_s,
+            n->public_key_len == 32 ? " [key]" : "");
     }
     xSemaphoreGive(s_node_mutex);
 

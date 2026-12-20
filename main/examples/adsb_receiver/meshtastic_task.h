@@ -131,9 +131,35 @@ void meshy_restart(void);
 bool meshy_send_text(const char *text);
 
 /**
- * Queue a direct text message to a specific node.
+ * Queue a direct message to one node, encrypted the way Meshtastic encrypts
+ * direct messages (meshtastic_pkc.h). Needs the node's public key, which
+ * arrives with its NodeInfo.
  */
-bool meshy_send_dm(uint32_t dest_node, const char *text);
+typedef enum {
+    MESHY_DM_QUEUED = 0,
+    MESHY_DM_NOT_RUNNING,     // the radio is off
+    MESHY_DM_UNKNOWN_NODE,    // never heard from that node
+    MESHY_DM_NO_KEY,          // heard, but no NodeInfo with a public key yet
+    MESHY_DM_NO_OWN_KEY,      // this device has no key pair
+    MESHY_DM_TOO_LONG,        // more than MESHY_DM_MAX_TEXT bytes
+    MESHY_DM_QUEUE_FULL,
+} meshy_dm_result_t;
+#define MESHY_DM_MAX_TEXT 220
+meshy_dm_result_t meshy_send_dm(uint32_t dest_node, const char *text);
+
+/**
+ * Find a node by "!1a2b3c4d", by the same without the "!", or by its short
+ * name (letter case ignored). Returns 1 when exactly one node matches, 0
+ * when none does, 2 when a short name fits more than one.
+ */
+int meshy_find_node(const char *who, uint32_t *node_num);
+
+/**
+ * Result of the encryption self-test run when the radio starts
+ * (mpkc_selftest): 0 passed, -1 not run yet, otherwise the failing step.
+ * *key_ok says whether the stored public key belongs to the private key.
+ */
+int meshy_pkc_status(bool *key_ok, uint8_t public_key[32]);
 
 /**
  * Get next received message (non-blocking).

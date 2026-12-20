@@ -555,6 +555,9 @@ static void cmd_help(void) {
         "  \033[32madsb coh\033[0m [on|off]    coherent second look at frames that fail their CRC; no argument: show\n"
         "  \033[32mdiag\033[0m [mark]       everything a field report needs, in one block; mark: restart its checks\n"
         "  \033[32mmeshy\033[0m [on|off|status|relay [on|off]|undecoded [on|off]]  Meshtastic radio; relay of received packets (default off); raw log of undecoded packets\n"
+        "  \033[32mmeshy nodes\033[0m       nodes heard; [key] marks those that can be sent a direct message\n"
+        "  \033[32mmeshy dm\033[0m <node> <text>  encrypted direct message to one node (!1a2b3c4d or short name)\n"
+        "  \033[32mmeshy key\033[0m         this device's public key, and the encryption self-test\n"
         "  \033[32musb\033[0m [status]          USB host status\n"
         "  \033[32mwifi\033[0m [on|off|status|list|scan|add <name> [pw]|remove <n>|prio <n> <pos>|use <n>|cycle]  WiFi and its saved networks\n"
         "  \033[32mmqtt\033[0m [on|off|status|server <h>|port <n>|user <u>|pass <p>|id <id>]\n"
@@ -1034,6 +1037,51 @@ static void cmd_meshy(const char *subcmd, const char *arg) {
                    meshy_sd_is_active() ? "active" : "inactive",
                    sd_log_bus_failed() ? " *** SPI BUS FAILED ***" : "");
         }
+    } else if (strcmp(subcmd, "nodes") == 0) {
+        static char nodes_buf[4096];
+        int n = meshy_format_nodes(nodes_buf, sizeof(nodes_buf));
+        printf("%s%s", nodes_buf, n ? "" : "\n");
+        if (n) printf("  %d nodes. [key] = its public key is known, so it can be sent a direct message.\n", n);
+    } else if (strcmp(subcmd, "key") == 0) {
+        bool key_ok = false;
+        uint8_t pub[32];
+        int st2 = meshy_pkc_status(&key_ok, pub);
+        printf("  Public key: ");
+        for (int i = 0; i < 32; i++) printf("%02x", pub[i]);
+        printf("\n  Key pair:   %s\n", st2 < 0 ? "not checked yet (start the radio)" :
+               key_ok ? "consistent" : "PUBLIC KEY DOES NOT BELONG TO THE PRIVATE KEY");
+        if (st2 < 0)       printf("  Self-test:  not run yet (start the radio)\n");
+        else if (st2 == 0) printf("  Self-test:  passed\n");
+        else               printf("  Self-test:  FAILED at step %d\n", st2);
+    } else if (strcmp(subcmd, "dm") == 0) {
+        // meshy dm <node> <text>: node is !1a2b3c4d, 1a2b3c4d or a short name
+        char who[24] = "";
+        const char *text = NULL;
+        if (arg) {
+            const char *sp = strchr(arg, ' ');
+            size_t wl = sp ? (size_t)(sp - arg) : strlen(arg);
+            if (wl < sizeof(who)) { memcpy(who, arg, wl); who[wl] = '\0'; }
+            if (sp) { text = sp + 1; while (*text == ' ') text++; }
+        }
+        uint32_t node = 0;
+        int found = who[0] ? meshy_find_node(who, &node) : 0;
+        if (!who[0] || !text || !*text) {
+            printf("  usage: meshy dm <node> <text>   node: !1a2b3c4d or a short name (see: meshy nodes)\n");
+        } else if (found == 0) {
+            printf("  No node \"%s\" has been heard since the radio started (see: meshy nodes)\n", who);
+        } else if (found == 2) {
+            printf("  More than one node has the short name \"%s\" - use the !number\n", who);
+        } else {
+            switch (meshy_send_dm(node, text)) {
+                case MESHY_DM_QUEUED:       printf("  Direct message to !%08lx queued\n", (unsigned long)node); break;
+                case MESHY_DM_NOT_RUNNING:  printf("  The radio is not running (meshy on)\n"); break;
+                case MESHY_DM_UNKNOWN_NODE: printf("  That node has not been heard since the radio started\n"); break;
+                case MESHY_DM_NO_KEY:       printf("  No public key for !%08lx yet - it arrives with that node's NodeInfo\n", (unsigned long)node); break;
+                case MESHY_DM_NO_OWN_KEY:   printf("  This device has no key pair\n"); break;
+                case MESHY_DM_TOO_LONG:     printf("  Too long: a direct message holds %d bytes\n", MESHY_DM_MAX_TEXT); break;
+                default:                    printf("  The transmit queue is full - try again\n"); break;
+            }
+        }
     } else if (strcmp(subcmd, "relay") == 0) {
         if (arg && (strcmp(arg, "on") == 0 || strcmp(arg, "off") == 0)) {
             g_settings.meshy_rebroadcast = strcmp(arg, "on") == 0;
@@ -1068,7 +1116,7 @@ static void cmd_meshy(const char *subcmd, const char *arg) {
             printf("  Meshy stopped\n");
         }
     } else {
-        printf("  usage: meshy [on|off|status]\n");
+        printf("  usage: meshy [on|off|status|nodes|key|dm <node> <text>|relay [on|off]|undecoded [on|off]]\n");
     }
 }
 

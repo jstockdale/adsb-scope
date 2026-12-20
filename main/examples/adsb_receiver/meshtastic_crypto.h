@@ -162,8 +162,15 @@ static inline bool meshEncrypt(const MeshCryptoKey *key,
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════
-// PKI Direct Message Crypto (X25519 + SHA256 + XChaCha20-Poly1305)
+// X25519 + SHA256 + XChaCha20-Poly1305 - NOT what Meshtastic uses.
 //
+// coh8: this section is no longer called by anything. Meshtastic encrypts
+// direct messages with AES-256-CCM (8-byte tag, 4-byte extra nonce); that
+// is in meshtastic_pkc.c, and meshtastic_task.cpp now uses it. The text
+// below described this scheme as Meshtastic's, which it never was. The code
+// is left in place, unused, until its fate is decided.
+//
+// Original description:
 // Meshtastic 2.3+ uses PKI for encrypted DMs between specific nodes.
 // Protocol:
 //   1. shared = X25519(our_private, sender_public)     — ECDH key agreement
