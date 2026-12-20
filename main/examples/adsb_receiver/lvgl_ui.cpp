@@ -30,6 +30,18 @@
 #include "screen_detect.h"
 #include "driver/jpeg_decode.h"
 
+// "1st", "2nd", "3rd", "4th" ... "11th", "12th", "13th" ... "21st", "22nd", "23rd", "31st"
+static const char *day_suffix(int day)
+{
+    if (day % 100 >= 11 && day % 100 <= 13) return "th";
+    switch (day % 10) {
+        case 1:  return "st";
+        case 2:  return "nd";
+        case 3:  return "rd";
+        default: return "th";
+    }
+}
+
 extern "C" {
     extern void adsb_set_sort(int col, bool ascending);
     // MSC mode wrapper functions (defined in main.cpp)
@@ -957,7 +969,7 @@ namespace Lvgl_Ui
             break;
         }
         char buffer_month[20];
-        snprintf(buffer_month, sizeof(buffer_month), "%s %dth", month_str.c_str(), _time.day);
+        snprintf(buffer_month, sizeof(buffer_month), "%s %d%s", month_str.c_str(), _time.day, day_suffix(_time.day));
         lv_label_set_text(_registry.win.home.clock.month_label, buffer_month);
         lv_obj_set_style_text_align(_registry.win.home.clock.month_label, LV_TEXT_ALIGN_LEFT, (lv_style_selector_t)LV_PART_MAIN | (lv_style_selector_t)LV_STATE_DEFAULT);
         lv_obj_set_style_text_font(_registry.win.home.clock.month_label, &lvgl_font_lineseedkr_th_60, (lv_style_selector_t)LV_PART_MAIN | (lv_style_selector_t)LV_STATE_DEFAULT);
@@ -1350,7 +1362,7 @@ namespace Lvgl_Ui
             break;
         }
         char buffer_month[20];
-        snprintf(buffer_month, sizeof(buffer_month), "%s %dth", month_str.c_str(), _time.day);
+        snprintf(buffer_month, sizeof(buffer_month), "%s %d%s", month_str.c_str(), _time.day, day_suffix(_time.day));
         lv_label_set_text(_registry.win.home.clock.month_label, buffer_month);
 
         lv_label_set_text(_registry.win.home.clock.week_label, _time.week.c_str());
