@@ -624,7 +624,7 @@ function mkLbl(ic,ac,c,st){
   const info=lMode==='dist'?(ac.dist!=null?ac.dist.toFixed(1)+'nm':''):(ac.alt?ac.alt+'ft':'');
   const name=ac.cs||ic;
   const sqkAlert=sqkIsEmerg(ac.sqk)?'<span class="sqk-alert" style="color:'+(ac.sqk==='7600'?'#ff8c00':'#ff3b3b')+'">⚠'+ac.sqk+'</span>':'';
-  return L.divIcon({html:`<div class="ac-label ${sel}" style="color:${col};opacity:${op}" onclick="sel0('${ic}',event)">${name}${info?' '+info:''}${sqkAlert}</div>`,iconSize:[0,0],iconAnchor:[-14,6],className:''});
+  return L.divIcon({html:`<div class="ac-label ${sel}" style="color:${col};opacity:${op}" onclick="sel0('${esc(ic)}',event)">${esc(name)}${info?' '+info:''}${sqkAlert}</div>`,iconSize:[0,0],iconAnchor:[-14,6],className:''});
 }
 // Compute heading from last two trail points when ADS-B heading is unavailable
 function trailHdg(ac){
@@ -980,11 +980,11 @@ function updDet(){
     const pos=ac.hasPos?`${Math.abs(ac.lat).toFixed(4)}°${ac.lat>=0?'N':'S'} ${Math.abs(ac.lon).toFixed(4)}°${ac.lon>=0?'E':'W'}`:'---';
     const db=icaoDb.get(ic);
     return`<div class="det-card">
-      <div class="dh"><div><span class="dcs" style="color:${c}">${ac.cs||'---'}</span> <span class="dicao">${ic}</span></div><button class="dx" title="Deselect aircraft" onclick="deselOne('${ic}')">✕</button></div>
-      ${db?`<div class="dr"><span class="dl">Reg</span><span class="dv">${db.reg||'---'}</span></div>
-      <div class="dr"><span class="dl">Type</span><span class="dv">${db.tc?db.tc+(db.model?' – '+db.model:''):'---'}</span></div>
-      ${db.owner?`<div class="dr"><span class="dl">Owner</span><span class="dv">${db.owner}</span></div>`:''}
-      ${db.op?`<div class="dr"><span class="dl">Operator</span><span class="dv">${db.op}</span></div>`:''}`:''}
+      <div class="dh"><div><span class="dcs" style="color:${c}">${esc(ac.cs||'---')}</span> <span class="dicao">${esc(ic)}</span></div><button class="dx" title="Deselect aircraft" onclick="deselOne('${esc(ic)}')">✕</button></div>
+      ${db?`<div class="dr"><span class="dl">Reg</span><span class="dv">${esc(db.reg||'---')}</span></div>
+      <div class="dr"><span class="dl">Type</span><span class="dv">${db.tc?esc(db.tc+(db.model?' – '+db.model:'')):'---'}</span></div>
+      ${db.owner?`<div class="dr"><span class="dl">Owner</span><span class="dv">${esc(db.owner)}</span></div>`:''}
+      ${db.op?`<div class="dr"><span class="dl">Operator</span><span class="dv">${esc(db.op)}</span></div>`:''}`:''}
       ${ac.sqk?`<div class="dr"><span class="dl">Squawk</span><span class="dv"${sqkIsEmerg(ac.sqk)?' style="color:'+(ac.sqk==='7600'?'#ff8c00':'#ff3b3b')+';font-weight:700"':''}>${ac.sqk}${sqkLabel(ac.sqk)?' — '+sqkLabel(ac.sqk):''}</span></div>`:''}
       <div class="dr"><span class="dl">Altitude</span><span class="dv">${ac.alt!=null?ac.alt.toLocaleString()+' ft':'---'}</span></div>
       <div class="dr"><span class="dl">Speed</span><span class="dv">${ac.speed?ac.speed+' kt':'---'}</span></div>
@@ -998,8 +998,25 @@ function updDet(){
 }
 
 // --- Parse ---
-const GR=/GNSS: fix=(\w+) lat=([\d.-]+) lon=([\d.-]+) sats=(\d+) hdop=([\d.]+) q=(-?\d+)/;
-const MR=/^[\[(].+?[\])] ([0-9A-F]{6})\s*/;
+// The device's lines start with its time stamp (serial_console.c,
+// log_format_timestamp): "[YYYY-MM-DD HH:MM:SS.mmmZ] " or "[boot+S.mmm] ".
+// The aircraft, GNSS and aircraft-DB matchers are tied to it, so a string
+// printed further along a line - a Meshtastic message, a node's name - is
+// never taken for one of them.
+const TSP='\\[(?:\\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2}:\\d{2}\\.\\d{3}Z|boot\\+\\d+\\.\\d{3})\\] ';
+const GR=new RegExp('^'+TSP+'GNSS: fix=(\\w+) lat=([\\d.-]+) lon=([\\d.-]+) sats=(\\d+) hdop=([\\d.]+) q=(-?\\d+)');
+const MR=new RegExp('^'+TSP+'([0-9A-F]{6})(?![0-9A-Za-z])\\s*');
+const IR=new RegExp('^'+TSP+'ICAO: ([0-9A-F]{6})\\|([^|]*)\\|([^|]*)\\|([^|]*)\\|([^|]*)\\|([^|]*)\\|([^|]*)(?:\\|([^|]*))?');
+// The Meshtastic radio's lines: its own (meshtastic_task.cpp, MESHY_LOGI) and
+// ESP-IDF log lines under its tag ("I (1234) MESHY: ", sd_logger.c). They carry
+// text and names that anyone on the mesh chooses, so only the radio's own
+// handlers read them, each on what follows the tag (meshyBody).
+const MESHY_TAG=new RegExp('^(?:'+TSP+'|[EWIDV] \\(\\d+\\) )MESHY:\\s+');
+function meshyBody(l){const m=MESHY_TAG.exec(l);return m?l.substring(m[0].length):null}
+// The firmware escapes strings that came over the radio before printing them
+// (meshtastic_task.cpp, meshy_console_safe: \n \r \t \\ \xNN), so that none of
+// them can start a line of its own. Undone here for display.
+function meshyUnesc(s){return s.replace(/\\(x[0-9a-f]{2}|[nrt\\])/g,(m,e)=>e==='n'?'\n':e==='r'?'\r':e==='t'?'\t':e==='\\'?'\\':String.fromCharCode(parseInt(e.substring(1),16)))}
 const AR=/\s(-?\d+)ft/,SR=/\s(\d+)kt\s+(\d+)°/,VR=/\s([+-]\d+)fpm/;
 const PR=/\((\d+\.\d+)([NS]),(\d+\.\d+)([EW])\)/,DR=/(\d+\.\d+)nm@(\d+)°/;
 const QR=/SQK:(\d{4})/;
@@ -1054,6 +1071,11 @@ function parse(l){
     if(mqttDeviceSerial)mqttPubScopeEvent('serial_disconnect',{device:mqttDeviceSerial});
     mqttDeviceSerial='';  // will be re-parsed from new boot log
   }
+  // A line of the Meshtastic radio: only its SD log messages are read here.
+  // Nothing in it is an aircraft, a position, a version, a device id or a gain
+  // (MESHY_TAG); handleLine passes it to the radio's handlers.
+  const mb=meshyBody(l);
+  if(mb!==null){parseMeshySd(mb);return}
   // Parse device version from boot log
   const verM=/App version:\s+(\S+)/.exec(l);
   if(verM){
@@ -1155,7 +1177,7 @@ function parse(l){
   const gm=GR.exec(l);
   if(gm){const la=parseFloat(gm[2]),lo=parseFloat(gm[3]);if(gm[1]==='A'&&la&&lo){const dts=parseDeviceTs(l)||Date.now();rxP={lat:la,lon:lo,sats:parseInt(gm[4]),hdop:parseFloat(gm[5]),fix:true,ts:dts};const prev=rxTrail.length?rxTrail[rxTrail.length-1]:null;if(!prev||prev.lat!==la||prev.lon!==lo){rxTrail.push({lat:la,lon:lo,ts:dts});if(rxTrail.length>RX_TRAIL_MAX){const half=Math.floor(rxTrail.length/2);const thinned=[];for(let ri=0;ri<half;ri+=2)thinned.push(rxTrail[ri]);rxTrail.splice(0,half,...thinned)}}updRx();if(!map._p&&!map._userMoved){map.setView([la,lo],11);map._p=true}if(meshyConfig.node)updateNodePosition(meshyConfig.node,la,lo,0)}updGnss();return}
   // Aircraft DB cache — parse ICAO: lines from firmware
-  const icaoM=/ICAO: ([0-9A-F]{6})\|([^|]*)\|([^|]*)\|([^|]*)\|([^|]*)\|([^|]*)\|([^|]*)(?:\|([^|]*))?/.exec(l);
+  const icaoM=IR.exec(l);
   if(icaoM){icaoDb.set(icaoM[1],{reg:icaoM[2],tc:icaoM[3],mfr:icaoM[4],model:icaoM[5],owner:icaoM[6],op:icaoM[7],cls:icaoM[8]||'?'});if(selSet.has(icaoM[1]))_detDirty=true;return}
   const mm=MR.exec(l);if(!mm)return;
   const ic=mm[1],af=l.substring(mm[0].length),cm=af.match(/^([\w]{2,8})\s/),cs=(cm&&/[A-Z]/.test(cm[1]))?cm[1]:null;
@@ -1944,54 +1966,63 @@ async function takeScreenshot(){
     unlock(); // release cmdQueue lock
   }
 }
-function handleMeshyTx(l){
-  // Parse: MESHY: [TX] !NODEID id:PACKETID "text"
-  const m=/MESHY:\s+\[TX\]\s+!([0-9a-fA-F]{8})\s+id:([0-9a-fA-F]{8})\s+"(.+)"/.exec(l);
+// The Meshtastic handlers below are given b, what follows "MESHY: " on one of
+// the radio's own lines (meshyBody), and the whole line l for its time stamp.
+// The radio's SD log messages (sd_logger.c under its tag)
+function parseMeshySd(b){
+  let m;
+  if(/^Failed to open SD log/.test(b))updSD('meshy','fail',null);
+  else if(m=/^SD log renamed: .* → (\/\S+)/.exec(b))updSD('meshy',true,m[1]);
+  else if(m=/^SD log: (\/\S+)/.exec(b))updSD('meshy',true,m[1]);
+}
+function handleMeshyTx(b,l){
+  // Parse: [TX] !NODEID id:PACKETID "text"
+  const m=/^\[TX\]\s+!([0-9a-fA-F]{8})\s+id:([0-9a-fA-F]{8})\s+"(.+)"/.exec(b);
   if(!m)return;
   const nodeId=m[1];
   const pktId=m[2];
-  const text=m[3];
+  const text=meshyUnesc(m[3]);
   const displayName=(meshyNodes[nodeId]?.short)||'You';
   const dts=parseDeviceTs(l);
   // Associate our receiver position with our node (backfills older messages too)
   if(rxP&&rxP.fix)updateNodePosition(nodeId,rxP.lat,rxP.lon,0);
   addMeshyMsg({from:displayName,node:nodeId,pktId:pktId,rssi:0,snr:0,hop:0,hopStart:0,kind:'text',text:text,_tx:true,_deviceTs:dts});
 }
-function handleMeshyConfig(l){
-  // Parse: MESHY: Session initialized: node=!XXXXXXXX region=XX preset=XX role=XX tx=XXdBm hop=N slot=auto/manual +Nch
-  const sm=/MESHY:\s+Session initialized:\s+node=!(\w+)\s+region=(\w+)\s+preset=(\w+)\s+role=([\w ]+)\s+tx=(\d+)dBm(?:\s+hop=(\d+))?\s+slot=(\w+)\s+\+(\d+)ch/.exec(l);
+function handleMeshyConfig(b){
+  // Parse: Session initialized: node=!XXXXXXXX region=XX preset=XX role=XX tx=XXdBm hop=N slot=auto/manual +Nch
+  const sm=/^Session initialized:\s+node=!(\w+)\s+region=(\w+)\s+preset=(\w+)\s+role=([\w ]+)\s+tx=(\d+)dBm(?:\s+hop=(\d+))?\s+slot=(\w+)\s+\+(\d+)ch/.exec(b);
   if(sm){meshyConfig={node:sm[1],region:sm[2],preset:sm[3],role:sm[4],txPwr:sm[5],hop:sm[6]||'3',slot:sm[7],extraCh:parseInt(sm[8]),freq:meshyConfig.freq||null};learnNodeName(sm[1],'You','ADS-B Scope');if(rxP&&rxP.fix)updateNodePosition(sm[1],rxP.lat,rxP.lon,0);updateMeshyStats();return}
-  // Parse: MESHY: Radio configured, listening on 913.125 MHz
-  const fm=/MESHY:\s+Radio configured.*?([\d.]+)\s+MHz/.exec(l);
+  // Parse: Radio configured, listening on 913.125 MHz
+  const fm=/^Radio configured.*?([\d.]+)\s+MHz/.exec(b);
   if(fm){meshyConfig.freq=fm[1];updateMeshyStats();return}
-  // Parse: MESHY: Meshy stopped
-  if(/MESHY:\s+Meshy stopped/.test(l)){meshyConfig.stopped=true;updateMeshyStats();return}
-  // Parse: MESHY: Meshy started
-  if(/MESHY:\s+Meshy started/.test(l)){meshyConfig.stopped=false;updateMeshyStats()}
+  // Parse: Meshy stopped
+  if(/^Meshy stopped/.test(b)){meshyConfig.stopped=true;updateMeshyStats();return}
+  // Parse: Meshy started
+  if(/^Meshy started/.test(b)){meshyConfig.stopped=false;updateMeshyStats()}
 }
-function parseMeshyLine(l){
-  const m=/MESHY:\s+\[(\w+)\]\s+!([0-9a-fA-F]{8})\s+\(([^)]*)\)\s+id:([0-9a-fA-F]{8})\s+RSSI:([\-\d.]+)\s+SNR:([\-\d.]+)\s+hop:(\d+)\/(\d+)(?:\s+ch:(\w+))?/.exec(l);
+function parseMeshyLine(b){
+  const m=/^\[(\w+)\]\s+!([0-9a-fA-F]{8})\s+\(([^)]*)\)\s+id:([0-9a-fA-F]{8})\s+RSSI:([\-\d.]+)\s+SNR:([\-\d.]+)\s+hop:(\d+)\/(\d+)(?:\s+ch:(\w+))?/.exec(b);
   if(!m)return null;
-  return{type:m[1],node:m[2],name:m[3]!=='?'?m[3]:'',pktId:m[4],rssi:parseFloat(m[5]),snr:parseFloat(m[6]),hop:parseInt(m[7]),hopStart:parseInt(m[8]),pki:m[9]==='PKI'};
+  return{type:m[1],node:m[2],name:m[3]!=='?'?meshyUnesc(m[3]):'',pktId:m[4],rssi:parseFloat(m[5]),snr:parseFloat(m[6]),hop:parseInt(m[7]),hopStart:parseInt(m[8]),pki:m[9]==='PKI'};
 }
 let meshyPendingText=null;
 let meshyPendingNode=null;
 let meshyPendingTelem=null;
-function handleMeshyLine(l){
-  const qt=/MESHY:\s+"(.+)"/.exec(l);
+function handleMeshyLine(b,l){
+  const qt=/^"(.+)"/.exec(b);
   if(qt&&meshyPendingText){
-    meshyPendingText.text=qt[1];
+    meshyPendingText.text=meshyUnesc(qt[1]);
     addMeshyMsg(meshyPendingText);
     meshyPendingText=null;
     return;
   }
-  const pc=/MESHY:\s+pos:([\-\d.]+),([\-\d.]+)\s+alt:([\-\d]+)/.exec(l);
+  const pc=/^pos:([\-\d.]+),([\-\d.]+)\s+alt:([\-\d]+)/.exec(b);
   if(pc&&meshyPendingNode){
     updateNodePosition(meshyPendingNode,parseFloat(pc[1]),parseFloat(pc[2]),parseInt(pc[3]));
     meshyPendingNode=null;
     return;
   }
-  const tc=/MESHY:\s+bat:(\d+)%\s+([\d.]+)V\s+chUtil:([\d.]+)%\s+airTx:([\d.]+)%/.exec(l);
+  const tc=/^bat:(\d+)%\s+([\d.]+)V\s+chUtil:([\d.]+)%\s+airTx:([\d.]+)%/.exec(b);
   if(tc&&meshyPendingTelem){
     meshyPendingTelem.bat=parseInt(tc[1]);
     meshyPendingTelem.volt=parseFloat(tc[2]);
@@ -2003,7 +2034,7 @@ function handleMeshyLine(l){
   }
   meshyPendingNode=null;
   meshyPendingTelem=null;
-  const p=parseMeshyLine(l);
+  const p=parseMeshyLine(b);
   if(!p)return;
   if(p.name)learnNodeName(p.node,p.name);
   const displayName=p.name||(meshyNodes[p.node]?.short)||p.node;
@@ -2014,9 +2045,9 @@ function handleMeshyLine(l){
   if(p.type==='POS'){meshyPendingNode=p.node;addMeshyMsg({...base,kind:'pos'});return;}
   if(p.type==='TELEM'){meshyPendingTelem={...base,kind:'telem',bat:0,volt:0,chUtil:0,airTx:0};return;}
 }
-function handleMeshyNodeInfo(l){
-  const m=/MESHY:\s+Node\s+!([0-9a-fA-F]{8}):\s+(.+?)\s+\((\w+)\)/.exec(l);
-  if(m)learnNodeName(m[1],m[3],m[2]);
+function handleMeshyNodeInfo(b){
+  const m=/^Node\s+!([0-9a-fA-F]{8}):\s+(.+?)\s+\((\w+)\)/.exec(b);
+  if(m)learnNodeName(m[1],m[3],meshyUnesc(m[2]));
 }
 function learnNodeName(nodeId,short,long){
   const prev=meshyNodes[nodeId];
@@ -2135,7 +2166,7 @@ function updateMeshyMapNode(id){
   }else{
     const mk=L.marker([n.lat,n.lon],{icon:meshyNodeIcon(),interactive:true,zIndexOffset:-100}).addTo(map);
     const lb=L.marker([n.lat,n.lon],{icon:meshyNodeLabel(id),interactive:false,zIndexOffset:-100}).addTo(map);
-    mk.bindPopup(()=>{const nn=meshyNodes[id]||{};return'<b>'+(nn.short||id)+'</b>'+(nn.long?' – '+nn.long:'')+'<br>'+n.lat.toFixed(5)+', '+n.lon.toFixed(5)+(n.alt?' alt:'+n.alt+'m':'')});
+    mk.bindPopup(()=>{const nn=meshyNodes[id]||{};return'<b>'+esc(nn.short||id)+'</b>'+(nn.long?' – '+esc(nn.long):'')+'<br>'+n.lat.toFixed(5)+', '+n.lon.toFixed(5)+(n.alt?' alt:'+n.alt+'m':'')});
     meshyMarkers[id]={mk,lb};
   }
 }
@@ -2437,7 +2468,9 @@ function updateMeshyStats(){
   parts.push('Nodes: '+nodeCount+'  Messages: '+meshyCount);
   st.innerHTML=parts.join('<br>');
 }
-function esc(s){const d=document.createElement('span');d.textContent=s;return d.innerHTML}
+// Text for HTML, as element content or inside a quoted attribute. Every
+// string that came from the device, the radio or a file goes through it.
+function esc(s){return String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'})[c])}
 function isMeshyKindVisible(k){
   if(k==='text')return document.getElementById('mf-text').checked;
   if(k==='join')return document.getElementById('mf-join').checked;
@@ -3218,7 +3251,8 @@ function handleLine(l){
     return;
   }
   parse(l);addLog(l);
-  if(l.includes('MESHY')){handleMeshyConfig(l);handleMeshyTx(l);handleMeshyLine(l);handleMeshyNodeInfo(l);}
+  const mb=meshyBody(l);
+  if(mb!==null){handleMeshyConfig(mb);handleMeshyTx(mb,l);handleMeshyLine(mb,l);handleMeshyNodeInfo(mb);}
   // Signal file transfer code that log backlog has been flushed
   if(_logReplayResolve&&/buffered lines replayed/.test(l)){
     const r=_logReplayResolve;_logReplayResolve=null;r();
@@ -3248,7 +3282,7 @@ async function sendCmd(cmd,inactMs){
   while(cmdSkipPrompts>0&&Date.now()-waitStart<2000)await new Promise(r=>setTimeout(r,50));
   // Phase 2: Send actual command, capture response until next prompt
   cmdBuf=[];cmdSkipPrompts=0;cmdBytes=0;
-  const hardLimit=Math.max(inactMs*3,15000); // hard cap: 3× inactivity or 15s minimum
+  const hardLimit=Math.max(cmdInactivityMs*3,15000); // hard cap: 3× inactivity or 15s minimum (inactMs may be omitted: NaN made it fire at once)
   const p=new Promise((res)=>{
     cmdResolve=res;
     cmdResetTO(); // start first inactivity timer
@@ -3350,17 +3384,17 @@ function renderFiles(files,path,suffix){
     const cls=f.isDir?'dir':'';
     const isCsv=f.name.endsWith('.csv');
     const isActive=(!f.isDir&&(f.name===sdAdsb.file||f.name===sdMeshy.file))?'active-log':'';
-    const n=f.name.replace(/'/g,"\\'");
+    const n=esc(f.name.replace(/\\/g,'\\\\').replace(/'/g,"\\'"));   // a JS string inside a quoted attribute
     let acts='';
     if(!f.isDir){
       acts='<div class="file-actions">';
-      if(isCsv)acts+='<button title="Replay ADS-B log on map" onclick="event.stopPropagation();fileReplay(\''+n+'\',\''+f.size+'\')">Replay</button>';
-      acts+='<button title="Download file from SD card" onclick="event.stopPropagation();fileDL(\''+n+'\',\''+f.size+'\')">DL</button>';
+      if(isCsv)acts+='<button title="Replay ADS-B log on map" onclick="event.stopPropagation();fileReplay(\''+n+'\',\''+esc(f.size)+'\')">Replay</button>';
+      acts+='<button title="Download file from SD card" onclick="event.stopPropagation();fileDL(\''+n+'\',\''+esc(f.size)+'\')">DL</button>';
       acts+='<button title="Delete file from SD card" onclick="event.stopPropagation();fileDel(\''+n+'\')">Del</button>';
       acts+='</div>';
     }
     const ck=f.isDir?'onclick="fileNav(\''+n+'\')"':'';
-    html+='<div class="file-row '+isActive+'" '+ck+'><span class="file-icon">'+ic+'</span><span class="file-name '+cls+'">'+f.name+'</span><span class="file-size">'+f.size+'</span>'+acts+'</div>';
+    html+='<div class="file-row '+isActive+'" '+ck+'><span class="file-icon">'+ic+'</span><span class="file-name '+cls+'">'+esc(f.name)+'</span><span class="file-size">'+esc(f.size)+'</span>'+acts+'</div>';
   }
   list.innerHTML=html;
 }
@@ -3496,7 +3530,9 @@ function parseAdsbCSVRows(text){
     const ts=f[cols.timestamp_utc]||'';
     const t=new Date(ts).getTime();
     if(isNaN(t))continue;
-    rows.push({type:'adsb',t,icao:f[cols.icao]||'',cs:f[cols.callsign]||'',
+    const icao=(f[cols.icao]||'').trim().toUpperCase();
+    if(!/^[0-9A-F]{6}$/.test(icao))continue;
+    rows.push({type:'adsb',t,icao,cs:f[cols.callsign]||'',
       alt:parseInt(f[cols.altitude_ft])||null,speed:parseInt(f[cols.speed_kt])||null,
       hdg:parseInt(f[cols.heading_deg])||null,vr:parseInt(f[cols.vrate_fpm])||null,
       lat:parseFloat(f[cols.lat])||null,lon:parseFloat(f[cols.lon])||null,

@@ -52,6 +52,7 @@ extern "C" bool sd_is_mounted(void);
 #include "meshtastic.h"
 #include "meshtastic_dm.h"
 #include "esp_random.h"
+#include "esp_attr.h"   // EXT_RAM_BSS_ATTR
 
 static const char *TAG = "MESHY";
 
@@ -60,6 +61,44 @@ static const char *TAG = "MESHY";
     char _ts[32]; log_format_timestamp(_ts, sizeof(_ts)); \
     serial_console_print("\033[0;36m%s%s: " fmt "\033[0m\n", _ts, TAG, ##__VA_ARGS__); \
 } while(0)
+
+// A string that came over the radio (a text message, a node's names), made
+// safe to print as part of one console line. Anyone on the mesh chooses these
+// bytes, and a newline among them would start a line of the sender's making,
+// which the web app and the log tools would take for the device's own: an
+// aircraft, a position, a reply to a command. Control characters and DEL
+// become \n, \r, \t or \xNN, and a backslash becomes \\, so the original can be
+// recovered; everything else, UTF-8 included, is kept. The result is cut
+// short, never in the middle of an escape, to fit out_size (4 * len + 1 always
+// fits). Stops at a NUL. Returns out.
+static const char *meshy_console_safe(char *out, size_t out_size, const char *in, size_t len)
+{
+    size_t o = 0;
+    if (out_size == 0) return out;
+    for (size_t i = 0; i < len && in[i] != '\0'; i++) {
+        const unsigned char c = (unsigned char)in[i];
+        char e[5];
+        size_t n = 2;
+        e[0] = '\\';
+        if (c == '\n')      e[1] = 'n';
+        else if (c == '\r') e[1] = 'r';
+        else if (c == '\t') e[1] = 't';
+        else if (c == '\\') e[1] = '\\';
+        else if (c < 0x20 || c == 0x7f) {
+            static const char hex[] = "0123456789abcdef";
+            e[1] = 'x'; e[2] = hex[c >> 4]; e[3] = hex[c & 15];
+            n = 4;
+        } else {
+            e[0] = (char)c;
+            n = 1;
+        }
+        if (o + n >= out_size) break;
+        memcpy(out + o, e, n);
+        o += n;
+    }
+    out[o] = '\0';
+    return out;
+}
 
 // ─── Hardware References (set by meshy_init_hw) ─────────────────────────────
 
@@ -445,8 +484,11 @@ static void update_node_from_packet(const MeshRxResult *result) {
                 memcpy(node->public_key, user.public_key, 32);
                 node->public_key_len = 32;
             }
+            // Names as the sender chose them, made safe for the console (RX task only)
+            static char ln[4 * sizeof(node->long_name) + 1], sn[4 * sizeof(node->short_name) + 1];
             MESHY_LOGI("Node !%08lx: %s (%s)%s", (unsigned long)node->node_num,
-                     node->long_name, node->short_name,
+                     meshy_console_safe(ln, sizeof(ln), node->long_name, sizeof(node->long_name)),
+                     meshy_console_safe(sn, sizeof(sn), node->short_name, sizeof(node->short_name)),
                      node->public_key_len == 32 ? " [PKI]" : "");
         }
     } else if (result->data.portnum == PORT_POSITION) {
@@ -1023,12 +1065,13 @@ static void meshy_rx_task(void *arg) {
                     default: break;
                 }
 
-                // Look up sender name
-                const char *sender = "?";
+                // Look up sender name: copied, made safe for the console, under
+                // the lock (the table entry can be replaced once it is released)
+                char sender[4 * sizeof(s_nodes[0].short_name) + 1] = "?";
                 xSemaphoreTake(s_node_mutex, portMAX_DELAY);
                 for (int i = 0; i < s_node_count; i++) {
                     if (s_nodes[i].node_num == result.packet.from && s_nodes[i].short_name[0]) {
-                        sender = s_nodes[i].short_name;
+                        meshy_console_safe(sender, sizeof(sender), s_nodes[i].short_name, sizeof(s_nodes[i].short_name));
                         break;
                     }
                 }
@@ -1048,7 +1091,8 @@ static void meshy_rx_task(void *arg) {
                 }
 
                 if (result.data.portnum == PORT_TEXT_MESSAGE) {
-                    MESHY_LOGI("  \"%.*s\"", (int)msg.text_len, msg.text);
+                    static EXT_RAM_BSS_ATTR char text_safe[4 * MESHY_MAX_TEXT + 1];   // RX task only; PSRAM
+                    MESHY_LOGI("  \"%s\"", meshy_console_safe(text_safe, sizeof(text_safe), msg.text, msg.text_len));
                 } else if (result.data.portnum == PORT_POSITION && msg.has_position) {
                     MESHY_LOGI("  pos:%.6f,%.6f alt:%d", msg.lat, msg.lon, (int)msg.altitude);
                 } else if (result.data.portnum == PORT_TELEMETRY && msg.has_telemetry) {
@@ -1283,14 +1327,17 @@ static void meshy_tx_task(void *arg) {
 
             if (transmit_frame(frame, frame_len)) {
                 s_stats.tx_packets++;
+                // Escaped like received text, so the log reads one way (TX task only)
+                static EXT_RAM_BSS_ATTR char tx_safe[4 * MESHY_MAX_TEXT + 1];   // PSRAM
+                meshy_console_safe(tx_safe, sizeof(tx_safe), req.text, sizeof(req.text));
                 if (req.pkc) {
                     MESHY_LOGI("[TX:DM] to !%08lx id:%08lx \"%s\" (encrypted for that node; waiting for its acknowledgement)",
                               (unsigned long)req.to,
-                              (unsigned long)s_session.last_tx_id, req.text);
+                              (unsigned long)s_session.last_tx_id, tx_safe);
                 } else {
                     MESHY_LOGI("[TX] !%08lx id:%08lx \"%s\"",
                               (unsigned long)s_session.node_num,
-                              (unsigned long)s_session.last_tx_id, req.text);
+                              (unsigned long)s_session.last_tx_id, tx_safe);
                 }
 
                 // Echo sent message into history so it appears on screen
