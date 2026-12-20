@@ -36,7 +36,7 @@ This project turns a LILYGO T-Display-P4 development board into a portable ADS-B
 - **Serial file transfer** – `recv` command implements CRC32-verified chunked file transfer over the serial console. Base64-encoded, 32KB chunks with resume support. CHUNK v1.1 header enables instant truncation detection. `verify_crc32` command provides incremental file verification with progress reporting.
 - **OTA firmware update** – `ota_updater.c` downloads firmware from HTTP, streams to SD, verifies SHA256, flashes to OTA partition. Rollback detection with failure marker on SD. Can be triggered via MQTT. **Not usable at present:** since the standalone cut the partition table has a single `factory` application partition (`partitions.csv`), so there is no OTA slot to flash into; the code is in the tree for when the per-board partition tables with real OTA slots arrive (Roadmap, item 5).
 - **MQTT cloud telemetry** – `mqtt_feeder.c` publishes aircraft positions, receiver stats, and gain state over MQTT for remote monitoring. Supports OTA update commands. Under heavy traffic the feeder batches (`mqtt_batch.c`; findings and test plan in `docs/UPLINK.md`).
-- **Meshy mesh networking** – compatible TX/RX on the SX1262 LoRa radio with channel encryption, PKI direct message decryption, node discovery, position/telemetry display, MQTT gateway forwarding, TX echo in message history, packet ID dedup, and configurable hop limit (1–7, default 5).
+- **Meshy mesh networking** – compatible TX/RX on the SX1262 LoRa radio with channel encryption, PKI direct messages (receive and send, in Meshtastic's own AES-256-CCM format since coh8 – not yet tried on the air), node discovery, position/telemetry display, MQTT gateway forwarding, TX echo in message history, packet ID dedup, and configurable hop limit (1–7, default 5).
 - **Music player** – SD card MP3 playback via the ES8311 DAC with ID3 tag parsing, cover art display, 512 KB PSRAM readahead buffer, stereo-to-mono downmix, and gapless track scanning. Because every SIGINT platform needs a jukebox 🎶🐱
 - **WiFi via ESP-Hosted** – ESP32-C6 coprocessor provides WiFi 6 connectivity over SDMMC Slot 1. SD card runs on SPI3 to avoid the SDMMC DMA conflict (Espressif Issue #17889). NTP time sync when connected. Graceful fallback with goto-based error unwinding if C6 is unresponsive – system continues without WiFi.
 - **Time manager** – coordinates GPS, NTP, and RTC time sources with priority and accuracy tracking. GPS is primary (650ms serial delay compensation), NTP provides initial time before GPS fix, RTC seeds POSIX clock at boot for TLS cert validation. System clock stays in `[boot+elapsed]` format until a verified source provides time.
@@ -60,8 +60,8 @@ This project turns a LILYGO T-Display-P4 development board into a portable ADS-B
 
 - **WebSerial triggers device reboot** – USB-JTAG auto-reset circuit fires on DTR toggle during port open; handled gracefully (scope reconnects, boot log is parsed). (Since coh4, a closer look: by the build's configuration the console is UART0 behind the board's USB bridge, with USB-Serial-JTAG as output-only secondary, and LilyGO's wiki says the bridge's RTS line can reset the P4 – `docs/UPLINK.md` 9.8. Either way, opening the port resets the device; the web app's speed negotiation and flashing are built around that.)
 - **WiFi requires C6 flash** – ESP-Hosted slave firmware must be flashed to the ESP32-C6 coprocessor manually. WiFi works when configured but is not yet tested end-to-end in the field.
-- **PKI direct messages cannot be decrypted** – the code uses a different cipher than Meshtastic does (Pending Work, item 1); the "PKI DM decryption" bullet above describes code that was never verified against a real device.
-- **Meshy still under heavy development** – PKI DM sending not yet implemented (receive works). Private channel support implemented but still testing. Device does not yet rebroadcast traffic. Operates similar to CLIENT_MUTE role.
+- **PKI direct messages: new in coh8, not yet tried on the air** – up to coh7 the code used a different cipher (XChaCha20-Poly1305) than Meshtastic does and could not have opened a real direct message. coh8 has Meshtastic's format (X25519, SHA-256, AES-256-CCM with an 8-byte tag and a 4-byte extra nonce) for receiving and sending, checked on a PC against another implementation and against the packet Meshtastic publishes in its own tests – but no packet has yet passed between this device and a real Meshtastic node. Public keys of other nodes are learned from their NodeInfo and are not kept across a reboot, so a direct message can only be exchanged with a node whose NodeInfo has been heard since power-on.
+- **Meshy still under heavy development** – PKI DM sending not yet implemented (receive works) *(coh8: sending is implemented, from the console – `meshy dm`; "receive works" was never true before coh8, see the line above)*. Private channel support implemented but still testing. Device does not yet rebroadcast traffic *(coh7: it can, `meshy relay on`, off by default)*. Operates similar to CLIENT_MUTE role.
 - **coh4 and coh5 have not run on a device** – what they change (per-message cost around the decoder, the aircraft lock, console speed, the web app at v1.0.10) is built, and tested on a PC and against simulated devices only. See **Status**.
 - **Heavy traffic** – in the first field run of coh3 the on-device aircraft list stopped updating at about 300 messages/second while the Scope app carried on. coh4 removes the two likeliest causes; why it happened is not established (`docs/UPLINK.md` 9.7).
 - **No OTA at present** – single `factory` partition; see the OTA bullet above.
@@ -77,6 +77,7 @@ This project turns a LILYGO T-Display-P4 development board into a portable ADS-B
 | coh5 | web app v1.0.10: flashing keeps the settings and works with esptool-js as it is, the log's layout-per-line removed, a meter | **no** – as coh4; the page's flashing is tested with the real esptool-js against an emulated chip, the page itself in a headless Chrome |
 | coh6 | WiFi: reconnects for good, up to five saved networks chosen by priority then signal, WiFi + MQTT indicator in the status bar | **no** – the decisions are tested on a PC with scripted events; nothing that touches the radio has run |
 | coh7 | Meshtastic relay (off by default) and raw log of undecoded packets; home-screen clock no longer overflows with seconds or long month names | **no** – builds; nothing in it has run |
+| coh8 | Meshtastic direct messages in Meshtastic's own format (AES-256-CCM), receive and send (`meshy dm`), own implementation (`meshtastic_pkc.c`); date suffix ("1st", "22nd") | **no** – builds; the encryption passes 1,253 checks on a PC (and as RV32 code under an emulator), nothing has been on the air |
 
 `docs/DECODER.md` and `docs/UPLINK.md` say for each change what was measured, how, and what was not. Branches `r10` and `coh3` to `coh6` stay at those releases; `main` is the latest.
 
@@ -184,6 +185,11 @@ gps [basic|strict]               show/set GPS time integrity mode
 
 ── Meshtastic ──
 meshy_tx <text>   send Meshy text message (broadcast)
+meshy nodes       nodes heard; [key] marks those that can be sent a direct message   (coh8)
+meshy dm <node> <text>   encrypted direct message to one node: !1a2b3c4d or its short name   (coh8)
+meshy key         this device's public key, and the result of the encryption self-test   (coh8)
+meshy relay [on|off]      relay received packets (default off)   (coh7)
+meshy undecoded [on|off]  raw log of packets that could not be decoded   (coh7)
 channels [list|reset|add|remove]   manage Meshtastic channels
 identity [<long> [<short>]]        show/set Meshy node identity
 
@@ -207,7 +213,7 @@ The firmware implements a Meshtastic-compatible LoRa mesh radio using the onboar
 ### What it does
 
 - **Channel-encrypted TX/RX** – text messages and NODEINFO broadcasts encrypted with the standard Meshtastic AES-CTR scheme, compatible with any Meshtastic device on the same channel + PSK
-- **PKI direct message decryption** – receives X25519/XChaCha20-Poly1305 encrypted DMs addressed to this node, using a persistent keypair stored in NVS. Public key is broadcast in NODEINFO packets.
+- **PKI direct messages** – receives and (coh8) sends direct messages encrypted for one node the way Meshtastic 2.5 and later does it: X25519, SHA-256, AES-256-CCM (8-byte tag, 4-byte extra nonce), using a persistent keypair stored in NVS. Public key is broadcast in NODEINFO packets. *(Until coh7 this read "X25519/XChaCha20-Poly1305", which is not Meshtastic's cipher; that code could not open a real direct message. Not yet tried on the air.)* A sent direct message asks for an acknowledgement, and the log says whether the addressee confirmed it (`[DM] ... delivered`) or what a node answered instead. This device does not yet acknowledge the direct messages it receives.
 - **MQTT gateway forwarding** – `ok_to_mqtt` flag encoded in the Data protobuf bitfield (field 9, bit 0) so MQTT gateways forward our packets to the internet. Confirmed working with 34+ gateways across the Bay Area mesh.
 - **Node discovery** – receives and stores NODEINFO, position, and telemetry from other nodes (512-node table in PSRAM). Nodes with public keys are tagged `[PKI]`.
 - **Configurable settings** – region (US/EU/etc), preset (LongFast through ShortSlow), frequency slot, TX power (10–30 dBm), hop limit (1–7, default 5), role (Client/ClientMute/RouterLate), NODEINFO broadcast period, and MQTT forwarding toggle. All settings persist across reboots.
@@ -338,7 +344,9 @@ All ADS-B firmware source is in `main/examples/adsb_receiver/` (`main/examples/l
 | `meshtastic_task.cpp / .h` | Meshy FreeRTOS tasks: SX1262 RX polling, TX queue with echo, CSMA/CA, node table, message history, SD CSV logging with hot-remove recovery |
 | `meshtastic_radio.h` | `MeshSession` class: channel encrypt/decrypt, packet build, PKI decrypt, hop limit, ok_to_mqtt |
 | `meshtastic_pb.h` | Meshtastic protobuf encoder/decoder: Data, User, Position, Telemetry, bitfield (ok_to_mqtt) |
-| `meshtastic_crypto.h` | AES-CTR channel encryption, X25519 ECDH, XChaCha20-Poly1305 PKI, SHA-256 KDF (mbedtls) |
+| `meshtastic_crypto.h` | AES-CTR channel encryption (mbedtls). Also holds X25519 / XChaCha20-Poly1305 code that nothing calls since coh8 – it is not Meshtastic's cipher |
+| `meshtastic_pkc.c/.h` | coh8: the encryption of Meshtastic direct messages – own X25519 (RFC 7748) and AES-CCM (RFC 3610), pure C, written from the standards; `meshtastic_pkc_port_mbedtls.c` supplies AES and SHA-256 (hardware) |
+| `meshtastic_dm.h` | coh8: a direct message as a whole frame – recognise, open, build; the acknowledgement's error code |
 | `meshy_channels.h` | Channel store (NVS), PSK management, node identity, PKI keypair generation/persistence |
 | `aircraft_db.h` | Aircraft database lookup module (header-only, PSRAM cache + SD bucket file, ADSBDB02 versioned format). All SD access wrapped in `sd_io_take/give`. |
 | `music_player.cpp / .h` | MP3 player: minimp3 decode, ES8311 DAC output, stereo-to-mono downmix, ID3 parsing, cover art, 512 KB PSRAM readahead. All SD access wrapped in `sd_io_take/give`. |
@@ -411,7 +419,7 @@ SX1262 LoRa Radio (913.125 MHz MediumFast default)
     │ SPI with shared mutex, 50ms RX poll
     ▼
 Meshtastic Protocol (meshtastic_radio.h)
-    │ AES-CTR channel decrypt / XChaCha20 PKI decrypt
+    │ AES-CTR channel decrypt / AES-256-CCM PKI decrypt
     ▼
 Message Processing (meshtastic_task.cpp)
     │
@@ -681,14 +689,14 @@ VENDOR.md / PATCHES.md         provenance and patch mechanism
 
 > Items 1–16 and the struck-through list are as they stood in April 2026 (v1.0.8). Items 3, 4, 12, 13 and 15 were settled on 2026-11-21, items 1, 6, 7 and 9 on 2026-11-27; the others have **not been re-checked** against the current tree. What has been added since is under the headings below.
 
-1. **PKI DM sending** – `buildPkiTx` with recipient pubkey lookup, DM recipient selector in UI. **Blocked (2026-11-27):** the PKI decrypt in `meshtastic_crypto.h` is XChaCha20-Poly1305 with a 16-byte tag; Meshtastic's firmware encrypts these messages with AES-256-CCM, an 8-byte tag and a 4-byte extra nonce appended (`CryptoEngine::encryptCurve25519`). So the receive side cannot have opened a real PKI DM – it was never verified (item 8) – and sending has to start with the right cipher for both directions
+1. **PKI DM sending** – `buildPkiTx` with recipient pubkey lookup, DM recipient selector in UI. **Done in coh8 except the selector in the UI** (2026-11-27): the cipher was wrong for Meshtastic (XChaCha20-Poly1305, 16-byte tag, where Meshtastic uses AES-256-CCM, an 8-byte tag and a 4-byte extra nonce), so receiving was redone too. Own implementation in `meshtastic_pkc.c`, no Meshtastic code; sending from the console with `meshy dm <node> <text>`. Still open: the recipient selector on the device and in the web app, acknowledging received direct messages, keeping other nodes' public keys across a reboot, and the first test on the air (item 8)
 2. **Webapp PKI DM display** – show decrypted DM text in Meshy panel
 3. ~~First WiFi field test~~ – done: WiFi has run on a device (confirmed by John, 2026-11-21)
 4. ~~Flash C6 with ESP-Hosted slave firmware~~ – done on the unit(s) in use – WiFi could not have run otherwise; still a manual step for every new board (Building from Source)
 5. **tz-embedded open source release** – timezone library as standalone repo
 6. ~~scope_aircraft_t array consolidation~~ – superseded: the scope's aircraft arrays are two PSRAM allocations of `MAX_SCOPE_AIRCRAFT` entries made at start (`lvgl_ui.cpp`), nothing is left in `.bss` (seen in the code, 2026-11-27)
 7. ~~Meshy decode-failed packet logging~~ – done in coh7: `meshy undecoded on` prints header fields and all bytes of every packet that neither a channel key nor PKI could open (off by default, until the next reboot)
-8. **PKI DM field testing** – verify XChaCha20-Poly1305 with real Meshtastic DMs from other devices
+8. **PKI DM field testing** – verify ~~XChaCha20-Poly1305~~ the AES-256-CCM direct messages of coh8 with real Meshtastic DMs from other devices, both directions (`meshy key`, `meshy nodes`, `meshy dm`)
 9. ~~Meshy rebroadcast~~ – done in coh7, **off by default** (`meshy relay on`): Client relays after an SNR-weighted wait and yields if it hears the packet again, ClientMute never, RouterLate always and late. Not yet on the air
 10. **Clock sync indicators** – on-device display of GPS-synced vs NTP-synced status
 11. **Multi-chunk recv sessions** – stream chunks without returning to command mode between each; would cut ~10 minutes overhead from 27MB transfers
@@ -755,7 +763,7 @@ This project builds on the work of several open source authors:
 
 - **[Thomas Watson](https://github.com/watson/libmodes)** – Author of libmodes, which refactored the dump1090 decoder into a clean reusable C library with the `mode_s_init` / `mode_s_detect` / `mode_s_decode` API that this project uses directly.
 
-- **[Meshtastic](https://meshtastic.org/)** – The Meshtastic protocol specification and firmware were the reference for the mesh networking implementation. The protobuf wire format, channel encryption scheme (AES-CTR), PKI encryption (X25519 + XChaCha20-Poly1305), and radio parameters are all modeled on Meshtastic project's open documentation. **No Meshtastic code is utilized by or included in this repository.**
+- **[Meshtastic](https://meshtastic.org/)** – The Meshtastic protocol specification and firmware were the reference for the mesh networking implementation. The protobuf wire format, channel encryption scheme (AES-CTR), PKI encryption (X25519 + AES-256-CCM; until coh7 this said XChaCha20-Poly1305, which was wrong), and radio parameters are all modeled on Meshtastic project's open documentation. **No Meshtastic code is utilized by or included in this repository.**
 
 - **[meshtastic-lite](https://github.com/jstockdale/meshtastic-lite)** – Header-only C/C++ Meshtastic LoRa protocol stack for embedded systems.
 

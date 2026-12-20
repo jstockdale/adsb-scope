@@ -42,6 +42,12 @@
 >    Meshtastic v2.5+ uses the CCM scheme, so interop of the wired path
 >    with real devices is unverified and doubtful; treat pki.h as the
 >    fix-in-waiting for pending items #1/#8.
+>    **coh8 (2026-11-27):** neither of the two is used any more. The
+>    wired path, receive and send, is `meshtastic_pkc.c` + `meshtastic_dm.h`:
+>    the CCM scheme, written from RFC 7748 and RFC 3610 with no Meshtastic
+>    code, tested in `harness/meshy/`. `meshtastic_pki.h` (its header says
+>    it was extracted from Meshtastic's GPL sources) and the XChaCha20
+>    section of `meshtastic_crypto.h` are still in the tree, unused.
 > 7. **Pending list.**  Webapp items #12 (emergency-squawk toast) and
 >    #13 (device-timestamp replay clock) are already implemented in
 >    adsb_scope.htm.
