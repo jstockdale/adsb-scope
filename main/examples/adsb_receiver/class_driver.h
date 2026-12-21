@@ -196,6 +196,7 @@ typedef struct {
     uint32_t ring_dropped_mark; // transfers dropped by the ring since the mark
     uint32_t usb_starved_mark;  // endpoint found dry since the mark
     uint32_t log_dropped_mark;  // log lines dropped since the mark
+    uint32_t sd_rows_dropped;   // CSV rows the SD log could not take (card busy or away too long), since boot
 } adsb_stats_t;
 
 // Start a fresh observation period: the extremes and the "since the mark"
