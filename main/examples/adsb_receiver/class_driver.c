@@ -2875,6 +2875,20 @@ void demodulate(uint8_t *source, int length)
         s_log_bytes_s = bytes_s;
         s_log_dropped_win = dropped_total - s_win_log_dropped0;
         if (cap_pm < s_min_capture_permille) s_min_capture_permille = cap_pm;
+        // Radio samples lost in this window: say so when it happens, with
+        // the time, so a log shows what else was going on.
+        {
+            static uint32_t ring_dropped_prev = 0;
+            const uint32_t rd = s_ring.dropped;
+            if (rd != ring_dropped_prev) {
+                char _ts[32]; log_format_timestamp(_ts, sizeof(_ts));
+                adsb_logq_printf("%sRING: %lu transfers dropped in the last %lu ms (ring max %lu%%, capture %lu.%lu%%)\n",
+                                 _ts, (unsigned long)(rd - ring_dropped_prev), (unsigned long)(win_us / 1000),
+                                 (unsigned long)(s_ring.max_fill * 100 / (ADSB_RING_SLOTS - 1)),
+                                 (unsigned long)(cap_pm / 10), (unsigned long)(cap_pm % 10));
+                ring_dropped_prev = rd;
+            }
+        }
         if (dec_pm > s_peak_decode_permille) s_peak_decode_permille = dec_pm;
         s_decode_stack_free = (uint32_t)(uxTaskGetStackHighWaterMark(NULL) * sizeof(StackType_t));
         // Once a minute, on the log itself, so a recorded log shows how
@@ -3427,9 +3441,12 @@ static void adsb_decode_task(void *arg)
             static bool first_read_logged = false;
             if (!first_read_logged) {
                 first_read_logged = true;
-                ESP_LOGI(TAG, "First read OK, stack HWM: %u free, heap: %s",
+                int64_t t_chk = esp_timer_get_time();
+                bool heap_ok = heap_caps_check_integrity_all(true);
+                t_chk = esp_timer_get_time() - t_chk;
+                ESP_LOGI(TAG, "First read OK, stack HWM: %u free, heap: %s (checked in %lld ms)",
                          (unsigned)(uxTaskGetStackHighWaterMark(NULL) * sizeof(StackType_t)),
-                         heap_caps_check_integrity_all(true) ? "OK" : "CORRUPT");
+                         heap_ok ? "OK" : "CORRUPT", (long long)(t_chk / 1000));
             }
         }
 
