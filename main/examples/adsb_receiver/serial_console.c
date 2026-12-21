@@ -1255,7 +1255,7 @@ static void cmd_top(void) {
         return;
     }
     printf("  CPU use over 1 s, as %% of one core (2 cores at %d MHz)\n", CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ);
-    printf("  %-18s %4s %4s %7s\n", "task", "core", "prio", "cpu");
+    printf("  %-18s %4s %4s %7s %12s\n", "task", "core", "prio", "cpu", "stack free");
     for (UBaseType_t k = 0; k < nb; k++) {
         int best = -1;
         uint64_t best_d = 0;
@@ -1277,8 +1277,11 @@ static void cmd_top(void) {
         if (b[best].xCoreID == tskNO_AFFINITY) snprintf(core, sizeof(core), "any");
         else snprintf(core, sizeof(core), "%d", (int)b[best].xCoreID);
 #endif
-        printf("  %-18s %4s %4u %5u.%u%%\n", b[best].pcTaskName, core,
-               (unsigned)b[best].uxCurrentPriority, permille / 10, permille % 10);
+        // the least free stack the task has had since it started, in bytes
+        // (StackType_t is a byte on this port)
+        printf("  %-18s %4s %4u %5u.%u%% %10u B\n", b[best].pcTaskName, core,
+               (unsigned)b[best].uxCurrentPriority, permille / 10, permille % 10,
+               (unsigned)(b[best].usStackHighWaterMark * sizeof(StackType_t)));
     }
     free(a); free(b); free(done);
 }
