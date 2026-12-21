@@ -31,6 +31,7 @@
 #include "esp_random.h"
 #include "nvs_flash.h"
 #include "nvs.h"
+#include "nvs_safe.h"
 #include "mbedtls/ecdh.h"
 #include "mbedtls/ecp.h"
 
@@ -144,10 +145,8 @@ static inline void meshy_channels_load(void) {
     g_meshy_channels.node_short_name[MESHY_SHORT_NAME_LEN - 1] = '\0';
 }
 
-/**
- * Save channel config to NVS. Call after any modification.
- */
-static inline void meshy_channels_save(void) {
+static inline void meshy_channels_save_now(void *arg) {
+    (void)arg;
     nvs_handle_t nvs;
     if (nvs_open(MESHY_CH_NVS_NAMESPACE, NVS_READWRITE, &nvs) != ESP_OK) {
         ESP_LOGE("MESHY_CH", "Failed to open NVS for writing");
@@ -163,6 +162,34 @@ static inline void meshy_channels_save(void) {
         ESP_LOGI("MESHY_CH", "Saved %d extra channel(s)", g_meshy_channels.count);
     }
     nvs_close(nvs);
+}
+
+/**
+ * Save channel config to NVS. Call after any modification. Safe from any
+ * task: the write runs on an internal-RAM stack (nvs_safe.h). Called from
+ * the LVGL task, the console and meshy_start() - the key pair a fresh board
+ * generates there is saved here.
+ */
+static inline void meshy_channels_save(void) {
+    nvs_safe_run(meshy_channels_save_now, NULL);
+}
+
+static inline void meshy_channels_erase_now(void *arg) {
+    (void)arg;
+    nvs_handle_t nvs;
+    if (nvs_open(MESHY_CH_NVS_NAMESPACE, NVS_READWRITE, &nvs) == ESP_OK) {
+        nvs_erase_all(nvs);
+        nvs_commit(nvs);
+        nvs_close(nvs);
+    }
+}
+
+/**
+ * Erase the Meshy namespace (identity, channels, key pair) from NVS; the
+ * in-memory g_meshy_channels is not touched. Safe from any task.
+ */
+static inline void meshy_channels_erase_nvs(void) {
+    nvs_safe_run(meshy_channels_erase_now, NULL);
 }
 
 /**
