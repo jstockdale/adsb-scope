@@ -45,17 +45,16 @@ from the specification or its author, not from MeshCore's code.
 | ADVERTs: zero-hop (direct, no hops) at start-up and every 90 to 240 minutes (the NodeInfo period setting, held to that range); by flood every 12 hours, the first 12 hours after start, never at start-up | Author Q9; Follow-up 4.2 |
 | A text message is sent only to a contact this device has an ADVERT from, so a stock receiver can match the answer's source hash to a contact | Follow-up 3 (a stock receiver drops a PAIR-ENC frame from a sender it has no ADVERT of, without decrypting it) |
 | A random wait of 100 ms to 1 s before a frame this node originates | Author Q15 |
+| Then channel activity detection before every frame (answers included): busy, back to receiving, again in 120 to 360 ms; busy for 15 s, the frame is dropped. CAD settings per spreading factor from Semtech's SX126x CAD note (AN1200.48), from memory of its table; `meshy cad <s>` measures what they detect. On the board (2026-12-21): us-ca 2.1-3.3 % of back-to-back checks find activity, au-narrow (same SF7 / 62.5 kHz, a frequency nobody here uses) 0.8 %: it detects traffic, with about 1 % false detections, which cost at most a 120-360 ms wait | Author Q15 |
+| One history of packets seen: 160 packet hashes, every type, ACKs included, oldest replaced first, a hit not reordering it. Ahead of meshy at our pin, which keeps two; adsb-scope keeps its own ring and no longer calls `already_seen` / `mark_seen` | Author Q6 (R7.Q4) |
+| A text message goes direct along the contact's route when one is known (from its PATH return, or its last flood), else by flood; direct, the wait for its ACK is 6 s, 2 s longer each attempt. A direct message given up drops the route, so the next goes by flood; it is not itself sent again by flood | Follow-up 2; Author Q5 ("shorter for direct"); meshy notes R4.Q5 (no automatic flood fallback) |
 | Our own frames are marked seen when built, so relayed copies show as `[ECHO]` | meshy team answer 5 (specification section 19 step 4) |
 
 ## Not done, or open
 
-- **Channel activity detection** before transmitting (Author Q15: stock
-  devices check the channel after the random wait, and wait 120-360 ms
-  while it is busy). Not done: the radio driver's CAD is not wired up.
-- **One duplicate history** (Author Q6, R7.Q4: one ring for all packets,
-  ACKs included). meshy at d33fd14 keeps two; its maintainers will change
-  what is behind `already_seen` / `mark_seen` when the ruling lands
-  (meshy team answer 2). This device calls only those two.
+- **meshy and R7.Q4.** This device keeps its own 160-slot ring now; when
+  meshy's `already_seen` / `mark_seen` change to one ring (meshy team
+  answer 2), the two can be compared and the local one dropped.
 - **Settled by the follow-up:** the PATH-return plaintext has no
   timestamp (Follow-up 1), and the path orientation is as described above
   (Follow-up 2).

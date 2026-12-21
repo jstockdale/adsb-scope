@@ -1240,6 +1240,43 @@ The author's follow-up (2026-12-21) found a PATH return this device builds corre
 the pack's known answer. Six seeded bugs were tried against it; every one
 that changes behaviour is caught.
 
+**Then the three left over** (2026-12-21):
+- **Channel activity detection** before every MeshCore frame. Busy: back
+  to receiving, and again 120-360 ms later. Busy for 15 s: the frame is
+  dropped. `meshy status` counts the busy checks, and `meshy cad <s>`
+  measures what detection finds. The SX126x driver gained `set_cad()`
+  (`patches/cpp_bus_driver_adsb_scope.patch`, regenerated and re-checked
+  against upstream).
+- **One history of 160 packet hashes**, ACKs included, oldest replaced
+  first (Author Q6).
+- **Direct sending.** Text messages go direct along a contact's route
+  when one is known, with a 6 s ACK wait. A direct message given up drops
+  the route, so the next one goes by flood.
+
+`test_meshcore` has 267 checks (the 160-slot ring is checked slot by
+slot). Seven bugs seeded into the new code were all caught.
+
+**Measured on the board (2026-12-21):**
+- **Adverts:** every one went out zero-hop, with its CAD check first, and
+  none by flood at start-up.
+- **CAD probe:**
+
+| Setting | Checks | Found activity |
+|---|---|---|
+| us-ca (live network) | 4,607 / 2,286 / 1,728 | 3.3 % / 2.4 % / 2.1 % |
+| au-narrow (same SF7 / 62.5 kHz, quiet frequency) | 1,728 | 0.8 % |
+| spec-default (915 MHz, 250 kHz, SF10) | 1,646 | 1.6 % |
+
+  No check went unanswered.
+- **Stack:** meshy_rx kept 3,184-4,080 B free, meshy_tx 3,236 B.
+- **Stability:** no reset; ADS-B unaffected.
+
+**Not run on the air:**
+- **Direct sending:** it needs a contact whose PATH return gives a route,
+  which needs a MeshCore device that sends this one a text.
+- **A busy channel before one of our own frames:** none of the five
+  adverts' CAD checks found activity.
+
 Harness: `test_meshcore`, 43 checks.
 
 **On the board** (us-ca: 910.525 MHz, 62.5 kHz, SF7):
