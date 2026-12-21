@@ -15,6 +15,7 @@
 #include "usb_stream.h"
 #include "gain_ctl.h"
 #include "adsb_fmt.h"
+#include "adsb_cpr.h"     // CPR position decoding (pure C, tested in harness/fields)
 #include <math.h>
 #include <stdarg.h>
 #include <stdatomic.h>
@@ -54,7 +55,8 @@ extern void sd_io_give(void);
 // of the end of its buffer).
 _Static_assert(MQTT_BATCH_SLOTS >= ADSB_MAX_AIRCRAFT, "MQTT batch smaller than the aircraft table");
 _Static_assert(ADSB_LIST_BUF_SIZE - 80 > (ADSB_MAX_AIRCRAFT - 1) * ADSB_LIST_ROW_LEN, "aircraft list buffer too small");
-#define AIRCRAFT_MAX_AGE_US   60000000LL   // 60 seconds
+#define AIRCRAFT_MAX_AGE_US   60000000LL   // 60 seconds: counted as active, listed
+#define AIRCRAFT_FORGET_US   180000000LL   // 3 minutes: removed (the scope shows aircraft this long)
 
 #define ADSB_READER_TASK_STACK  (8 * 1024)
 // The reader only moves finished USB transfers into the sample ring, and
@@ -437,96 +439,22 @@ static cpr_cache_t *cpr_get(uint32_t icao) {
     return &cpr_cache[oldest_slot];
 }
 
+// Global decode from the cached even and odd frames (adsb_cpr.c); the
+// newer of the two gives the position. Pairs more than CPR_MAX_AGE_US apart
+// are refused.
 static int cpr_decode(cpr_cache_t *c) {
-    #define NL(lat) ((lat) == 0 ? 59 : (int)(2*M_PI / acos(1 - (1-cos(M_PI/30.0)) / pow(cos(M_PI/180.0*(lat)),2))))
-
-    // Reject stale pairs
     int64_t age = c->even_ts - c->odd_ts;
     if (age < 0) age = -age;
     if (age > CPR_MAX_AGE_US) return 0;
-
-    double lat_even = c->even_lat / 131072.0;
-    double lat_odd  = c->odd_lat  / 131072.0;
-
-    int j = (int)floor(59 * lat_even - 60 * lat_odd + 0.5);
-
-    double rlat_even = (360.0 / 60) * (((j % 60) + 60) % 60 + lat_even);
-    double rlat_odd  = (360.0 / 59) * (((j % 59) + 59) % 59 + lat_odd);
-    if (rlat_even >= 270) rlat_even -= 360;
-    if (rlat_odd  >= 270) rlat_odd  -= 360;
-
-    if (NL(rlat_even) != NL(rlat_odd)) return 0;
-
-    // Use the most recently received frame
-    double rlat = (c->even_ts >= c->odd_ts) ? rlat_even : rlat_odd;
-    int nl = NL(rlat);
-
-    double lon_even = c->even_lon / 131072.0;
-    double lon_odd  = c->odd_lon  / 131072.0;
-
-    int ni_even = nl > 1 ? nl : 1;
-    int ni_odd  = (nl - 1) > 1 ? (nl - 1) : 1;
-
-    int m;
-    double rlon;
-    if (c->even_ts >= c->odd_ts) {
-        m    = (int)floor(lon_even * (nl - 1) - lon_odd * nl + 0.5);
-        rlon = (360.0 / ni_even) * (((m % ni_even) + ni_even) % ni_even + lon_even);
-    } else {
-        m    = (int)floor(lon_even * (nl - 1) - lon_odd * nl + 0.5);
-        rlon = (360.0 / ni_odd) * (((m % ni_odd) + ni_odd) % ni_odd + lon_odd);
-    }
-    if (rlon >= 180) rlon -= 360;
-
-    c->lat = rlat;
-    c->lon = rlon;
-    return 1;
+    return adsb_cpr_global(c->even_lat, c->even_lon, c->odd_lat, c->odd_lon,
+                           c->odd_ts > c->even_ts, &c->lat, &c->lon);
 }
 
-// Local CPR decode: decode a single CPR frame against a known reference position.
-// Works when we already have a valid position from a previous global decode.
-// The aircraft must be within ~180 nm of the reference — always true for recent positions.
-static double fmod_pos(double a, double b) {
-    double r = fmod(a, b);
-    return r < 0 ? r + b : r;
-}
-
+// Local decode of one frame against a known position (adsb_cpr.c). Valid
+// within half a zone of the reference; anything over 50 nm from it is refused.
 static int cpr_decode_local(double ref_lat, double ref_lon, int raw_lat, int raw_lon,
                             int fflag, double *out_lat, double *out_lon) {
-    double d_lat = fflag ? (360.0 / 59.0) : (360.0 / 60.0);
-    double cprlat = raw_lat / 131072.0;
-    double cprlon = raw_lon / 131072.0;
-
-    // Latitude
-    int j = (int)floor(ref_lat / d_lat) +
-            (int)floor(0.5 + fmod_pos(ref_lat, d_lat) / d_lat - cprlat);
-    double rlat = d_lat * (j + cprlat);
-
-    // Sanity check latitude
-    if (rlat < -90 || rlat > 90) return 0;
-
-    // Longitude
-    int nl = NL(rlat);
-    int ni = fflag ? ((nl - 1) > 1 ? (nl - 1) : 1) : (nl > 1 ? nl : 1);
-    double d_lon = 360.0 / ni;
-
-    int m = (int)floor(ref_lon / d_lon) +
-            (int)floor(0.5 + fmod_pos(ref_lon, d_lon) / d_lon - cprlon);
-    double rlon = d_lon * (m + cprlon);
-
-    if (rlon >= 180) rlon -= 360;
-    if (rlon < -180) rlon += 360;
-
-    // Sanity: reject if decoded position is >50 nm from reference
-    // (local decode is valid within ~180 nm, but 50 nm catches errors early)
-    double dlat = rlat - ref_lat;
-    double dlon = (rlon - ref_lon) * cos(ref_lat * M_PI / 180.0);
-    double dist_nm = sqrt(dlat * dlat + dlon * dlon) * 60.0;
-    if (dist_nm > 50.0) return 0;
-
-    *out_lat = rlat;
-    *out_lon = rlon;
-    return 1;
+    return adsb_cpr_local(ref_lat, ref_lon, raw_lat, raw_lon, fflag != 0, 50.0, out_lat, out_lon);
 }
 
 // ============================================================
@@ -543,6 +471,7 @@ typedef struct {
     double lat, lon;
     int squawk;
     int has_position;
+    int has_heading;            // a heading has been received (0 deg is a heading)
     int64_t last_seen;
     int active;
     uint32_t msg_count;
@@ -588,7 +517,7 @@ static void aircraft_expire(void) {
     int64_t now = esp_timer_get_time();
     for (int i = 0; i < AIRCRAFT_TABLE_SIZE; i++)
         if (aircraft_table[i].active &&
-            (now - aircraft_table[i].last_seen) > AIRCRAFT_MAX_AGE_US)
+            (now - aircraft_table[i].last_seen) > AIRCRAFT_FORGET_US)
             aircraft_table[i].active = 0;
 }
 
@@ -1795,7 +1724,7 @@ void adsb_set_sort(int col, bool ascending) {
 typedef struct {
     uint32_t icao;
     char callsign[9];
-    uint8_t has_position;
+    uint8_t has_position, has_heading;
     int altitude, speed, heading;
     double lat, lon;
     float dist_km;
@@ -1847,6 +1776,7 @@ int adsb_format_aircraft_list(char *buf, int bufsize) {
         r->icao = a->icao;
         memcpy(r->callsign, a->callsign, sizeof(r->callsign));
         r->has_position = a->has_position ? 1 : 0;
+        r->has_heading = a->has_heading ? 1 : 0;
         r->altitude = a->altitude;
         r->speed = a->speed;
         r->heading = a->heading;
@@ -1909,7 +1839,7 @@ int adsb_format_aircraft_list(char *buf, int bufsize) {
         }
 
         char hdg_str[12] = "---";
-        if (ac->heading > 0) {
+        if (ac->has_heading) {     // (up to coh8: heading > 0, so due north showed as unknown)
             snprintf(hdg_str, sizeof(hdg_str), "%3d", (int)ac->heading);
         }
 
@@ -2329,6 +2259,18 @@ void on_msg(mode_s_t *self, struct mode_s_msg *mm)
 
     if (!aircraft_mutex) return;
     xSemaphoreTake(aircraft_mutex, portMAX_DELAY);
+    // Aircraft not heard for AIRCRAFT_FORGET_US leave the table, at most
+    // once a second. Until coh8 aircraft_expire() was never called: an
+    // aircraft back after an hour kept its old position as the reference
+    // for local CPR decoding, and never got a new ICAO: line.
+    {
+        static int64_t last_expire_us = 0;
+        const int64_t t = esp_timer_get_time();
+        if (t - last_expire_us >= 1000000LL) {
+            last_expire_us = t;
+            aircraft_expire();
+        }
+    }
     aircraft_t *ac = aircraft_get(icao);
     ac->last_seen = esp_timer_get_time();
     ac->msg_count++;
@@ -2561,12 +2503,14 @@ void on_msg(mode_s_t *self, struct mode_s_msg *mm)
     // Velocity (DF17, TC 19, subtypes 1-4)
     if (mm->msgtype == 17 && mm->metype == 19) {
         if (mm->mesub == 1 || mm->mesub == 2) {
-            ac->speed = mm->velocity;
-            // Heading is computed from EW/NS velocity components in mode_s_decode
-            // and is always valid when velocity > 0 (heading_is_valid is only
-            // meaningful for subtypes 3/4 which carry airborne magnetic heading).
-            if (mm->velocity)
+            // Speed and track over ground, when both components were sent
+            // (mode_s_decode leaves velocity 0 otherwise); up to coh8 a
+            // message without them set the speed to 0.
+            if (mm->velocity) {
+                ac->speed = mm->velocity;
                 ac->heading = mm->heading;
+                ac->has_heading = 1;
+            }
             // vert_rate raw=0 means "not available" per DO-260B
             if (mm->vert_rate) {
                 ac->vert_rate = mm->vert_rate_sign
@@ -2574,8 +2518,10 @@ void on_msg(mode_s_t *self, struct mode_s_msg *mm)
                               :  ((mm->vert_rate - 1) * 64);
             }
         } else if (mm->mesub == 3 || mm->mesub == 4) {
-            if (mm->heading_is_valid)
+            if (mm->heading_is_valid) {
                 ac->heading = mm->heading;
+                ac->has_heading = 1;
+            }
         }
     }
 
@@ -4052,6 +3998,7 @@ int adsb_get_aircraft_for_scope(scope_aircraft_t *out, int max_count)
         s->altitude = a->altitude;
         s->speed = a->speed;
         s->heading = a->heading;
+        s->has_heading = a->has_heading;
         s->lat = a->lat;
         s->lon = a->lon;
         s->has_position = a->has_position;

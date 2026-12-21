@@ -30,7 +30,8 @@
 typedef struct
 {
     // Internal state
-    uint32_t icao_cache[sizeof(uint32_t) * MODE_S_ICAO_CACHE_LEN * 2]; // Recently seen ICAO addresses cache
+    uint32_t icao_cache[MODE_S_ICAO_CACHE_LEN * 2]; // Recently seen ICAO addresses: (address, time) pairs
+                                                    // (was declared 4x this size, as in libmodes: 24 kB unused)
 
     // Configuration
     int fix_errors; // Single bit error correction if true

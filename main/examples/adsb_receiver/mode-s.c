@@ -644,7 +644,11 @@ void mode_s_decode(mode_s_t *self, struct mode_s_msg *mm, unsigned char *msg)
     {
         // If this is DF 11 or DF 17 and the checksum was ok, we can add this
         // address to the list of recently seen addresses.
-        if (mm->crcok && mm->errorbit == -1)
+        // DF18 only with CF 0: the other control fields carry TIS-B track
+        // numbers, anonymous and non-ICAO addresses, which must not vouch
+        // for a reply's address/parity or admit a repair (up to coh8 every
+        // DF18 address went in).
+        if (mm->crcok && mm->errorbit == -1 && (mm->msgtype != 18 || (msg[0] & 7) == 0))
         {
             uint32_t addr = (mm->aa1 << 16) | (mm->aa2 << 8) | mm->aa3;
             add_recently_seen_icao_addr(self, addr);
@@ -695,44 +699,45 @@ void mode_s_decode(mode_s_t *self, struct mode_s_msg *mm, unsigned char *msg)
             // Airborne Velocity Message
             if (mm->mesub == 1 || mm->mesub == 2)
             {
+                // Ground speed (DO-260B 2.2.3.2.6.1): each component is sent
+                // as speed + 1 (0 = not available), in knots, or in 4 kt
+                // steps for subtype 2 (supersonic). Up to coh8 the raw value
+                // was used: every speed read about 1.4 kt high, and subtype 2
+                // a quarter of the truth.
+                const int ew_raw = ((msg[5] & 3) << 8) | msg[6];
+                const int ns_raw = ((msg[7] & 0x7f) << 3) | ((msg[8] & 0xe0) >> 5);
+                const int step = (mm->mesub == 2) ? 4 : 1;
                 mm->ew_dir = (msg[5] & 4) >> 2;
-                mm->ew_velocity = ((msg[5] & 3) << 8) | msg[6];
+                mm->ew_velocity = ew_raw ? (ew_raw - 1) * step : 0;
                 mm->ns_dir = (msg[7] & 0x80) >> 7;
-                mm->ns_velocity = ((msg[7] & 0x7f) << 3) | ((msg[8] & 0xe0) >> 5);
+                mm->ns_velocity = ns_raw ? (ns_raw - 1) * step : 0;
                 mm->vert_rate_source = (msg[8] & 0x10) >> 4;
                 mm->vert_rate_sign = (msg[8] & 0x8) >> 3;
                 mm->vert_rate = ((msg[8] & 7) << 6) | ((msg[9] & 0xfc) >> 2);
-                // Compute velocity and angle from the two speed components
-                mm->velocity = sqrt(mm->ns_velocity * mm->ns_velocity +
-                                    mm->ew_velocity * mm->ew_velocity);
-                if (mm->velocity)
+                mm->velocity = 0;
+                mm->heading = 0;
+                if (ew_raw && ns_raw)
                 {
-                    int ewv = mm->ew_velocity;
-                    int nsv = mm->ns_velocity;
-                    double heading;
-
-                    if (mm->ew_dir)
-                        ewv *= -1;
-                    if (mm->ns_dir)
-                        nsv *= -1;
-                    heading = atan2(ewv, nsv);
-
-                    // Convert to degrees.
-                    mm->heading = heading * 360 / (M_PI * 2);
-                    // We don't want negative values but a 0-360 scale.
-                    if (mm->heading < 0)
-                        mm->heading += 360;
-                }
-                else
-                {
-                    mm->heading = 0;
+                    // Speed and track over ground, both rounded
+                    const int ewv = mm->ew_dir ? -mm->ew_velocity : mm->ew_velocity;
+                    const int nsv = mm->ns_dir ? -mm->ns_velocity : mm->ns_velocity;
+                    mm->velocity = (int)lround(sqrt((double)ewv * ewv + (double)nsv * nsv));
+                    if (mm->velocity)
+                    {
+                        int h = (int)lround(atan2(ewv, nsv) * 180.0 / M_PI);
+                        if (h < 0)
+                            h += 360;
+                        mm->heading = h % 360;
+                        mm->heading_is_valid = 1;
+                    }
                 }
             }
             else if (mm->mesub == 3 || mm->mesub == 4)
             {
+                // Heading (magnetic or true), 10 bits of 360/1024 deg; up to
+                // coh8 only the top 7 were used (2.8 deg steps)
                 mm->heading_is_valid = msg[5] & (1 << 2);
-                mm->heading = (360.0 / 128) * (((msg[5] & 3) << 5) |
-                                               (msg[6] >> 3));
+                mm->heading = (int)lround((((msg[5] & 3) << 8) | msg[6]) * (360.0 / 1024)) % 360;
             }
         }
     }

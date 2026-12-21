@@ -4921,7 +4921,7 @@ namespace Lvgl_Ui
             }
 
             // Heading line
-            if (g_scope_ac[i].heading > 0) {
+            if (g_scope_ac[i].has_heading) {
                 double hdg_rad = g_scope_ac[i].heading * M_PI / 180.0;
                 int32_t hlen = selected ? 22 : 12;
                 int32_t hx = ax + (int32_t)(hlen * sin(hdg_rad));
