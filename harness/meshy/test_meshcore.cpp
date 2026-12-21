@@ -15,6 +15,7 @@
 
 #include "meshcore_node.h"
 #include "meshcore_public_channel.inc"
+#include "mc_vectors.h"   // the specification author's known answers (gen_mc_vectors.py)
 
 using namespace mcnode;
 
@@ -28,6 +29,12 @@ static void init(Node &n, uint8_t fill) {
     uint8_t seed[32];
     memset(seed, fill, sizeof seed);
     CHECK(node_init(n, seed, kPublicChannelPsk, sizeof kPublicChannelPsk) == mc::Status::Ok, "node_init");
+}
+
+static size_t unhex(const char *s, uint8_t *out, size_t cap) {
+    size_t n = 0;
+    for (; s[0] && s[1] && n < cap; s += 2) { unsigned v; sscanf(s, "%2x", &v); out[n++] = (uint8_t)v; }
+    return n;
 }
 
 static RxEvent rx(Node &n, const uint8_t *f, size_t len) {
@@ -158,6 +165,33 @@ int main(int argc, char **argv) {
         CHECK(mc::encode_frame(af, mc::byte_span{ g, sizeof g }, &gl) == mc::Status::Ok, "ack frame 2");
         ev = rx(A, g, gl);
         CHECK(ev.kind == Kind::Ack && !ev.ack_matched, "a foreign ack matched");
+    }
+
+    // 4b. the specification author's known answer (grp_txt_flood_public_channel):
+    //     the public channel's key is the pack's, the receive path reads the
+    //     frame, its packet hash is the pack's, and our sender, given the same
+    //     timestamp, name and text, builds the very same bytes (group text
+    //     has no random nonce)
+    {
+        uint8_t psk[16], want[mc::kMaxFrameSize], hash_want[8], built[mc::kMaxFrameSize];
+        CHECK(unhex(MC_GRP_PUBLIC_PSK, psk, sizeof psk) == sizeof kPublicChannelPsk &&
+              !memcmp(psk, kPublicChannelPsk, sizeof psk) && kPublicChannelHash == MC_GRP_PUBLIC_CHAN_HASH,
+              "the firmware's public channel key is not the pack's");
+        size_t wl = unhex(MC_GRP_PUBLIC_FRAME, want, sizeof want);
+        unhex(MC_GRP_PUBLIC_HASH, hash_want, sizeof hash_want);
+        mc::Frame fr;
+        uint8_t h[8];
+        CHECK(mc::decode_frame(mc::const_byte_span{ want, wl }, fr) == mc::Status::Ok &&
+              mc::packet_hash(fr, h) == mc::Status::Ok && !memcmp(h, hash_want, 8), "known answer: packet hash");
+        Node K;
+        uint8_t seed[32]; memset(seed, 0x4b, sizeof seed);
+        node_init(K, seed, kPublicChannelPsk, sizeof kPublicChannelPsk);
+        ev = rx(K, want, wl);
+        CHECK(ev.kind == Kind::ChannelText && !strcmp(ev.name, MC_GRP_PUBLIC_NAME) && !strcmp(ev.text, MC_GRP_PUBLIC_TEXT) &&
+              ev.timestamp == MC_GRP_PUBLIC_TS, "known answer read: %s '%s' '%s' %u", kind_name(ev.kind), ev.name, ev.text,
+              (unsigned)ev.timestamp);
+        size_t bl = build_channel_text(A, (uint32_t)MC_GRP_PUBLIC_TS, MC_GRP_PUBLIC_NAME, MC_GRP_PUBLIC_TEXT, built);
+        CHECK(bl == wl && !memcmp(built, want, wl), "known answer: our sender builds other bytes (%zu, want %zu)", bl, wl);
     }
 
     // 5. what is not a frame
