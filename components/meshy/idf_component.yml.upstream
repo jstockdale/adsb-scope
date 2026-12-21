@@ -1,0 +1,15 @@
+version: "1.0.1"
+description: "C++17 library for LoRa mesh protocols: wire-compatible with subsets of the Meshtastic and MeshCore protocols (unaffiliated with either)"
+url: https://github.com/jstockdale/meshy
+repository: https://github.com/jstockdale/meshy.git
+license: BSD-3-Clause
+dependencies:
+  idf: ">=5.4"
+files:
+  exclude:
+    - "tests/**/*"
+    - "examples/**/*"
+    - "scripts/**/*"
+    - "tools/**/*"
+    - ".github/**/*"
+    - ".claude/**/*"

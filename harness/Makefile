@@ -31,7 +31,7 @@ CC     ?= gcc
 PYTHON ?= python3
 CFLAGS := -std=gnu17 -O2 -Wall
 LDLIBS := -lm
-BINS   := test_fields host_mode_s host_mode_s_plain host_mode_s_df18off host_mode_s_baseline test_fix_c test_batch test_ring sim_gain test_fmt test_link test_wifi_sup test_pkc test_dm sim_device
+BINS   := test_fields host_mode_s host_mode_s_plain host_mode_s_df18off host_mode_s_baseline test_fix_c test_batch test_ring sim_gain test_fmt test_link test_wifi_sup sim_device
 
 all: $(BINS)
 
@@ -84,28 +84,29 @@ test_link: link/test_link.c $(APP)/console_link.c $(APP)/console_link.h
 test_wifi_sup: wifi/test_wifi_sup.c $(APP)/wifi_sup.c $(APP)/wifi_sup.h
 	$(CC) $(CFLAGS) -Wextra -I$(APP) -o $@ wifi/test_wifi_sup.c $(APP)/wifi_sup.c
 
-# The encryption of Meshtastic direct messages (meshtastic_pkc.c) against
-# answers from another implementation; meshy/pkc_vectors.h is committed.
-test_pkc: meshy/test_pkc.c meshy/pkc_port_host.c meshy/pkc_vectors.h $(APP)/meshtastic_pkc.c $(APP)/meshtastic_pkc.h
-	$(CC) $(CFLAGS) -Wextra -I$(APP) -o $@ meshy/test_pkc.c meshy/pkc_port_host.c $(APP)/meshtastic_pkc.c
-
-# Whole direct-message frames through meshtastic_dm.h, the code the radio
-# task calls (C++, like the rest of the Meshtastic headers).
+# The encryption of Meshtastic direct messages, which the firmware takes from
+# meshy (components/meshy), and the application's own direct-message frame
+# builder (meshtastic_dm.h), against answers from another implementation
+# (meshy/pkc_vectors.h, committed), and the receive path the radio task runs.
+# meshy needs mbedTLS: built here for the host from ESP-IDF's own copy (the
+# version the firmware links), at MBEDTLS_SRC. Without it test_meshy is
+# skipped with a notice. Up to coh8 the application had an implementation of
+# its own (meshtastic_pkc.c, checked by test_pkc and test_dm).
 CXX ?= g++
-test_dm: meshy/test_dm.cpp meshy/pkc_port_host.c meshy/pkc_vectors.h $(APP)/meshtastic_dm.h $(APP)/meshtastic_pkc.c $(APP)/meshtastic_pkc.h $(APP)/meshtastic_pb.h $(APP)/meshtastic_packet.h
-	$(CC) $(CFLAGS) -I$(APP) -c -o meshy/pkc.o $(APP)/meshtastic_pkc.c
-	$(CC) $(CFLAGS) -I$(APP) -c -o meshy/pkc_port_host.o meshy/pkc_port_host.c
-	$(CXX) -std=gnu++17 -O2 -Wall -Wextra -I$(APP) -Imeshy -o $@ meshy/test_dm.cpp meshy/pkc.o meshy/pkc_port_host.o
-	rm -f meshy/pkc.o meshy/pkc_port_host.o
-
-# The same PKC checks as RV32 code, built with the firmware's compiler and run
-# under an emulator (optional, not part of check): needs ESP-IDF's
-# riscv32-esp-elf-gcc on the PATH and qemu-riscv32 (package qemu-user).
-pkc-rv32:
-	@command -v riscv32-esp-elf-gcc >/dev/null 2>&1 || { echo "pkc-rv32 needs riscv32-esp-elf-gcc: source ESP-IDF's export.sh first"; exit 1; }
-	@command -v qemu-riscv32 >/dev/null 2>&1 || { echo "pkc-rv32 needs qemu-riscv32: sudo apt install qemu-user"; exit 1; }
-	riscv32-esp-elf-gcc -march=rv32imac_zicsr_zifencei -mabi=ilp32 -O2 -std=gnu17 -Wall -ffreestanding -nostartfiles -static -mno-relax -Wl,--no-relax -I$(APP) -Imeshy -o /tmp/pkc_rv32 meshy/pkc_rv32.c meshy/pkc_port_host.c $(APP)/meshtastic_pkc.c -lc -lgcc
-	qemu-riscv32 /tmp/pkc_rv32
+IDF_DIR ?= $(if $(IDF_PATH),$(IDF_PATH),$(HOME)/esp/esp-idf-v5.4.1)
+MBEDTLS_SRC ?= $(IDF_DIR)/components/mbedtls/mbedtls
+MESHY_INC := ../components/meshy/include
+.cache/mbedtls/libmbedcrypto.a:
+	@test -f "$(MBEDTLS_SRC)/library/aes.c" || { echo "no mbedTLS source at $(MBEDTLS_SRC): set IDF_PATH or MBEDTLS_SRC"; exit 1; }
+	mkdir -p .cache/mbedtls/obj
+	cd .cache/mbedtls/obj && for f in $(abspath $(MBEDTLS_SRC))/library/*.c; do $(CC) -O2 -I$(abspath $(MBEDTLS_SRC))/include -I$(abspath $(MBEDTLS_SRC))/library -c $$f -o $$(basename $$f .c).o || exit 1; done
+	ar rcs $@ .cache/mbedtls/obj/*.o
+test_meshy: meshy/test_meshy.cpp meshy/pkc_vectors.h $(APP)/meshtastic_dm.h .cache/mbedtls/libmbedcrypto.a $(wildcard $(MESHY_INC)/meshy/*.h)
+	$(CXX) -std=gnu++17 -O2 -Wall -Wextra -I$(APP) -I$(MESHY_INC) -I$(MBEDTLS_SRC)/include -Imeshy -o $@ meshy/test_meshy.cpp .cache/mbedtls/libmbedcrypto.a
+# check runs it when it can be built
+run-test-meshy:
+	@if test -f "$(MBEDTLS_SRC)/library/aes.c"; then $(MAKE) --no-print-directory test_meshy && ./test_meshy; \
+	else echo "SKIPPED: test_meshy (meshy's direct-message encryption) - no mbedTLS source at $(MBEDTLS_SRC); set IDF_PATH"; fi
 
 # Regenerate meshy/pkc_vectors.h (needs the Python 'cryptography' package;
 # the output is reproducible, so this should change nothing).
@@ -135,8 +136,7 @@ check: all
 	./test_fmt
 	./test_link
 	./test_wifi_sup
-	./test_pkc
-	./test_dm
+	$(MAKE) --no-print-directory run-test-meshy
 	@if command -v node >/dev/null 2>&1; then node link/check_page_inject.js; \
 	 elif command -v gjs >/dev/null 2>&1; then gjs link/check_page_inject.js; \
 	 else echo "SKIPPED: link/check_page_inject.js (the web app against lines a Meshtastic sender can cause) - neither node nor gjs is installed"; fi
@@ -156,8 +156,7 @@ check-quick: all
 	./test_fmt
 	./test_link
 	./test_wifi_sup
-	./test_pkc
-	./test_dm
+	$(MAKE) --no-print-directory run-test-meshy
 	@if command -v node >/dev/null 2>&1; then node link/check_page_inject.js; \
 	 elif command -v gjs >/dev/null 2>&1; then gjs link/check_page_inject.js; \
 	 else echo "SKIPPED: link/check_page_inject.js (the web app against lines a Meshtastic sender can cause) - neither node nor gjs is installed"; fi
@@ -195,6 +194,6 @@ page-profile:
 	node page/browser_profile.js
 
 clean:
-	rm -f $(BINS) old_batch_size *.so
+	rm -f $(BINS) test_meshy old_batch_size *.so
 
-.PHONY: all check check-quick bench clean esptool-js page-deps page-profile pkc-vectors pkc-rv32
+.PHONY: all check check-quick bench clean esptool-js page-deps page-profile pkc-vectors run-test-meshy
