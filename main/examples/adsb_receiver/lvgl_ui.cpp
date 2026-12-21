@@ -6671,13 +6671,9 @@ namespace Lvgl_Ui
                             memcpy(saved_short, g_meshy_channels.node_short_name, sizeof(saved_short));
                         }
 
-                        // Erase NVS — clean slate
-                        nvs_handle_t nvs;
-                        if (nvs_open(MESHY_CH_NVS_NAMESPACE, NVS_READWRITE, &nvs) == ESP_OK) {
-                            nvs_erase_all(nvs);
-                            nvs_commit(nvs);
-                            nvs_close(nvs);
-                        }
+                        // Erase NVS — clean slate (on an internal-RAM stack:
+                        // this runs in the LVGL task, whose stack is in PSRAM)
+                        meshy_channels_erase_nvs();
 
                         // Rebuild in-memory struct from zero
                         memset(&g_meshy_channels, 0, sizeof(g_meshy_channels));
