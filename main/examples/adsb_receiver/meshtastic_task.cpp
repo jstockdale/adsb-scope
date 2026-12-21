@@ -212,8 +212,9 @@ static void meshy_sd_create(void) {
 static void meshy_sd_flush(void) {
     if (!meshy_ch.initialized || meshy_sd_buf_pos == 0) return;
     int n = meshy_sd_buf_pos;
-    sd_log_ch_flush(&meshy_ch, meshy_sd_buf, n);
-    if (meshy_ch.initialized) {
+    // Cleared only when the rows are on the card: a busy card or a failed
+    // write keeps them for the next flush (up to coh8 they were dropped).
+    if (sd_log_ch_flush(&meshy_ch, meshy_sd_buf, n) == 1) {
         meshy_sd_buf_pos = 0;
         meshy_sd_last_sync = esp_timer_get_time();
         sd_log_record_flush(SD_FLUSH_CH_MESHY);

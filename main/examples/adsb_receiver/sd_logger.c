@@ -153,15 +153,16 @@ bool sd_log_ch_reopen(sd_log_ch_t *ch)
     return true;
 }
 
-void sd_log_ch_flush(sd_log_ch_t *ch, const char *buf, int len)
+int sd_log_ch_flush(sd_log_ch_t *ch, const char *buf, int len)
 {
-    if (!ch->initialized || len <= 0) return;
+    if (len <= 0) return 1;                 // nothing to write: done
+    if (!ch->initialized) return -1;
 
     // SPI bus watchdog: if a prior flush detected FAT corruption, refuse
     // all further writes to prevent additional damage.
-    if (s_sd_bus_failed) return;
+    if (s_sd_bus_failed) return -1;
 
-    if (!sd_io_take(5000)) return;
+    if (!sd_io_take(5000)) return 0;        // card busy: try again later, keep the data
 
     // Reopen handle if it was closed after a prior error.
     // Fenced: fopen triggers SPI DMA for directory/FAT reads.
@@ -189,7 +190,7 @@ void sd_log_ch_flush(sd_log_ch_t *ch, const char *buf, int len)
                     sd_safe_shutdown();
                 }
             }
-            return;
+            return -1;
         }
     }
 
@@ -229,7 +230,7 @@ void sd_log_ch_flush(sd_log_ch_t *ch, const char *buf, int len)
                 sd_safe_shutdown();
             }
         }
-        return;
+        return -1;
     }
 
     // ── Dirty flag watchdog ──────────────────────────────────────────
@@ -252,7 +253,7 @@ void sd_log_ch_flush(sd_log_ch_t *ch, const char *buf, int len)
         ch->fp = NULL;
         ch->initialized = false;
         sd_io_give();
-        return;
+        return -1;
     }
 
     sd_io_give();
@@ -260,6 +261,7 @@ void sd_log_ch_flush(sd_log_ch_t *ch, const char *buf, int len)
     ch->flush_fail_count = 0;
     ESP_LOGI(ch->tag, "SD flush: %d bytes in %lld ms",
              len, elapsed_us / 1000);
+    return 1;
 }
 
 void sd_log_record_flush(int channel) {
