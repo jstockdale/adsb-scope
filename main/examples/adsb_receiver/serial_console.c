@@ -1020,8 +1020,8 @@ static void cmd_meshy(const char *subcmd, const char *arg) {
         if (st.running) {
             printf("  Frequency: %.3f MHz\n", st.freq_mhz);
             printf("  Nodes:     %lu known\n", (unsigned long)st.known_nodes);
-            printf("  RX:        %lu packets (%lu decoded)\n",
-                   (unsigned long)st.rx_packets, (unsigned long)st.rx_decoded);
+            printf("  RX:        %lu packets (%lu decoded), %lu refused for a bad CRC\n",
+                   (unsigned long)st.rx_packets, (unsigned long)st.rx_decoded, (unsigned long)st.rx_crc_errors);
             printf("  TX:        %lu packets\n", (unsigned long)st.tx_packets);
             {
                 extern void meshy_relay_stats(uint32_t *sent, uint32_t *yielded, uint32_t *dropped);
