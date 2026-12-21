@@ -337,6 +337,7 @@ typedef struct {
     double bearing_deg;
     uint32_t msg_count;
     int32_t age_ms;      // milliseconds since last seen
+    int has_heading;     // a heading has been received (0 deg is due north, not "unknown")
 } scope_aircraft_t;
 
 // Get active aircraft with computed distance/bearing from receiver.
