@@ -1216,9 +1216,29 @@ both. `meshcore_node.h`, on meshy's MeshCore side, does the protocol work:
   text messages to this node from a known contact, and ACKs to its own.
 - **Sends:** a signed ADVERT (once GPS, NTP or PPS has set the clock),
   group text, and text messages.
-- **Does not:** relay, or acknowledge a text message it receives. How an
-  ACK is routed back is not in what meshy exposes yet; a question for the
-  specification's author.
+- **Does not:** relay.
+
+**After the specification author's answers** (2026-12-20; every rule and
+its source in `docs/MESHCORE.md`):
+- **ACKs:** a plain text message that came by flood is answered with a
+  PATH return carrying its path and the 6-byte ACK; one that came direct,
+  with a direct 6-byte ACK along the route back. A signed one gets the
+  4-byte ACK; a CLI one gets none. The answer goes out 200 ms after the
+  message.
+- **Repeats:** our own text messages are repeated with the next `attempt`
+  (12 s, 3 s longer each time, to attempt 7), and the ACK of any attempt
+  ends it. A PATH return to us is matched like an ACK and gives the route.
+- **Held messages:** a message from a sender with no ADVERT yet is held
+  for 5 minutes.
+- **Scoped floods** are received.
+- **Names** lose `[ ] \ : , ? *` and are cut whole.
+- **ADVERTs:** by flood at start and every 12 h, zero-hop every 90 to
+  240 min.
+- **Transmit wait:** 100 ms to 1 s before transmitting.
+
+`test_meshcore` has 92 checks, including two-hop paths, a late ACK, and
+the pack's known answer. Six seeded bugs were tried against it; every one
+that changes behaviour is caught.
 
 Harness: `test_meshcore`, 43 checks.
 
