@@ -1038,19 +1038,86 @@ static void meshy_pki_sync(void) {
 
 // An acknowledgement the session built for a message addressed to us, waiting
 // for the TX task. One slot, like the session's own: a newer one replaces it.
-static struct { bool used; uint8_t len; uint32_t for_id; uint8_t frame[MESH_MAX_PAYLOAD]; } s_ack;
+// MeshCore's answer to a text message (an ACK, or a PATH return carrying
+// one) uses the same slot: it is due 200 ms after the message arrived, and
+// is sent then without the random wait (specification author, Q2).
+static struct { bool used; bool no_backoff; uint8_t len; uint32_t for_id, due_ms; uint8_t frame[MESH_MAX_PAYLOAD]; } s_ack;
+
+// What this device does with a frame in MeshCore mode (RX task only). The
+// log lines take the Meshtastic side's forms, so the web app and the log
+// tools read them: a node is shown by the first four bytes of its key, a
+// packet by the first four of its hash, hops as hop:0/<hops taken>.
+// A text message's answer, from the RX task to the TX task (Session lock not
+// needed: the event is the RX task's own).
+static void meshcore_queue_reply(const mcnode::RxEvent &ev, uint32_t id, uint32_t arrived_ms) {
+    if (ev.reply_len == 0) {
+        if (ev.no_reply_why)
+            MESHY_LOGI("[DM] id:%08lx from !%08lx not acknowledged: %s", (unsigned long)id, (unsigned long)ev.from,
+                       ev.no_reply_why);
+        return;
+    }
+    taskENTER_CRITICAL(&s_relay_mux);
+    memcpy(s_ack.frame, ev.reply, ev.reply_len);
+    s_ack.len = (uint8_t)ev.reply_len;
+    s_ack.for_id = id;
+    s_ack.due_ms = arrived_ms + mcnode::kAckDelayMs;
+    s_ack.no_backoff = true;
+    s_ack.used = true;
+    taskEXIT_CRITICAL(&s_relay_mux);
+    MESHY_LOGI("[ACK] for id:%08lx from !%08lx: %s queued (%u bytes)", (unsigned long)id, (unsigned long)ev.from,
+               ev.reply_how, (unsigned)ev.reply_len);
+}
+
+// A group text or a text message to us: into the history, the SD log and
+// the console log (RX task only).
+static void meshcore_deliver_text(const mcnode::RxEvent &ev, uint32_t id, float rssi, float snr) {
+    static char name_safe[4 * (mcnode::kNameMax + 1)], text_safe[4 * (mcnode::kTextMax + 1)];
+    s_stats.rx_decoded++;
+    const bool dm = ev.kind == mcnode::Kind::DirectText;
+    // A group text names its sender only inside the text: shown by the
+    // contact of that name, else by a number made from the name.
+    uint32_t from = ev.from;
+    if (!dm) {
+        int c = ev.name[0] ? mcnode::find_contact(*s_mc, ev.name) : -1;
+        from = c >= 0 ? mcnode::node_num_of(s_mc->contacts[c].pubkey) : (meshDjb2Hash(ev.name) | 1u);
+    }
+    static meshy_msg_t msg;
+    memset(&msg, 0, sizeof msg);
+    msg.from = from;
+    msg.to = dm ? s_mc_node_num : MESH_ADDR_BROADCAST;
+    msg.id = id;
+    msg.channel_idx = dm ? -1 : 0;
+    msg.rssi = rssi; msg.snr = snr;
+    msg.hop_limit = 0; msg.hop_start = ev.hops;
+    msg.portnum = PORT_TEXT_MESSAGE;
+    snprintf(msg.text, sizeof msg.text, "%s", ev.text);
+    msg.text_len = strlen(msg.text);
+    snprintf(msg.long_name, sizeof msg.long_name, "%s", ev.name);
+    msg.rx_time_ms = esp_log_timestamp();
+    msg.rx_count = 1;
+    msg.is_pki = dm;
+    meshy_sd_log_msg(&msg);
+    s_msg_history[s_msg_write_idx] = msg;
+    s_msg_write_idx = (s_msg_write_idx + 1) % MESHY_MSG_HISTORY;
+    if (s_msg_count < MESHY_MSG_HISTORY) s_msg_count++;
+    meshy_console_safe(name_safe, sizeof name_safe, ev.name[0] ? ev.name : "?", sizeof ev.name);
+    MESHY_LOGI("[TEXT] !%08lx (%s) id:%08lx RSSI:%.0f SNR:%.1f hop:0/%u ch:%s",
+               (unsigned long)from, name_safe, (unsigned long)id, rssi, snr, ev.hops, dm ? "PKI" : "0");
+    MESHY_LOGI("  \"%s\"", meshy_console_safe(text_safe, sizeof text_safe, ev.text, ev.text_len));
+}
 
 // What this device does with a frame in MeshCore mode (RX task only). The
 // log lines take the Meshtastic side's forms, so the web app and the log
 // tools read them: a node is shown by the first four bytes of its key, a
 // packet by the first four of its hash, hops as hop:0/<hops taken>.
 static void meshcore_on_frame(const uint8_t *raw, size_t len, float rssi, float snr) {
-    static mcnode::RxEvent ev;
+    static mcnode::RxEvent ev;            // ~0.6 kB (it carries the reply frame): RX task only
+    const uint32_t arrived_ms = esp_log_timestamp();
     xSemaphoreTake(s_session_mutex, portMAX_DELAY);
-    mcnode::handle_frame(*s_mc, raw, len, ev);
+    mcnode::handle_frame(*s_mc, raw, len, arrived_ms, ev);
     xSemaphoreGive(s_session_mutex);
     const uint32_t id = meshy_mc_frame_id(raw, len);
-    static char name_safe[4 * (mcnode::kNameMax + 1)], text_safe[4 * (mcnode::kTextMax + 1)];
+    static char name_safe[4 * (mcnode::kNameMax + 1)];
 
     switch (ev.kind) {
     case mcnode::Kind::Duplicate:
@@ -1084,52 +1151,39 @@ static void meshcore_on_frame(const uint8_t *raw, size_t len, float rssi, float 
                        (unsigned long)ev.from, shortn, (unsigned long)id, rssi, snr, ev.hops);
             MESHY_LOGI("  pos:%.6f,%.6f alt:0", ev.lat, ev.lon);
         }
+        // A message held because its sender had no ADVERT yet can be opened now.
+        for (;;) {
+            xSemaphoreTake(s_session_mutex, portMAX_DELAY);
+            const bool got = mcnode::next_held(*s_mc, esp_log_timestamp(), ev);
+            xSemaphoreGive(s_session_mutex);
+            if (!got) break;
+            MESHY_LOGI("[DM] a held message from !%08lx opens now that its ADVERT has come", (unsigned long)ev.from);
+            meshcore_deliver_text(ev, id, rssi, snr);
+            meshcore_queue_reply(ev, id, esp_log_timestamp());
+        }
         return;
     }
     case mcnode::Kind::ChannelText:
-    case mcnode::Kind::DirectText: {
-        s_stats.rx_decoded++;
-        const bool dm = ev.kind == mcnode::Kind::DirectText;
-        // A group text names its sender only inside the text: shown by the
-        // contact of that name, else by a number made from the name.
-        uint32_t from = ev.from;
-        if (!dm) {
-            int c = ev.name[0] ? mcnode::find_contact(*s_mc, ev.name) : -1;
-            from = c >= 0 ? mcnode::node_num_of(s_mc->contacts[c].pubkey) : (meshDjb2Hash(ev.name) | 1u);
-        }
-        static meshy_msg_t msg;
-        memset(&msg, 0, sizeof msg);
-        msg.from = from;
-        msg.to = dm ? s_mc_node_num : MESH_ADDR_BROADCAST;
-        msg.id = id;
-        msg.channel_idx = dm ? -1 : 0;
-        msg.rssi = rssi; msg.snr = snr;
-        msg.hop_limit = 0; msg.hop_start = ev.hops;
-        msg.portnum = PORT_TEXT_MESSAGE;
-        snprintf(msg.text, sizeof msg.text, "%s", ev.text);
-        msg.text_len = strlen(msg.text);
-        snprintf(msg.long_name, sizeof msg.long_name, "%s", ev.name);
-        msg.rx_time_ms = esp_log_timestamp();
-        msg.rx_count = 1;
-        msg.is_pki = dm;
-        meshy_sd_log_msg(&msg);
-        s_msg_history[s_msg_write_idx] = msg;
-        s_msg_write_idx = (s_msg_write_idx + 1) % MESHY_MSG_HISTORY;
-        if (s_msg_count < MESHY_MSG_HISTORY) s_msg_count++;
-        meshy_console_safe(name_safe, sizeof name_safe, ev.name[0] ? ev.name : "?", sizeof ev.name);
-        MESHY_LOGI("[TEXT] !%08lx (%s) id:%08lx RSSI:%.0f SNR:%.1f hop:0/%u ch:%s",
-                   (unsigned long)from, name_safe, (unsigned long)id, rssi, snr, ev.hops, dm ? "PKI" : "0");
-        MESHY_LOGI("  \"%s\"", meshy_console_safe(text_safe, sizeof text_safe, ev.text, ev.text_len));
-        if (dm) MESHY_LOGI("[DM] from !%08lx: not acknowledged - this device does not send MeshCore ACKs yet",
-                           (unsigned long)from);
+        meshcore_deliver_text(ev, id, rssi, snr);
         return;
-    }
+    case mcnode::Kind::DirectText:
+        meshcore_deliver_text(ev, id, rssi, snr);
+        meshcore_queue_reply(ev, id, arrived_ms);
+        return;
+    case mcnode::Kind::Held:
+        MESHY_LOGI("[DM] id:%08lx for this node from a sender with no ADVERT yet: held %lu s for it",
+                   (unsigned long)id, (unsigned long)(mcnode::kHoldMs / 1000));
+        return;
     case mcnode::Kind::Ack:
         if (ev.ack_matched) {
             s_stats.rx_decoded++;
-            MESHY_LOGI("[DM] delivered to !%08lx (%s): its ACK arrived", (unsigned long)ev.from,
-                       meshy_console_safe(name_safe, sizeof name_safe, ev.name, sizeof ev.name));
+            MESHY_LOGI("[DM] delivered to !%08lx (%s): the ACK of attempt %u arrived", (unsigned long)ev.from,
+                       meshy_console_safe(name_safe, sizeof name_safe, ev.name, sizeof ev.name), ev.attempt);
         }
+        return;
+    case mcnode::Kind::Route:
+        MESHY_LOGI("MeshCore route to !%08lx (%s): %u hops", (unsigned long)ev.from,
+                   meshy_console_safe(name_safe, sizeof name_safe, ev.name, sizeof ev.name), ev.hops);
         return;
     case mcnode::Kind::AdvertRefused:
         MESHY_LOGI("ADVERT from !%08lx refused: %s", (unsigned long)ev.from,
@@ -1137,6 +1191,8 @@ static void meshcore_on_frame(const uint8_t *raw, size_t len, float rssi, float 
                                                                           : "not newer than the last one from that key");
         return;
     default:
+        // Includes group text under another key with the same channel byte:
+        // routine, so not logged as an error (specification author, Q11).
         if (s_log_undecoded) {
             MESHY_LOGI("MeshCore frame %s: route %u type %u, %u hops, %u bytes (%s)", mcnode::kind_name(ev.kind),
                        ev.route_type, ev.payload_type, ev.hops, (unsigned)len, meshy::meshcore::to_string(ev.status));
@@ -1249,6 +1305,8 @@ static void meshy_rx_task(void *arg) {
                 memcpy(s_ack.frame, s_session.pendingAckBytes(), s_session.pendingAckLen());
                 s_ack.len = (uint8_t)s_session.pendingAckLen();
                 s_ack.for_id = result.packet.id;
+                s_ack.due_ms = esp_log_timestamp();
+                s_ack.no_backoff = false;
                 s_ack.used = true;
                 taskEXIT_CRITICAL(&s_relay_mux);
                 s_session.clearPendingAck();
@@ -1362,7 +1420,7 @@ static uint32_t s_nodeinfo_next_ms = 0;
  * Handles the full send_data → set_tx → poll → return-to-RX sequence.
  * Returns true on success (TX_DONE received within 5s).
  */
-static bool transmit_frame(const uint8_t *frame, size_t frame_len) {
+static bool transmit_frame(const uint8_t *frame, size_t frame_len, bool no_backoff = false) {
     // A LoRa payload is 1..255 bytes. Up to coh8 a 256-byte frame (a
     // 233-byte text with ok_to_mqtt on) went to the radio as length 0.
     if (frame_len == 0 || frame_len > 255) {
@@ -1371,9 +1429,13 @@ static bool transmit_frame(const uint8_t *frame, size_t frame_len) {
     }
 
     // CSMA/CA random backoff (before taking mutex — don't block RX during backoff)
-    // MeshCore: a random wait of up to a second (the specification leaves
-    // the timing to the implementation; meshy has none yet)
-    uint32_t delay = s_mc_mode ? esp_random() % 1000u : meshTxDelayMs(s_session.preset);
+    // MeshCore: a random wait of 100 ms to 1 s before a frame this node
+    // originates; not below 100 ms, where two nodes would clash (specification
+    // author, Q15). Not before a reply that is due (Q2). Channel activity
+    // detection after the wait, as the author describes, is not done yet.
+    uint32_t delay = no_backoff ? 0u
+                   : s_mc_mode ? 100u + esp_random() % 901u
+                   : meshTxDelayMs(s_session.preset);
     if (delay > 0) {
         ESP_LOGI(TAG, "CSMA/CA backoff: %lu ms", (unsigned long)delay);
         vTaskDelay(pdMS_TO_TICKS(delay));
@@ -1449,6 +1511,12 @@ static bool transmit_frame(const uint8_t *frame, size_t frame_len) {
 // MeshCore's announcement: a signed ADVERT with this node's name. Receivers
 // keep only one newer than the last they accepted from this key, so it is
 // sent only with a clock that GPS, NTP or PPS has set.
+// Zero-hop reaches the neighbours; a flood ADVERT, which crosses the mesh,
+// goes out at start and every 12 hours (specification author, Q9: local
+// ADVERTs every 60 to 240 min, 90 recommended; flood ones every 6 to 12 h).
+static uint32_t s_mc_flood_advert_ms = 0;
+static bool     s_mc_flood_advert_sent = false;
+#define MESHY_MC_FLOOD_ADVERT_MS (12u * 3600u * 1000u)
 static bool transmit_advert(void) {
     if (!time_manager_is_trusted_fn()) {
         MESHY_LOGI("[TX:ADVERT] not sent: the clock is not set yet (GPS or NTP); MeshCore nodes would refuse it");
@@ -1456,16 +1524,19 @@ static bool transmit_advert(void) {
     }
     const char *long_name = meshy_channels_long_name();
     static uint8_t frame[meshy::meshcore::kMaxFrameSize];
+    const bool flood = !s_mc_flood_advert_sent ||
+                       (int32_t)(esp_log_timestamp() - s_mc_flood_advert_ms) >= (int32_t)MESHY_MC_FLOOD_ADVERT_MS;
     xSemaphoreTake(s_session_mutex, portMAX_DELAY);
-    size_t frame_len = mcnode::build_advert(*s_mc, (uint32_t)time(nullptr), long_name, frame);
+    size_t frame_len = mcnode::build_advert(*s_mc, (uint32_t)time(nullptr), long_name, flood, frame);
     xSemaphoreGive(s_session_mutex);
     if (frame_len == 0) { ESP_LOGE(TAG, "Failed to build ADVERT"); return false; }
     if (!transmit_frame(frame, frame_len)) return false;
     s_stats.tx_packets++;
     meshy_mc_note_sent(meshy_mc_frame_id(frame, frame_len));
+    if (flood) { s_mc_flood_advert_sent = true; s_mc_flood_advert_ms = esp_log_timestamp(); }
     static char safe[4 * 40 + 1];
-    MESHY_LOGI("[TX:ADVERT] \"%s\" (!%08lx)", meshy_console_safe(safe, sizeof safe, long_name, 40),
-               (unsigned long)s_mc_node_num);
+    MESHY_LOGI("[TX:ADVERT] \"%s\" (!%08lx, %s)", meshy_console_safe(safe, sizeof safe, long_name, 40),
+               (unsigned long)s_mc_node_num, flood ? "by flood" : "zero-hop");
     return true;
 }
 
@@ -1509,10 +1580,17 @@ static bool transmit_nodeinfo(void) {
     return false;
 }
 
+static uint32_t meshy_announce_period_ms(void) {
+    uint32_t m = g_settings.meshy_nodeinfo_period_m;
+    if (s_mc_mode) m = m < 90 ? 90 : m > 240 ? 240 : m;
+    return m * 60u * 1000u;
+}
+
 static void meshy_tx_task(void *arg) {
     ESP_LOGI(TAG, "TX task started");
     s_nodeinfo_sent = false;
     s_nodeinfo_next_ms = esp_log_timestamp() + 60000u;   // first NODEINFO a minute after start
+    s_mc_flood_advert_sent = false;
 
     while (s_running) {
         // An acknowledgement owed to the sender of a message addressed to us
@@ -1520,16 +1598,43 @@ static void meshy_tx_task(void *arg) {
             static uint8_t ack_frame[MESH_MAX_PAYLOAD];
             uint8_t ack_len = 0; uint32_t ack_for = 0;
             taskENTER_CRITICAL(&s_relay_mux);
-            if (s_ack.used) {
-                ack_len = s_ack.len; ack_for = s_ack.for_id;
+            bool no_backoff = false;
+            if (s_ack.used && (int32_t)(esp_log_timestamp() - s_ack.due_ms) >= 0) {
+                ack_len = s_ack.len; ack_for = s_ack.for_id; no_backoff = s_ack.no_backoff;
                 memcpy(ack_frame, s_ack.frame, ack_len);
                 s_ack.used = false;
             }
             taskEXIT_CRITICAL(&s_relay_mux);
-            if (ack_len && transmit_frame(ack_frame, ack_len)) {
+            if (ack_len && transmit_frame(ack_frame, ack_len, no_backoff)) {
                 s_stats.tx_acks++; s_stats.tx_packets++;
-                MESHY_LOGI("[ACK] for id:%08lx to !%08lx", (unsigned long)ack_for,
-                           (unsigned long)meshReadU32LE(ack_frame));
+                if (s_mc_mode) {
+                    meshy_mc_note_sent(meshy_mc_frame_id(ack_frame, ack_len));
+                    MESHY_LOGI("[ACK] sent for id:%08lx", (unsigned long)ack_for);
+                } else {
+                    MESHY_LOGI("[ACK] for id:%08lx to !%08lx", (unsigned long)ack_for,
+                               (unsigned long)meshReadU32LE(ack_frame));
+                }
+            }
+        }
+
+        // MeshCore: our text messages with no ACK yet, repeated with the next
+        // attempt when their wait is over, until attempt 7 (Q5)
+        if (s_mc_mode && s_mc) {
+            static uint8_t retry_frame[meshy::meshcore::kMaxFrameSize];
+            int c = -1; uint8_t att = 0; bool gave_up = false;
+            uint32_t to = 0;
+            xSemaphoreTake(s_session_mutex, portMAX_DELAY);
+            const size_t rl = mcnode::next_retry(*s_mc, esp_log_timestamp(), retry_frame, &c, &att, &gave_up);
+            if (c >= 0) to = mcnode::node_num_of(s_mc->contacts[c].pubkey);
+            xSemaphoreGive(s_session_mutex);
+            if (gave_up) {
+                MESHY_LOGI("[DM] to !%08lx NOT delivered: no ACK after attempt %u - given up", (unsigned long)to, att);
+            } else if (rl && transmit_frame(retry_frame, rl)) {
+                s_stats.tx_packets++;
+                const uint32_t rid = meshy_mc_frame_id(retry_frame, rl);
+                meshy_mc_note_sent(rid);
+                MESHY_LOGI("[TX:DM] to !%08lx id:%08lx repeated, attempt %u (no ACK yet)", (unsigned long)to,
+                           (unsigned long)rid, att);
             }
         }
 
@@ -1556,8 +1661,7 @@ static void meshy_tx_task(void *arg) {
             if (!s_nodeinfo_sent) {
                 if (transmit_nodeinfo()) {
                     s_nodeinfo_sent = true;
-                    uint32_t period_ms = (uint32_t)g_settings.meshy_nodeinfo_period_m * 60 * 1000;
-                    s_nodeinfo_next_ms = esp_log_timestamp() + period_ms;
+                    s_nodeinfo_next_ms = esp_log_timestamp() + meshy_announce_period_ms();
                 }
                 vTaskDelay(pdMS_TO_TICKS(4000));  // let NODEINFO propagate before text
             }
@@ -1685,8 +1789,7 @@ static void meshy_tx_task(void *arg) {
             if ((int32_t)(esp_log_timestamp() - s_nodeinfo_next_ms) >= 0) {
                 const bool sent = transmit_nodeinfo();
                 if (sent) s_nodeinfo_sent = true;
-                const uint32_t period_ms = (uint32_t)g_settings.meshy_nodeinfo_period_m * 60 * 1000;
-                s_nodeinfo_next_ms = esp_log_timestamp() + (sent ? period_ms : 60000u);
+                s_nodeinfo_next_ms = esp_log_timestamp() + (sent ? meshy_announce_period_ms() : 60000u);
             }
         }
     }
@@ -1823,7 +1926,7 @@ extern "C" bool meshy_start(void) {
         }
         uint8_t seed[32];
         if (!s_mc || !meshy_mc_seed(seed) ||
-            mcnode::node_init(*s_mc, seed, kPublicChannelPsk, sizeof kPublicChannelPsk) != meshy::meshcore::Status::Ok) {
+            mcnode::node_init(*s_mc, seed, kPublicChannelPsk, sizeof kPublicChannelPsk, esp_random) != meshy::meshcore::Status::Ok) {
             memset(seed, 0, sizeof seed);
             ESP_LOGE(TAG, "MeshCore mode: no identity (memory, NVS or Ed25519) - not started");
             return false;
