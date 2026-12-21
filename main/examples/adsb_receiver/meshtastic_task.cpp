@@ -48,9 +48,28 @@ extern "C" bool sd_is_mounted(void);
 #include "cpp_bus_driver_library.h"
 #include "t_display_p4_config.h"
 
-// Meshtastic protocol library
-#define MESH_CRYPTO_USE_MBEDTLS 1
-#include "meshtastic.h"
+// Meshtastic protocol library: meshy (components/meshy, github.com/jstockdale/meshy,
+// pin in VENDOR.md). Up to coh8 a pre-release copy of it lived in this
+// directory as meshtastic_*.h, with an encryption of direct messages of the
+// application's own (meshtastic_pkc.c).
+//
+// meshy has one random-number generator for the whole program (packet ids,
+// the extra nonce of direct messages, ACKs). The RX and TX tasks both reach
+// it, so it is locked; the library never takes the lock twice. The lock is
+// created on first use, before any task can race for it.
+static SemaphoreHandle_t meshy_rng_mutex(void) {
+    static StaticSemaphore_t buf;
+    static SemaphoreHandle_t m = nullptr;
+    static portMUX_TYPE mux = portMUX_INITIALIZER_UNLOCKED;
+    taskENTER_CRITICAL(&mux);
+    if (!m) m = xSemaphoreCreateMutexStatic(&buf);
+    taskEXIT_CRITICAL(&mux);
+    return m;
+}
+#define MESHY_RNG_LOCK()   xSemaphoreTake(meshy_rng_mutex(), portMAX_DELAY)
+#define MESHY_RNG_UNLOCK() xSemaphoreGive(meshy_rng_mutex())
+#include <meshy/meshy.h>
+#define MESHTASTIC_DM_IMPLEMENTATION
 #include "meshtastic_dm.h"
 #include "esp_random.h"
 #include "esp_attr.h"   // EXT_RAM_BSS_ATTR
@@ -110,6 +129,11 @@ static Cpp_Bus_Driver::Xl95x5  *s_xl9535  = nullptr;
 
 static MeshSession s_session;
 static bool s_running = false;
+// MeshSession is not reentrant (meshy docs/API.md, "Threading"): the RX task
+// (processRx) and the TX task (the builders, packet ids) take this around
+// every call. Up to coh8 nothing did, and both used the packet history and
+// the id generator at once.
+static SemaphoreHandle_t s_session_mutex = nullptr;
 
 // ─── Task Handles ───────────────────────────────────────────────────────────
 
@@ -137,7 +161,7 @@ typedef struct {
 static struct { bool used; uint32_t id, to, sent_ms; } s_dm_sent[MESHY_DM_SENT];
 static portMUX_TYPE s_dm_mux = portMUX_INITIALIZER_UNLOCKED;   // TX task files, RX task matches
 
-static int  s_pkc_selftest = -1;       // mpkc_selftest() at start: 0 passed
+static int  s_pkc_selftest = -1;       // meshy_pkc_selftest() at start: 0 passed
 static bool s_pkc_key_ok   = false;    // stored public key belongs to the private key
 
 // ─── Node Table ─────────────────────────────────────────────────────────────
@@ -481,8 +505,14 @@ static void update_node_from_packet(const MeshRxResult *result) {
             strncpy(node->long_name, user.long_name, sizeof(node->long_name) - 1);
             strncpy(node->short_name, user.short_name, sizeof(node->short_name) - 1);
             node->hw_model = user.hw_model;
-            // Store public key for PKI DM decryption
-            if (user.public_key_len == 32) {
+            // The key the session holds for this node (meshy's key store) is
+            // the first one heard; a NODEINFO with another one is reported and
+            // not taken, since anyone can send a NODEINFO under any node number.
+            // Up to coh8 the newest key replaced the old one.
+            if (result->key_mismatch) {
+                MESHY_LOGI("PKI: !%08lx announced a public key other than the one held for it - the held key is kept",
+                           (unsigned long)node->node_num);
+            } else if (user.public_key_len == 32) {
                 memcpy(node->public_key, user.public_key, 32);
                 node->public_key_len = 32;
             }
@@ -516,85 +546,10 @@ static void update_node_from_packet(const MeshRxResult *result) {
     xSemaphoreGive(s_node_mutex);
 }
 
-// ─── PKI DM Decryption Fallback ─────────────────────────────────────────────
-//
-// Called when channel-based decryption fails. A Meshtastic direct message
-// has channel hash 0, is addressed to one node, and is encrypted for that
-// node alone (meshtastic_pkc.h: X25519, SHA-256, AES-256-CCM).
-//
-// Until coh8 this tried XChaCha20-Poly1305 with a 16-byte tag, which is not
-// what Meshtastic sends, so no real direct message could ever be opened.
-
-static bool try_pki_decrypt(const uint8_t *raw, size_t raw_len,
-                             float rssi, float snr,
-                             MeshRxResult *result)
-{
-    // Need our private key
-    const uint8_t *our_priv = meshy_pki_private_key();
-    if (!our_priv) return false;
-
-    // Parse header (minimum check)
-    if (raw_len < sizeof(MeshPacketHeader)) return false;
-    if (!meshParsePacket(raw, raw_len, &result->packet)) return false;
-
-    result->packet.rssi = rssi;
-    result->packet.snr  = snr;
-
-    // Only attempt PKI for packets addressed specifically to us (not broadcast)
-    if (!meshIsDmFor(&result->packet, s_session.node_num)) return false;
-
-    // Look up sender's public key from node table
-    uint8_t sender_pubkey[32];
-    bool found_key = false;
-
-    xSemaphoreTake(s_node_mutex, portMAX_DELAY);
-    for (int i = 0; i < s_node_count; i++) {
-        if (s_nodes[i].node_num == result->packet.from && s_nodes[i].public_key_len == 32) {
-            memcpy(sender_pubkey, s_nodes[i].public_key, 32);
-            found_key = true;
-            break;
-        }
-    }
-    xSemaphoreGive(s_node_mutex);
-
-    if (!found_key) {
-        MESHY_LOGI("PKI: direct message id:%08lx from !%08lx cannot be opened - no public key for that node yet (it arrives with its NodeInfo)",
-                   (unsigned long)result->packet.id, (unsigned long)result->packet.from);
-        return false;
-    }
-
-    // The key for this sender: one X25519 (tens of milliseconds), kept for
-    // the next packet from the same node. Only the RX task comes here.
-    static uint8_t rx_peer[32], rx_mine[32], rx_key[32];
-    static bool    rx_key_valid = false;
-    if (!rx_key_valid || memcmp(rx_peer, sender_pubkey, 32) != 0 || memcmp(rx_mine, our_priv, 32) != 0) {
-        rx_key_valid = false;
-        if (mpkc_derive_key(our_priv, sender_pubkey, rx_key) != 0) {
-            MESHY_LOGI("PKI: the public key held for !%08lx cannot be used", (unsigned long)result->packet.from);
-            return false;
-        }
-        memcpy(rx_peer, sender_pubkey, 32);
-        memcpy(rx_mine, our_priv, 32);             // a key pair reset in Settings must not leave a stale key here
-        rx_key_valid = true;
-    }
-
-    if (!meshOpenDm(&result->packet, rx_key, &result->data)) {
-        // Not an error by itself: the sender may hold an old key of ours, or we an old one of theirs.
-        MESHY_LOGI("PKI: packet id:%08lx from !%08lx is for this node but does not open with the key held for that node",
-                   (unsigned long)result->packet.id, (unsigned long)result->packet.from);
-        return false;
-    }
-
-    result->channel_idx = -1;  // not a channel-based packet
-    result->decrypted = true;
-    result->is_pki = true;
-    result->packet.channel_index = -1;
-
-    ESP_LOGI(TAG, "PKI DM decrypted from !%08lx (port=%d, %zu bytes)",
-             (unsigned long)result->packet.from, result->data.portnum, result->data.payload_len);
-
-    return true;
-}
+// Direct messages (PKI) are opened by MeshSession::processRx, which tries a
+// frame addressed to this node with channel hash 0 as one before the
+// channels, with the key pair loaded into s_session.pki and the sender's key
+// from its NODEINFO (s_session.node_keys).
 
 // ─── Build meshy_msg_t from MeshRxResult ────────────────────────────────────
 
@@ -895,7 +850,9 @@ static void meshy_dm_note_routing(const MeshRxResult *r) {
     taskEXIT_CRITICAL(&s_dm_mux);
     if (!found) return;
 
-    uint32_t reason = meshRoutingError(r->data.payload, r->data.payload_len);
+    MeshRouting routing;
+    uint32_t reason = meshDecodeRouting(r->data.payload, r->data.payload_len, &routing)
+                      ? (uint32_t)routing.error : 0;
 
     uint32_t took = esp_log_timestamp() - sent_ms;
     if (reason == 0 && r->packet.from == to) {
@@ -911,6 +868,47 @@ static void meshy_dm_note_routing(const MeshRxResult *r) {
     }
 }
 
+// Direct-message encryption, checked once the radio's own task runs:
+// known answers through this build's own X25519, SHA-256 and AES-CCM
+// (mbedTLS, with the P4's hardware AES and SHA), once per boot, and whether
+// the stored public key is the one that belongs to the private key - other
+// nodes encrypt to what our NodeInfo tells them. Returns 0, or the step that
+// failed.
+//
+// The answers come from another implementation: the RFC 7748 section 6.1
+// example, and one whole direct-message frame of harness/meshy/pkc_vectors.h
+// (gen_pkc_vectors.py: Python 'cryptography'), the shortest with ok_to_mqtt.
+static int meshy_pkc_selftest(void) {
+    static const uint8_t alice_priv[32] = {
+        0x77, 0x07, 0x6d, 0x0a, 0x73, 0x18, 0xa5, 0x7d, 0x3c, 0x16, 0xc1, 0x72, 0x51, 0xb2, 0x66, 0x45,
+        0xdf, 0x4c, 0x2f, 0x87, 0xeb, 0xc0, 0x99, 0x2a, 0xb1, 0x77, 0xfb, 0xa5, 0x1d, 0xb9, 0x2c, 0x2a };
+    static const uint8_t alice_pub[32] = {
+        0x85, 0x20, 0xf0, 0x09, 0x89, 0x30, 0xa7, 0x54, 0x74, 0x8b, 0x7d, 0xdc, 0xb4, 0x3e, 0xf7, 0x5a,
+        0x0d, 0xbf, 0x3a, 0x0d, 0x26, 0x38, 0x1a, 0xf4, 0xeb, 0xa4, 0xa9, 0x8e, 0xaa, 0x9b, 0x4e, 0x6a };
+    static const uint8_t priv_a[32] = { 0xf9, 0x74, 0x2e, 0xaa, 0xb0, 0x4f, 0x5b, 0xc4, 0xb4, 0xa0, 0x2f, 0x98, 0x85, 0x85, 0xe4, 0xd8, 0x61, 0x8c, 0x42, 0xe0, 0x8a, 0xb3, 0xb8, 0x20, 0x72, 0x0d, 0x32, 0xb4, 0xec, 0x1a, 0x02, 0xf7 };
+    static const uint8_t pub_a[32]  = { 0x87, 0x0e, 0xcb, 0x2e, 0xd6, 0x79, 0x81, 0x11, 0xc0, 0x5c, 0xed, 0x44, 0xd6, 0x47, 0x18, 0x52, 0x57, 0x22, 0x0e, 0xb5, 0xb8, 0x5b, 0x5d, 0xf0, 0x70, 0x91, 0x60, 0x1c, 0x5f, 0xcc, 0x08, 0x32 };
+    static const uint8_t priv_b[32] = { 0x05, 0x0f, 0xfa, 0x9e, 0x0b, 0x71, 0xc4, 0x3f, 0xd8, 0x55, 0x56, 0x76, 0xe6, 0x13, 0x5f, 0x49, 0x7c, 0x6b, 0x8a, 0x1b, 0x19, 0x63, 0xd8, 0xdd, 0xd2, 0x4c, 0xf4, 0x6d, 0xea, 0x72, 0x44, 0x49 };
+    static const uint8_t pub_b[32]  = { 0x39, 0x0d, 0x6c, 0x0a, 0x97, 0xa7, 0xd7, 0x21, 0x2a, 0x48, 0xc3, 0xa2, 0x4c, 0x69, 0x42, 0x5a, 0xef, 0x62, 0xe4, 0xd5, 0x35, 0x6e, 0xac, 0x10, 0x1f, 0x33, 0x65, 0x80, 0xf8, 0x3b, 0x43, 0x59 };
+    static const uint8_t extra[4]   = { 0x59, 0x79, 0x2b, 0xc0 };
+    static const uint8_t text[]     = { 0x74, 0x65, 0x73, 0x74 };
+    static const uint8_t want[]     = { 0x75, 0xf8, 0xbc, 0xcb, 0x3d, 0x61, 0x40, 0x32, 0x4c, 0xa3, 0xc8, 0xc7, 0x29, 0x00, 0x00, 0x00, 0x6a, 0x87, 0xb7, 0xb5, 0x15, 0xe3, 0x19, 0xe3, 0x81, 0xcd, 0x12, 0xf8, 0x13, 0x6b, 0x2f, 0xad, 0xf0, 0x2d, 0x59, 0x79, 0x2b, 0xc0 };
+    static const uint8_t base[32]   = { 9 };
+    uint8_t out[MESH_MAX_PAYLOAD];
+
+    if (!meshX25519DH(alice_priv, base, out) || memcmp(out, alice_pub, 32) != 0) return 1;
+    size_t n = meshBuildDmFrame(out, 0xcbbcf875u, 0x3240613du, 0xc7c8a34cu, 1, priv_a, pub_b, meshReadU32LE(extra),
+                                PORT_TEXT_MESSAGE, text, sizeof text, true);
+    if (n != sizeof want || memcmp(out, want, n) != 0) return 2;
+    uint8_t plain[MESH_MAX_PAYLOAD];
+    MeshData data;
+    size_t m = meshPkiDecrypt(priv_b, pub_a, 0x3240613du, 0xc7c8a34cu, want + MESH_HEADER_LEN, sizeof want - MESH_HEADER_LEN, plain);
+    if (m == 0 || !meshDecodeData(plain, m, &data) || data.payload_len != sizeof text ||
+        memcmp(data.payload, text, sizeof text) != 0) return 3;
+    out[MESH_HEADER_LEN] ^= 1;
+    if (meshPkiDecrypt(priv_b, pub_a, 0x3240613du, 0xc7c8a34cu, out + MESH_HEADER_LEN, n - MESH_HEADER_LEN, plain) != 0) return 4;
+    return 0;
+}
+
 extern "C" int meshy_pkc_status(bool *key_ok, uint8_t public_key[32]) {
     if (key_ok) *key_ok = s_pkc_key_ok;
     const uint8_t *pub = meshy_pki_public_key();
@@ -918,30 +916,42 @@ extern "C" int meshy_pkc_status(bool *key_ok, uint8_t public_key[32]) {
     return s_pkc_selftest;
 }
 
-// Direct-message encryption, checked once the radio's own task runs (this
-// needs about 1.6 KB of stack, more than the task that calls meshy_start()
-// may have): known answers through this build's own AES and SHA, once per
-// boot, and whether the stored public key is the one that belongs to the
-// private key - other nodes encrypt to what our NodeInfo tells them.
 static void meshy_pkc_check(void) {
     if (s_pkc_selftest != 0) {
         uint32_t t0 = esp_log_timestamp();
-        s_pkc_selftest = mpkc_selftest();
+        s_pkc_selftest = meshy_pkc_selftest();
         if (s_pkc_selftest == 0) MESHY_LOGI("PKC self-test passed (%lu ms)", (unsigned long)(esp_log_timestamp() - t0));
         else ESP_LOGE(TAG, "PKC self-test FAILED at step %d - direct messages will not work", s_pkc_selftest);
     }
     const uint8_t *priv = meshy_pki_private_key();
     const uint8_t *pub  = meshy_pki_public_key();
+    static const uint8_t base[32] = { 9 };
     uint8_t derived[32];
     s_pkc_key_ok = false;
     if (priv && pub) {
-        mpkc_public_key(derived, priv);
-        s_pkc_key_ok = memcmp(derived, pub, 32) == 0;
+        s_pkc_key_ok = meshX25519DH(priv, base, derived) && memcmp(derived, pub, 32) == 0;
+        memset(derived, 0, sizeof derived);
         if (s_pkc_key_ok) MESHY_LOGI("PKC key pair consistent");
         else ESP_LOGE(TAG, "PKC: the stored public key does not belong to the private key - "
                            "other nodes cannot reach this one with direct messages (reset the PKI key pair in Settings)");
     }
 }
+
+// The key pair the session decrypts and signs with, kept equal to the one in
+// NVS (Settings can make a new one while the radio runs). Session lock held.
+static void meshy_pki_sync(void) {
+    const uint8_t *priv = meshy_pki_private_key(), *pub = meshy_pki_public_key();
+    if (!priv || !pub) {
+        if (s_session.pki.initialized) s_session.pki.wipe();
+    } else if (!s_session.pki.initialized || memcmp(s_session.pki.public_key, pub, 32) != 0 ||
+               memcmp(s_session.pki.private_key, priv, 32) != 0) {
+        s_session.pki.load(pub, priv);
+    }
+}
+
+// An acknowledgement the session built for a message addressed to us, waiting
+// for the TX task. One slot, like the session's own: a newer one replaces it.
+static struct { bool used; uint8_t len; uint32_t for_id; uint8_t frame[MESH_MAX_PAYLOAD]; } s_ack;
 
 static void meshy_rx_task(void *arg) {
     ESP_LOGI(TAG, "RX task started");
@@ -1028,19 +1038,45 @@ static void meshy_rx_task(void *arg) {
             s_stats.rx_packets++;
             meshy_relay_consider(raw, len, snr);
 
-            // Process through Meshtastic protocol
-            MeshRxResult result;
+            // Process through Meshtastic protocol: parse, dedup, PKI then the
+            // channels, key learning, and the acknowledgement for a message to us
+            static MeshRxResult result;   // RX task only
             memset(&result, 0, sizeof(result));
 
-            bool decoded = s_session.processRx(raw, len, rssi, snr, &result);
-
-            // If channel decrypt failed, try PKI decryption for DMs addressed to us
-            if (!decoded) {
-                decoded = try_pki_decrypt(raw, len, rssi, snr, &result);
+            xSemaphoreTake(s_session_mutex, portMAX_DELAY);
+            meshy_pki_sync();
+            s_session.processRx(raw, len, rssi, snr, &result);
+            if (s_session.pendingAckLen() > 0) {          // read before the next processRx
+                taskENTER_CRITICAL(&s_relay_mux);
+                memcpy(s_ack.frame, s_session.pendingAckBytes(), s_session.pendingAckLen());
+                s_ack.len = (uint8_t)s_session.pendingAckLen();
+                s_ack.for_id = result.packet.id;
+                s_ack.used = true;
+                taskEXIT_CRITICAL(&s_relay_mux);
+                s_session.clearPendingAck();
             }
+            xSemaphoreGive(s_session_mutex);
+            const bool decoded = result.decrypted;
+
             if (!decoded && s_log_undecoded) meshy_log_undecoded(raw, len, rssi, snr);
 
-            if (decoded) {
+            if (decoded && result.is_duplicate) {
+                s_stats.rx_duplicates++;
+                // Heard before (a neighbour's relay, a retransmission) or our
+                // own packet coming back: counted, not delivered again. Up to
+                // coh8 each copy was logged to SD and queued for the UI again.
+                if (result.is_own_echo) {
+                    MESHY_LOGI("[ECHO] our id:%08lx relayed back by a neighbour (relay byte %02x, RSSI:%.0f)",
+                               (unsigned long)result.packet.id, raw[15], rssi);
+                } else if (s_msg_history) {
+                    for (int i = 0; i < s_msg_count; i++) {
+                        if (s_msg_history[i].id == result.packet.id && s_msg_history[i].from == result.packet.from) {
+                            s_msg_history[i].rx_count++;
+                            break;
+                        }
+                    }
+                }
+            } else if (decoded) {
                 s_stats.rx_decoded++;
 
                 // Update node table
@@ -1057,23 +1093,10 @@ static void meshy_rx_task(void *arg) {
                 // Push to queue (non-blocking — drop if full)
                 xQueueSend(s_rx_queue, &msg, 0);
 
-                // Store in ring buffer — dedup by packet ID
-                bool is_dup = false;
-                for (int i = 0; i < s_msg_count; i++) {
-                    int idx = (s_msg_count < MESHY_MSG_HISTORY)
-                            ? i
-                            : (s_msg_write_idx + i) % MESHY_MSG_HISTORY;
-                    if (s_msg_history[idx].id == msg.id && s_msg_history[idx].from == msg.from) {
-                        s_msg_history[idx].rx_count++;
-                        is_dup = true;
-                        break;
-                    }
-                }
-                if (!is_dup) {
-                    s_msg_history[s_msg_write_idx] = msg;
-                    s_msg_write_idx = (s_msg_write_idx + 1) % MESHY_MSG_HISTORY;
-                    if (s_msg_count < MESHY_MSG_HISTORY) s_msg_count++;
-                }
+                // Store in ring buffer (a repeat never gets here: is_duplicate above)
+                s_msg_history[s_msg_write_idx] = msg;
+                s_msg_write_idx = (s_msg_write_idx + 1) % MESHY_MSG_HISTORY;
+                if (s_msg_count < MESHY_MSG_HISTORY) s_msg_count++;
 
                 // Log decoded messages
                 const char *port_name = "?";
@@ -1238,6 +1261,7 @@ static bool transmit_nodeinfo(void) {
     uint8_t pub_key_len = pub_key ? 32 : 0;
 
     static uint8_t frame[256];
+    xSemaphoreTake(s_session_mutex, portMAX_DELAY);
     size_t frame_len = s_session.buildNodeInfoTx(
         0, MESH_ADDR_BROADCAST,
         id_str, long_name, short_name,
@@ -1245,6 +1269,7 @@ static bool transmit_nodeinfo(void) {
         false, ok_to_mqtt, frame,
         pub_key, pub_key_len,
         g_settings.meshy_hop_limit);
+    xSemaphoreGive(s_session_mutex);
 
     if (frame_len == 0) {
         ESP_LOGE(TAG, "Failed to build NODEINFO frame");
@@ -1267,6 +1292,24 @@ static void meshy_tx_task(void *arg) {
     s_nodeinfo_next_ms = esp_log_timestamp() + 60000u;   // first NODEINFO a minute after start
 
     while (s_running) {
+        // An acknowledgement owed to the sender of a message addressed to us
+        {
+            static uint8_t ack_frame[MESH_MAX_PAYLOAD];
+            uint8_t ack_len = 0; uint32_t ack_for = 0;
+            taskENTER_CRITICAL(&s_relay_mux);
+            if (s_ack.used) {
+                ack_len = s_ack.len; ack_for = s_ack.for_id;
+                memcpy(ack_frame, s_ack.frame, ack_len);
+                s_ack.used = false;
+            }
+            taskEXIT_CRITICAL(&s_relay_mux);
+            if (ack_len && transmit_frame(ack_frame, ack_len)) {
+                s_stats.tx_acks++; s_stats.tx_packets++;
+                MESHY_LOGI("[ACK] for id:%08lx to !%08lx", (unsigned long)ack_for,
+                           (unsigned long)meshReadU32LE(ack_frame));
+            }
+        }
+
         // Relays whose wait is over (meshy_relay_consider files them)
         for (int k = 0; k < MESHY_RELAY_PENDING; k++) {
             static uint8_t relay_frame[256];
@@ -1305,36 +1348,30 @@ static void meshy_tx_task(void *arg) {
 
             static uint8_t frame[256];
             size_t frame_len = 0;
+            uint32_t tx_id = 0;
+            xSemaphoreTake(s_session_mutex, portMAX_DELAY);
             if (req.pkc) {
-                // Direct message: a Data protobuf, encrypted for the addressee alone.
+                // Direct message: a Data protobuf, encrypted for the addressee
+                // alone, with the key the session holds for it (meshy's store)
                 uint8_t dest_pub[32];
-                bool have_key = false;
-                xSemaphoreTake(s_node_mutex, portMAX_DELAY);
-                for (int i = 0; i < s_node_count; i++) {
-                    if (s_nodes[i].node_num == req.to && s_nodes[i].public_key_len == 32) {
-                        memcpy(dest_pub, s_nodes[i].public_key, 32);
-                        have_key = true;
-                        break;
-                    }
-                }
-                xSemaphoreGive(s_node_mutex);
+                const uint8_t *held = s_session.node_keys.getKey(req.to);
+                const bool have_key = held != nullptr;
+                if (held) memcpy(dest_pub, held, 32);
                 const uint8_t *our_priv = meshy_pki_private_key();
 
-                uint8_t key[32], extra[4];
                 if (!have_key || !our_priv) {
                     MESHY_LOGI("[DM] not sent: no public key for !%08lx any more", (unsigned long)req.to);
-                } else if (mpkc_derive_key(our_priv, dest_pub, key) != 0) {
-                    MESHY_LOGI("[DM] not sent: the public key held for !%08lx cannot be used", (unsigned long)req.to);
+                } else if (!s_session.txReady()) {
+                    MESHY_LOGI("[DM] not sent: no random source for packet ids");
                 } else {
                     uint32_t pkt_id = s_session.id_gen.next();
-                    s_session.last_tx_id = pkt_id;
-                    esp_fill_random(extra, sizeof(extra));
                     frame_len = meshBuildDmFrame(frame, req.to, s_session.node_num, pkt_id,
-                                                 g_settings.meshy_hop_limit, key, extra,
+                                                 g_settings.meshy_hop_limit, our_priv, dest_pub, esp_random(),
                                                  PORT_TEXT_MESSAGE,
                                                  (const uint8_t *)req.text, strlen(req.text), ok_to_mqtt);
-                    memset(key, 0, sizeof(key));
                     if (frame_len) {
+                        // so that its echo is known for ours, and its id never reused
+                        s_session.noteOutboundPacket(pkt_id, frame[12] & 0x07);
                         taskENTER_CRITICAL(&s_dm_mux);
                         int slot = 0;                       // a free slot, else the oldest
                         for (int i = 0; i < MESHY_DM_SENT; i++) {
@@ -1353,6 +1390,8 @@ static void meshy_tx_task(void *arg) {
                     req.channel_idx, req.to, req.text, false, ok_to_mqtt, frame,
                     g_settings.meshy_hop_limit);
             }
+            xSemaphoreGive(s_session_mutex);
+            if (frame_len >= MESH_HEADER_LEN) tx_id = meshReadU32LE(frame + 8);   // the header's packet id
 
             if (frame_len == 0) {
                 ESP_LOGE(TAG, "Failed to build TX frame");
@@ -1369,11 +1408,11 @@ static void meshy_tx_task(void *arg) {
                 if (req.pkc) {
                     MESHY_LOGI("[TX:DM] to !%08lx id:%08lx \"%s\" (encrypted for that node; waiting for its acknowledgement)",
                               (unsigned long)req.to,
-                              (unsigned long)s_session.last_tx_id, tx_safe);
+                              (unsigned long)tx_id, tx_safe);
                 } else {
                     MESHY_LOGI("[TX] !%08lx id:%08lx \"%s\"",
                               (unsigned long)s_session.node_num,
-                              (unsigned long)s_session.last_tx_id, tx_safe);
+                              (unsigned long)tx_id, tx_safe);
                 }
 
                 // Echo sent message into history so it appears on screen
@@ -1382,7 +1421,7 @@ static void meshy_tx_task(void *arg) {
                     memset(&echo, 0, sizeof(echo));
                     echo.from = s_session.node_num;
                     echo.to = req.to;
-                    echo.id = s_session.last_tx_id;  // match actual TX packet ID
+                    echo.id = tx_id;  // match actual TX packet ID
                     echo.portnum = PORT_TEXT_MESSAGE;
                     strncpy(echo.text, req.text, MESHY_MAX_TEXT - 1);
                     echo.text_len = strlen(req.text);
@@ -1498,12 +1537,11 @@ extern "C" bool meshy_start(void) {
     uint8_t mac[8];
     esp_read_mac(mac, ESP_MAC_EFUSE_FACTORY);
 
-    // rand() picks the packet ids (meshtastic_radio.h), the CSMA back-off
-    // and the relay waits. Nothing seeded it: every boot of every board
-    // started the same sequence - repeated packet ids after a reboot (dropped
-    // by neighbours as duplicates; AES-CTR keystream reused on private
-    // channels) and boards backing off in step. Seeded from the hardware RNG,
-    // the time since boot and this board's MAC.
+    // rand() picks the relay waits. Nothing seeded it up to coh8, when it
+    // also picked the packet ids: every boot of every board started the same
+    // sequence. meshy draws packet ids from its own generator now; rand() is
+    // seeded from the hardware RNG, the time since boot and this board's MAC
+    // so that boards do not back off in step.
     srand(esp_random() ^ (uint32_t)esp_timer_get_time() ^
           ((uint32_t)mac[2] << 24 | (uint32_t)mac[3] << 16 | (uint32_t)mac[4] << 8 | mac[5]));
     uint32_t node_num = ((uint32_t)mac[2] << 24) | ((uint32_t)mac[3] << 16) |
@@ -1514,7 +1552,10 @@ extern "C" bool meshy_start(void) {
         ? (int32_t)(g_settings.meshy_freq_slot - 1)  // settings 1-based → 0-based slot
         : -1;                                          // -1 = hash-based auto
 
+    if (!s_session_mutex) s_session_mutex = xSemaphoreCreateMutex();
     s_session.init(region, preset, role, node_num, freq_slot);
+    if (!s_session.txReady())
+        ESP_LOGE(TAG, "meshy has no random source for packet ids - nothing can be sent");
     s_session.channels.addDefaultChannel();
 
     // Add extra channels from NVS store
@@ -1535,6 +1576,7 @@ extern "C" bool meshy_start(void) {
 
     // Ensure PKI keypair exists (generates on first boot, loads from NVS after)
     meshy_pki_ensure();
+    meshy_pki_sync();
 
     // Create queues in PSRAM — meshy_msg_t is ~400 bytes × 16 = ~6.4 KB,
     // tx_request_t is ~248 bytes × 8 = ~2 KB. No DMA involved, PSRAM is safe.
@@ -1635,13 +1677,14 @@ extern "C" meshy_dm_result_t meshy_send_dm(uint32_t dest_node, const char *text)
     bool known = false, has_key = false;
     xSemaphoreTake(s_node_mutex, portMAX_DELAY);
     for (int i = 0; i < s_node_count; i++) {
-        if (s_nodes[i].node_num == dest_node) {
-            known = true;
-            has_key = s_nodes[i].public_key_len == 32;
-            break;
-        }
+        if (s_nodes[i].node_num == dest_node) { known = true; break; }
     }
     xSemaphoreGive(s_node_mutex);
+    if (s_session_mutex) {
+        xSemaphoreTake(s_session_mutex, portMAX_DELAY);
+        has_key = s_session.node_keys.hasKey(dest_node);
+        xSemaphoreGive(s_session_mutex);
+    }
     if (!known) return MESHY_DM_UNKNOWN_NODE;
     if (!has_key) return MESHY_DM_NO_KEY;
 

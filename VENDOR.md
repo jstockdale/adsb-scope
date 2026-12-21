@@ -34,6 +34,7 @@ built over upstream's v2.x libraries, not as a merge into this baseline.
 | `components/private_library` | LilyGo tree (in-tree, not a submodule) | as of fork tip | ours-modified (screen_detect, runtime panel create, IPA configs) |
 | `components/ethernet_init` | LilyGo tree (in-tree) | as of fork tip | as-shipped |
 | `components/esp_video` | LilyGo tree (in-tree copy of espressif/esp_video) | as of fork tip | as-shipped |
+| `components/meshy` | github.com/jstockdale/meshy (`main`, after v1.0.1) | `d33fd14f7c75882fe98ccf170ecbff0919da376a` | copied with `git archive`: `CMakeLists.txt`, `LICENSE`, `THIRD_PARTY_NOTICES.md`, `VERSION`, `README.md`, `CHANGELOG.md`, `include/`, `src/` (Monocypher 4.0.3 as released inside it); `idf_component.yml` renamed `idf_component.yml.upstream`, so the component manager does not re-solve the project's dependencies (it upgraded esp-dl past what esp-sr builds with) |
 | `main/examples/adsb_receiver` | ours | fork tip | the application |
 | `firmware/c6/*.bin` | LilyGo release (ESP-Hosted network_adapter slave) | v2.12.3, build 202606150919 | sha256 `12d164f7c5eb2d8ab434549fdb03d13d805de35f805efb9bfb11fee6fa487fc7` |
 
