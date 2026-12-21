@@ -1232,11 +1232,11 @@ its source in `docs/MESHCORE.md`):
   for 5 minutes.
 - **Scoped floods** are received.
 - **Names** lose `[ ] \ : , ? *` and are cut whole.
-- **ADVERTs:** by flood at start and every 12 h, zero-hop every 90 to
-  240 min.
+- **ADVERTs:** zero-hop at start-up and every 90 to 240 min, by flood
+  every 12 h (the first 12 h after start), as the author's follow-up asks.
 - **Transmit wait:** 100 ms to 1 s before transmitting.
 
-`test_meshcore` has 92 checks, including two-hop paths, a late ACK, and
+The author's follow-up (2026-12-21) found a PATH return this device builds correct byte by byte, ACK checksum included, settled that its plaintext has no timestamp and which way paths run, and moved the start-up ADVERT to zero-hop. `test_meshcore` has 92 checks, including two-hop paths, a late ACK, and
 the pack's known answer. Six seeded bugs were tried against it; every one
 that changes behaviour is caught.
 

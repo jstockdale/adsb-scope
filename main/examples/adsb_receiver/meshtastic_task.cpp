@@ -1512,10 +1512,12 @@ static bool transmit_frame(const uint8_t *frame, size_t frame_len, bool no_backo
 // keep only one newer than the last they accepted from this key, so it is
 // sent only with a clock that GPS, NTP or PPS has set.
 // Zero-hop reaches the neighbours; a flood ADVERT, which crosses the mesh,
-// goes out at start and every 12 hours (specification author, Q9: local
-// ADVERTs every 60 to 240 min, 90 recommended; flood ones every 6 to 12 h).
-static uint32_t s_mc_flood_advert_ms = 0;
-static bool     s_mc_flood_advert_sent = false;
+// goes out every 12 hours, the first 12 hours after start: the ADVERT at
+// start-up is zero-hop, so a device that reboots often does not flood the
+// mesh (specification author: Q9, local ADVERTs every 60 to 240 min, 90
+// recommended, flood ones every 6 to 12 h; follow-up 4.2, zero-hop at
+// start-up, flood on the schedule only).
+static uint32_t s_mc_flood_advert_ms = 0;     // when the last flood ADVERT went out, or the start
 #define MESHY_MC_FLOOD_ADVERT_MS (12u * 3600u * 1000u)
 static bool transmit_advert(void) {
     if (!time_manager_is_trusted_fn()) {
@@ -1524,8 +1526,7 @@ static bool transmit_advert(void) {
     }
     const char *long_name = meshy_channels_long_name();
     static uint8_t frame[meshy::meshcore::kMaxFrameSize];
-    const bool flood = !s_mc_flood_advert_sent ||
-                       (int32_t)(esp_log_timestamp() - s_mc_flood_advert_ms) >= (int32_t)MESHY_MC_FLOOD_ADVERT_MS;
+    const bool flood = (int32_t)(esp_log_timestamp() - s_mc_flood_advert_ms) >= (int32_t)MESHY_MC_FLOOD_ADVERT_MS;
     xSemaphoreTake(s_session_mutex, portMAX_DELAY);
     size_t frame_len = mcnode::build_advert(*s_mc, (uint32_t)time(nullptr), long_name, flood, frame);
     xSemaphoreGive(s_session_mutex);
@@ -1533,7 +1534,7 @@ static bool transmit_advert(void) {
     if (!transmit_frame(frame, frame_len)) return false;
     s_stats.tx_packets++;
     meshy_mc_note_sent(meshy_mc_frame_id(frame, frame_len));
-    if (flood) { s_mc_flood_advert_sent = true; s_mc_flood_advert_ms = esp_log_timestamp(); }
+    if (flood) s_mc_flood_advert_ms = esp_log_timestamp();
     static char safe[4 * 40 + 1];
     MESHY_LOGI("[TX:ADVERT] \"%s\" (!%08lx, %s)", meshy_console_safe(safe, sizeof safe, long_name, 40),
                (unsigned long)s_mc_node_num, flood ? "by flood" : "zero-hop");
@@ -1590,7 +1591,7 @@ static void meshy_tx_task(void *arg) {
     ESP_LOGI(TAG, "TX task started");
     s_nodeinfo_sent = false;
     s_nodeinfo_next_ms = esp_log_timestamp() + 60000u;   // first NODEINFO a minute after start
-    s_mc_flood_advert_sent = false;
+    s_mc_flood_advert_ms = esp_log_timestamp();   // the first flood ADVERT 12 h from now
 
     while (s_running) {
         // An acknowledgement owed to the sender of a message addressed to us
