@@ -3264,8 +3264,23 @@ void Lvgl_Init(void)
                                     }
 
                                     size_t output_buffer_size = output_img_width * output_img_height * (SCREEN_BITS_PER_PIXEL / 8);
-                                    uint8_t *output_buffer = (uint8_t *)heap_caps_malloc(output_buffer_size, MALLOC_CAP_DMA | MALLOC_CAP_SPIRAM);
-                                    if (output_buffer == NULL) { printf("failed to allocate rotated buffer\n"); return; }
+                                    // One rotation buffer, kept and grown as needed. Up to coh8 each
+                                    // flush allocated one and freed it right after draw_bitmap(),
+                                    // whose DMA2D copy finishes later (flush_ready comes from its
+                                    // transfer-done interrupt): the copy could read freed memory.
+                                    // LVGL waits for flush_ready before the next flush, so one
+                                    // buffer is never in use twice.
+                                    static uint8_t *s_rot_buf = NULL;
+                                    static size_t s_rot_cap = 0;
+                                    if (s_rot_cap < output_buffer_size) {
+                                        heap_caps_free(s_rot_buf);
+                                        s_rot_buf = (uint8_t *)heap_caps_malloc(output_buffer_size, MALLOC_CAP_DMA | MALLOC_CAP_SPIRAM);
+                                        s_rot_cap = s_rot_buf ? output_buffer_size : 0;
+                                    }
+                                    uint8_t *output_buffer = s_rot_buf;
+                                    // On failure LVGL must still be told the flush is over, or it
+                                    // waits for good with its lock held (up to coh8 it did).
+                                    if (output_buffer == NULL) { printf("failed to allocate rotated buffer\n"); lv_display_flush_ready(disp); return; }
 
                                     ppa_srm_oper_config_t srm_config = {
                                         .in = { .buffer = px_map, .pic_w = input_img_width, .pic_h = input_img_height,
@@ -3298,7 +3313,7 @@ void Lvgl_Init(void)
                                     }
 
                                     esp_err_t ret = ppa_do_scale_rotate_mirror(ppa_srm_handle_2, &srm_config);
-                                    if (ret != ESP_OK) { printf("ppa_do_scale_rotate_mirror fail\n"); heap_caps_free(output_buffer); return; }
+                                    if (ret != ESP_OK) { printf("ppa_do_scale_rotate_mirror fail\n"); lv_display_flush_ready(disp); return; }
 
                                     int32_t rx1 = offsetx1, ry1 = offsety1, rx2 = offsetx2, ry2 = offsety2;
                                     switch (rotation)
@@ -3326,7 +3341,6 @@ void Lvgl_Init(void)
                                     if (ry1 > ry2) { int32_t t = ry1; ry1 = ry2; ry2 = t; }
 
                                     esp_lcd_panel_draw_bitmap(panel_handle, rx1, ry1, rx2 + 1, ry2 + 1, output_buffer);
-                                    heap_caps_free(output_buffer);
 
 #else
                                     lv_area_t rotated_area;
