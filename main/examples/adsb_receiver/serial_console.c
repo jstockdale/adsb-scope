@@ -1739,14 +1739,14 @@ static void cmd_recv(const char *path, const char *size_str) {
     // Hold sd_io through the entire serial transfer (Phase 1 + Phase 2).
     // This doesn't protect SD I/O — it prevents other tasks (ADS-B,
     // Meshy) from doing 20-30ms SD flushes that preempt our read loop
-    // long enough to overflow the 12KB USB ring buffer.  Their data
-    // accumulates safely in RAM buffers and flushes between chunks.
+    // long enough to overflow the 12KB USB ring buffer. Their rows wait in
+    // their rings and buffers (the ADS-B log's writer task, the Meshtastic
+    // log), not in the decoder, and are written between chunks.
     bool held_sd_io = sd_io_take(5000);
 
-    // Temporarily raise our priority to 5 — above USB data path (4) and
-    // all peripheral tasks.  Console is pinned to core 1 (see init below)
-    // so this doesn't preempt usb_host_lib or class_driver on core 0 —
-    // they keep full-speed ADS-B decoding during the transfer.
+    // Temporarily raise our priority to 5. The console is pinned to core 0
+    // (serial_console_init), away from the decoder on core 1; the USB host
+    // task on core 0 runs at 12, above this.
     // Restore after Phase 2.
     TaskHandle_t self = xTaskGetCurrentTaskHandle();
     UBaseType_t saved_prio = uxTaskPriorityGet(self);
@@ -3274,12 +3274,15 @@ void serial_console_init(void) {
     // was short because the Meshy tasks lived there; they are in PSRAM now)
     // coh4 to coh8 restarted ~14 s into every boot on a device whose NVS had no
     // "console" namespace yet: nvs_open(READWRITE) creates it, a write.
-    // Pinned to core 1, which since coh3 is also the decoder's core.
-    BaseType_t ret = xTaskCreatePinnedToCoreWithCaps(serial_console_task, "console", 8192, NULL, 3, NULL, 1,
+    // Pinned to core 0. `recv` raises the console to priority 5 and spins
+    // while data flows; on core 1, the decoder's core since coh3, that
+    // stopped the decoder for the whole transfer. Core 0 has the USB host
+    // (priority 12) and is otherwise mostly idle (`top`, 2026-12-20: 86 %).
+    BaseType_t ret = xTaskCreatePinnedToCoreWithCaps(serial_console_task, "console", 8192, NULL, 3, NULL, 0,
                                                      MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
     if (ret != pdPASS) {
         // A smaller internal stack before anything in PSRAM: see above
         ESP_LOGW(CONSOLE_TAG, "console: no 8 kB of internal RAM for its stack, trying 6 kB");
-        xTaskCreatePinnedToCore(serial_console_task, "console", 6144, NULL, 3, NULL, 1);
+        xTaskCreatePinnedToCore(serial_console_task, "console", 6144, NULL, 3, NULL, 0);
     }
 }

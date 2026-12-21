@@ -69,6 +69,8 @@ void aircraft_db_init(void);
  * Thread-safe (internal mutex).
  */
 bool aircraft_db_lookup(uint32_t icao, aircraft_db_entry_t *out);
+// The same without waiting for any lock (for the decoder task): false when busy.
+bool aircraft_db_lookup_nowait(uint32_t icao, aircraft_db_entry_t *out);
 
 /**
  * Check if the database header is loaded and ready for lookups.
@@ -180,24 +182,27 @@ static void acdb_cache_insert_miss(uint32_t icao) {
 
 // ─── SD card lookup ─────────────────────────────────────────────────────────
 
-static bool acdb_sd_lookup(uint32_t icao, aircraft_db_entry_t *out) {
+// 1: found, 0: not in the database, -1: could not be read now (card busy,
+// file not opened, no memory) - which says nothing about the aircraft and
+// must not be cached as "not found".
+static int acdb_sd_lookup(uint32_t icao, aircraft_db_entry_t *out, uint32_t sd_wait_ms) {
     uint32_t bucket_id = icao >> 8;
     uint8_t icao_lo = icao & 0xFF;
 
-    if (!s_acdb_header) return false;
+    if (!s_acdb_header) return -1;
     acdb_bucket_t *bkt = &s_acdb_header[bucket_id];
-    if (bkt->count == 0) return false;
+    if (bkt->count == 0) return 0;
 
     int read_size = bkt->count * 64;
     if (read_size > ACDB_BUCKET_BUF) read_size = ACDB_BUCKET_BUF;
 
     uint8_t *buf = (uint8_t *)heap_caps_malloc(read_size, MALLOC_CAP_SPIRAM);
-    if (!buf) return false;
+    if (!buf) return -1;
 
     // Hold sd_io only for the SD access — parse from PSRAM after release
-    if (!sd_io_take(200)) { heap_caps_free(buf); return false; }
+    if (!sd_io_take(sd_wait_ms)) { heap_caps_free(buf); return -1; }
     FILE *f = fopen(ACDB_PATH, "rb");
-    if (!f) { sd_io_give(); heap_caps_free(buf); return false; }
+    if (!f) { sd_io_give(); heap_caps_free(buf); return -1; }
     fseek(f, bkt->offset, SEEK_SET);
     int got = fread(buf, 1, read_size, f);
     fclose(f);
@@ -243,7 +248,7 @@ static bool acdb_sd_lookup(uint32_t icao, aircraft_db_entry_t *out) {
     }
 
     heap_caps_free(buf);
-    return found;
+    return found ? 1 : 0;
 }
 
 // ─── Public API ─────────────────────────────────────────────────────────────
@@ -252,10 +257,11 @@ bool aircraft_db_ready(void) {
     return s_acdb_ready;
 }
 
-bool aircraft_db_lookup(uint32_t icao, aircraft_db_entry_t *out) {
+static bool acdb_lookup_impl(uint32_t icao, aircraft_db_entry_t *out,
+                             TickType_t lock_wait, uint32_t sd_wait_ms) {
     if (!s_acdb_ready || !s_acdb_mutex) return false;
 
-    xSemaphoreTake(s_acdb_mutex, portMAX_DELAY);
+    if (xSemaphoreTake(s_acdb_mutex, lock_wait) != pdTRUE) return false;
 
     // Check cache first
     acdb_cache_slot_t *cached = acdb_cache_find(icao);
@@ -276,17 +282,31 @@ bool aircraft_db_lookup(uint32_t icao, aircraft_db_entry_t *out) {
     s_acdb_cache_misses++;
     aircraft_db_entry_t entry;
     memset(&entry, 0, sizeof(entry));
-    bool found = acdb_sd_lookup(icao, &entry);
+    int r = acdb_sd_lookup(icao, &entry, sd_wait_ms);
 
-    if (found) {
+    if (r > 0) {
         acdb_cache_insert(icao, &entry);
         *out = entry;
-    } else {
+    } else if (r == 0) {
         acdb_cache_insert_miss(icao);
     }
+    // r < 0: the card could not be read just now. Nothing is cached, so the
+    // next lookup tries again (up to coh8 the aircraft was remembered as
+    // "not in the database" for the rest of the session).
 
     xSemaphoreGive(s_acdb_mutex);
-    return found;
+    return r > 0;
+}
+
+bool aircraft_db_lookup(uint32_t icao, aircraft_db_entry_t *out) {
+    return acdb_lookup_impl(icao, out, portMAX_DELAY, 200);
+}
+
+// For the decoder task: never waits - not for the lookup lock (the display
+// takes it for every aircraft it draws) nor for the SD lock. False when
+// either is busy; the answer is then simply not known yet.
+bool aircraft_db_lookup_nowait(uint32_t icao, aircraft_db_entry_t *out) {
+    return acdb_lookup_impl(icao, out, 0, 0);
 }
 
 void aircraft_db_stats(int *total_records, int *cache_entries, int *cache_hits, int *cache_misses) {

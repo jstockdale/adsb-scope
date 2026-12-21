@@ -55,7 +55,11 @@ bool sd_log_ch_reopen(sd_log_ch_t *ch);
 // Flush `len` bytes from `buf` to the persistent file handle.
 // On repeated failure (5×), marks channel uninitialized and triggers
 // shared SD recovery (unmount).  Timer output only covers I/O.
-void sd_log_ch_flush(sd_log_ch_t *ch, const char *buf, int len);
+// Returns 1 when the bytes are on the card, 0 when the card was busy (the
+// shared SD lock was not free within 5 s; nothing written: keep the data and
+// try again) and -1 on failure (not open, bus failed, write error). The
+// caller keeps its data unless 1 came back.
+int sd_log_ch_flush(sd_log_ch_t *ch, const char *buf, int len);
 
 // Close the log file and mark channel uninitialized.
 void sd_log_ch_close(sd_log_ch_t *ch);

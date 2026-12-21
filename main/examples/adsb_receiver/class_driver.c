@@ -1931,19 +1931,48 @@ int adsb_format_aircraft_list(char *buf, int bufsize) {
 // SD card logging
 // ============================================================
 
-static sd_log_ch_t sd_ch;                    // shared channel handle
-static int64_t sd_log_last_sync = 0;
-#define SD_SYNC_INTERVAL_US  1000000LL       // flush every 1s if ≥1 sector
-#define SD_SYNC_MAX_US       5000000LL       // hard max: flush every 5s regardless
-#define SD_SYNC_MIN_BYTES    512             // min data for time-based flush
+static sd_log_ch_t sd_ch;                    // shared channel handle (the writer task's)
+#define SD_SYNC_INTERVAL_US  1000000LL       // write every 1s if >= 1 sector waits
+#define SD_SYNC_MAX_US       5000000LL       // hard max: write every 5s regardless
+#define SD_SYNC_MIN_BYTES    512             // min data for time-based write
 
-// PSRAM write buffer — messages accumulate here between flushes.
-// File handle stays OPEN between sync cycles for performance.
-// fsync() on every flush ensures data is committed to the card,
-// so a hard reset loses at most one sync interval of buffered data.
-#define SD_LOG_BUFSIZE  (64 * 1024)
-static char *sd_log_buf = NULL;
-static int   sd_log_buf_pos = 0;
+// ---- The SD log: a ring of CSV rows and a task that writes them ----------
+//
+// Up to coh8 the decoder task wrote the card itself: every second a
+// fwrite + fflush + fsync under the shared SD lock, and when the card had
+// gone, the remount with its power cycle. Waiting for that lock is waiting
+// for whatever else holds it - a console `cat`, `recv`, the music player,
+// the Meshtastic log - for up to 5 s at a time, while the sample ring holds
+// 225 ms. Measured on a device (2026-12-20): a 94 s `cat` of a 1 MB file cost
+// 34 s of signal, capture down to 12.8 %. And a flush that could not get the
+// lock threw its rows away as if they had been written.
+//
+// Now the decoder only formats a row and puts it in this ring (lock-free,
+// one producer, one consumer, as the console log queue). The writer task
+// below owns the file: it writes the rows, opens, renames, closes and
+// recovers the card, and waits for the SD lock as long as it has to. Rows
+// leave the ring only once they are on the card. When the card is away long
+// enough to fill the ring, new rows are dropped and counted (`SD rows
+// dropped` on the LOAD line) - never radio samples.
+#define SDQ_BYTES        (128 * 1024)        // power of two; ~30 s of rows at 40 msg/s
+#define SD_CHUNK_BYTES   (32 * 1024)         // what one write takes from the ring
+#define SD_ROW_MAX       320
+#define SD_WRITER_STACK  (6 * 1024)
+#define SD_WRITER_PRIO   2
+#define SDREQ_CLOSE      1u
+#define SDREQ_CREATE     2u
+#define SDREQ_RENAME     4u
+
+static char *s_sdq = NULL;                    // PSRAM
+static atomic_uint s_sdq_head, s_sdq_tail;    // free-running byte counts; decoder / writer
+static char *s_sd_chunk = NULL;               // the writer's staging buffer (PSRAM)
+static TaskHandle_t s_sd_writer = NULL;
+static SemaphoreHandle_t s_sd_done = NULL;    // writer -> a requester waiting for it
+static SemaphoreHandle_t s_sd_req_lock = NULL;// one waiting requester at a time
+static volatile uint32_t s_sd_req = 0;        // SDREQ_* bits for the writer
+static volatile uint32_t s_sd_rows_dropped = 0;
+static int64_t sd_log_last_sync = 0;          // writer only
+static int64_t sd_log_last_retry = 0;         // writer only
 
 static char sd_log_filename_buf[64];  // scratch for filename generation
 
@@ -1971,32 +2000,207 @@ static const char *sd_log_pick_filename(void) {
     "rx_lat,rx_lon,range_km,bearing_deg," \
     "rx_sats,rx_hdop\n"
 
+static uint32_t sdq_pending(void) {
+    return atomic_load_explicit(&s_sdq_head, memory_order_acquire) -
+           atomic_load_explicit(&s_sdq_tail, memory_order_relaxed);
+}
+
+// Decoder side: one whole row, or none (counted).
+static void sdq_push(const char *row, uint32_t len) {
+    if (!s_sdq || len == 0) return;
+    uint32_t head = atomic_load_explicit(&s_sdq_head, memory_order_relaxed);
+    uint32_t tail = atomic_load_explicit(&s_sdq_tail, memory_order_acquire);
+    if (SDQ_BYTES - (head - tail) < len) {
+        s_sd_rows_dropped++;
+        return;
+    }
+    uint32_t at = head & (SDQ_BYTES - 1), first = SDQ_BYTES - at;
+    if (first > len) first = len;
+    memcpy(s_sdq + at, row, first);
+    memcpy(s_sdq, row + first, len - first);
+    atomic_store_explicit(&s_sdq_head, head + len, memory_order_release);
+    // The writer looks every 250 ms anyway; wake it early when half full
+    if (s_sd_writer && (head + len - tail) >= SDQ_BYTES / 2 && (head - tail) < SDQ_BYTES / 2)
+        xTaskNotifyGive(s_sd_writer);
+}
+
 static void sd_log_create(void) {
     const char *fn = sd_log_pick_filename();
     if (!sd_log_ch_open(&sd_ch, fn, ADSB_CSV_HEADER)) return;
     sd_log_last_sync = esp_timer_get_time();
-    // NOTE: sd_log_buf_pos intentionally NOT zeroed — the buffer may
-    // contain valid CSV rows from before a failure.  The caller flushes
-    // the buffer after create/reopen.
 }
 
-static void sd_log_flush(void) {
-    if (!sd_ch.initialized || sd_log_buf_pos == 0) return;
-    int n = sd_log_buf_pos;
-    sd_log_ch_flush(&sd_ch, sd_log_buf, n);
-    if (sd_ch.initialized) {
-        // Flush succeeded — clear buffer
-        sd_log_buf_pos = 0;
+// Writer side: move what the ring holds to the card, a chunk at a time.
+// Rows leave the ring only once written; a busy card or a failed write
+// leaves them for the next try. Returns false if something stayed behind.
+static bool sd_writer_drain(void) {
+    if (!s_sdq || !s_sd_chunk) return true;
+    for (;;) {
+        uint32_t tail = atomic_load_explicit(&s_sdq_tail, memory_order_relaxed);
+        uint32_t n = sdq_pending();
+        if (n == 0) return true;
+        if (!sd_ch.initialized) return false;
+        if (n > SD_CHUNK_BYTES) n = SD_CHUNK_BYTES;
+        uint32_t at = tail & (SDQ_BYTES - 1), first = SDQ_BYTES - at;
+        if (first > n) first = n;
+        memcpy(s_sd_chunk, s_sdq + at, first);
+        memcpy(s_sd_chunk + first, s_sdq, n - first);
+        if (sd_log_ch_flush(&sd_ch, s_sd_chunk, (int)n) != 1) return false;
+        atomic_store_explicit(&s_sdq_tail, tail + n, memory_order_release);
         sd_log_last_sync = esp_timer_get_time();
         sd_log_record_flush(SD_FLUSH_CH_ADSB);
     }
 }
 
-// Close the log permanently (for clean shutdown/unmount).
-void sd_log_close(void) {
+// Writer side: get a file open (the lazy create / reopen / recovery that the
+// decoder used to do), at most once every 5 s. Returns true when open.
+static bool sd_writer_open(void) {
+    extern bool sd_msc_is_active_fn(void);
+    extern bool sd_is_mounted(void);
+    if (sd_ch.initialized) return true;
+    if (sd_msc_is_active_fn()) return false;           // the host owns the card
+    // If the FAT is structurally corrupt, stop retrying entirely.
+    // User must reformat the card and run 'mount'.
+    if (sd_log_bus_failed()) return false;
+    int64_t now_us = esp_timer_get_time();
+    if (sd_log_last_retry && now_us - sd_log_last_retry < 5000000LL) return false;
+    sd_log_last_retry = now_us;
+
+    // 1. A previous file and a mounted card: reopen it
+    if (sd_ch.filename[0] && sd_is_mounted()) sd_log_ch_reopen(&sd_ch);
+    // 2. Mounted but no file: a new one
+    if (!sd_ch.initialized && sd_is_mounted()) sd_log_create();
+    // 3. Not mounted: recovery, then reopen or create
+    if (!sd_ch.initialized && sd_log_try_recovery(TAG)) {
+        if (sd_ch.filename[0]) sd_log_ch_reopen(&sd_ch);
+        if (!sd_ch.initialized) sd_log_create();
+    }
+    // 4. Mounted and still nothing: the FAT is structurally corrupt (zombie
+    //    card). Stop retrying instead of failing fopen() every 5 s.
+    if (!sd_ch.initialized && sd_is_mounted())
+        sd_log_bus_fail("Card mounted but cannot create files "
+                        "— FAT corrupted, reformat card and run 'mount'");
+    return sd_ch.initialized;
+}
+
+static void sd_writer_rename(void) {
     if (!sd_ch.initialized) return;
-    sd_log_flush();
-    sd_log_ch_close(&sd_ch);
+    if (strstr(sd_ch.filename, "adsb_boot") == NULL) return;
+    if (!time_manager_is_trusted_fn()) return;  // wait for GPS/NTP
+
+    ESP_LOGI(TAG, "SD rename starting [DMA free=%u largest=%u, internal=%u]",
+        (unsigned)heap_caps_get_free_size(MALLOC_CAP_DMA),
+        (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_DMA),
+        (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
+
+    struct tm timeinfo;
+    time_t now;
+    time(&now);
+    gmtime_r(&now, &timeinfo);
+    char new_filename[64];
+    strftime(new_filename, sizeof(new_filename),
+        "/sdcard/logs/adsb_%Y-%m-%dT%H%M%SZ.csv", &timeinfo);
+
+    // The rows waiting are written under the old name first
+    sd_writer_drain();
+    if (!sd_log_ch_rename(&sd_ch, new_filename, NULL, 0)) {
+        // Rename failed — channel is now uninitialized. Create a fresh
+        // file (sd_log_create picks a new timestamp name + writes header).
+        sd_log_create();
+    }
+}
+
+// Close / create / rename, in that order, in the writer's context.
+static void sd_writer_do(uint32_t req) {
+    if (req & SDREQ_CLOSE) {
+        if (sd_ch.initialized) {
+            sd_writer_drain();            // what is waiting goes into this file
+            sd_log_ch_close(&sd_ch);
+        }
+    }
+    if (req & SDREQ_CREATE) {
+        if (sd_ch.initialized) sd_log_ch_close(&sd_ch);
+        sd_log_create();
+    }
+    if (req & SDREQ_RENAME) sd_writer_rename();
+}
+
+static void adsb_sd_writer_task(void *arg) {
+    (void)arg;
+    sd_log_last_sync = esp_timer_get_time();
+    for (;;) {
+        ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(250));
+        uint32_t req = __atomic_exchange_n(&s_sd_req, 0u, __ATOMIC_ACQ_REL);
+        if (req) {
+            sd_writer_do(req);
+            xSemaphoreGive(s_sd_done);
+        }
+        uint32_t pend = sdq_pending();
+        if (pend == 0) continue;
+        int64_t now = esp_timer_get_time();
+        int64_t since = now - sd_log_last_sync;
+        bool due = pend >= SDQ_BYTES / 2 ||
+                   (since >= SD_SYNC_INTERVAL_US && pend >= SD_SYNC_MIN_BYTES) ||
+                   since >= SD_SYNC_MAX_US;
+        if (!due) continue;
+        if (!sd_writer_open()) continue;
+        if (!sd_writer_drain()) {
+            // Busy or failing: the rows stay; look again in a second
+            sd_log_last_sync = now;
+        }
+    }
+}
+
+// Ask the writer for close / create / rename. Done in the caller's context
+// when there is no writer yet (start-up) or the caller is the writer
+// (a failed write ends in sd_safe_shutdown() -> sd_log_close()).
+static void sd_request(uint32_t req, bool wait) {
+    if (s_sd_writer == NULL || xTaskGetCurrentTaskHandle() == s_sd_writer) {
+        sd_writer_do(req);
+        return;
+    }
+    if (!wait) {
+        __atomic_fetch_or(&s_sd_req, req, __ATOMIC_ACQ_REL);
+        xTaskNotifyGive(s_sd_writer);
+        return;
+    }
+    xSemaphoreTake(s_sd_req_lock, portMAX_DELAY);
+    xSemaphoreTake(s_sd_done, 0);                        // no stale completion
+    __atomic_fetch_or(&s_sd_req, req, __ATOMIC_ACQ_REL);
+    xTaskNotifyGive(s_sd_writer);
+    if (xSemaphoreTake(s_sd_done, pdMS_TO_TICKS(15000)) != pdTRUE)
+        ESP_LOGW(TAG, "SD log: the writer did not answer within 15 s");
+    xSemaphoreGive(s_sd_req_lock);
+}
+
+// The ring, the channel and the writer task: once, kept.
+static void adsb_sdlog_start(void) {
+    if (s_sd_writer) return;
+    if (!s_sdq) {
+        s_sdq = heap_caps_malloc(SDQ_BYTES, MALLOC_CAP_SPIRAM);
+        s_sd_chunk = heap_caps_malloc(SD_CHUNK_BYTES, MALLOC_CAP_SPIRAM);
+        atomic_init(&s_sdq_head, 0);
+        atomic_init(&s_sdq_tail, 0);
+        sd_log_ch_init(&sd_ch, TAG);
+    }
+    if (!s_sd_done) s_sd_done = xSemaphoreCreateBinary();
+    if (!s_sd_req_lock) s_sd_req_lock = xSemaphoreCreateMutex();
+    if (!s_sdq || !s_sd_chunk || !s_sd_done || !s_sd_req_lock) {
+        ESP_LOGE(TAG, "SD log: no memory for its ring - ADS-B rows are not logged");
+        return;
+    }
+    TaskHandle_t h = NULL;
+    if (xTaskCreateWithCaps(adsb_sd_writer_task, "adsb_sdlog", SD_WRITER_STACK, NULL,
+                            SD_WRITER_PRIO, &h, MALLOC_CAP_SPIRAM) != pdPASS) {
+        ESP_LOGE(TAG, "SD log: writer task create failed - ADS-B rows are not logged");
+        return;
+    }
+    s_sd_writer = h;
+}
+
+// Close the log (for clean shutdown/unmount): what waits is written first.
+void sd_log_close(void) {
+    sd_request(SDREQ_CLOSE, true);
 }
 
 // Print current SD log status.
@@ -2015,8 +2219,7 @@ bool sd_log_is_active(void) {
 // Close current log and create a fresh one with a new boot-numbered filename.
 // Called after MSC mode exit to start a clean log file.
 void sd_log_create_new(void) {
-    if (sd_ch.initialized) sd_log_close();
-    sd_log_create();
+    sd_request(SDREQ_CLOSE | SDREQ_CREATE, true);
 }
 
 // Rename boot-numbered log to UTC-timestamped name.
@@ -2025,205 +2228,71 @@ void sd_log_rename_with_time(void) {
     if (!sd_ch.initialized) return;
     if (strstr(sd_ch.filename, "adsb_boot") == NULL) return;
     if (!time_manager_is_trusted_fn()) return;  // wait for GPS/NTP
-
-    ESP_LOGI(TAG, "SD rename starting [DMA free=%u largest=%u, internal=%u]",
-        (unsigned)heap_caps_get_free_size(MALLOC_CAP_DMA),
-        (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_DMA),
-        (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
-
-    struct tm timeinfo;
-    time_t now;
-    time(&now);
-    gmtime_r(&now, &timeinfo);
-
-    char new_filename[64];
-    strftime(new_filename, sizeof(new_filename),
-        "/sdcard/logs/adsb_%Y-%m-%dT%H%M%SZ.csv", &timeinfo);
-
-    if (sd_log_ch_rename(&sd_ch, new_filename, sd_log_buf, sd_log_buf_pos)) {
-        sd_log_buf_pos = 0;  // buffer was flushed by rename
-    } else {
-        // Rename failed — channel is now uninitialized.  Create a fresh
-        // file (sd_log_create picks a new timestamp name + writes header).
-        // Buffer was already flushed by rename before the failure.
-        sd_log_buf_pos = 0;
-        sd_log_create();
-    }
-}
-
-// Append a formatted timestamp to the PSRAM buffer.
-static void sd_log_buf_timestamp(void) {
-    if (!sd_log_buf) return;
-    int avail = SD_LOG_BUFSIZE - sd_log_buf_pos;
-    if (avail < 40) return;  // need room for timestamp
-
-    int n;
-    if (time_manager_is_trusted_fn()) {
-        struct timeval tv;
-        gettimeofday(&tv, NULL);
-        struct tm tm_info;
-        gmtime_r(&tv.tv_sec, &tm_info);
-        n = snprintf(sd_log_buf + sd_log_buf_pos, avail,
-            "%04d-%02d-%02dT%02d:%02d:%02d.%03ldZ",
-            tm_info.tm_year + 1900, tm_info.tm_mon + 1, tm_info.tm_mday,
-            tm_info.tm_hour, tm_info.tm_min, tm_info.tm_sec,
-            (long)(tv.tv_usec / 1000));
-    } else {
-        int64_t boot_ms = esp_timer_get_time() / 1000;
-        n = snprintf(sd_log_buf + sd_log_buf_pos, avail,
-            "boot+%lld.%03lld",
-            (long long)(boot_ms / 1000), (long long)(boot_ms % 1000));
-    }
-    if (n > 0) sd_log_buf_pos += n;
+    sd_request(SDREQ_RENAME, false);
 }
 
 // One CSV row. Called by the decoder task after it has released the
 // aircraft lock, with its own copy of the aircraft and the receiver position
 // and range it has already worked out for the console line. The text is the
 // same as before; the numbers are written without printf's "%f"
-// (adsb_fmt.h), which was most of the cost of a row.
+// (adsb_fmt.h). The row goes into the ring; the writer task writes it.
 static void sd_log_aircraft(const aircraft_t *ac, const struct mode_s_msg *mm,
                             const receiver_pos_t *rxp, float range_km, float bearing) {
-    // Don't write to SD while USB MSC owns the card
+    // Don't log while USB MSC owns the card
     extern bool sd_msc_is_active_fn(void);
     if (sd_msc_is_active_fn()) return;
+    if (!s_sdq) return;
 
-    // Allocate buffer once; init channel on first call
-    if (!sd_log_buf) {
-        sd_log_buf = heap_caps_malloc(SD_LOG_BUFSIZE, MALLOC_CAP_SPIRAM);
-        if (!sd_log_buf) return;
-        sd_log_buf_pos = 0;
-        sd_log_ch_init(&sd_ch, TAG);
+    char row[SD_ROW_MAX];
+    const int size = (int)sizeof(row);
+    int w = 0;
+#define SD_PUT(expr) do { int k_ = (expr); if (k_ > 0 && k_ < size - w) w += k_; } while (0)
+
+    // Time stamp
+    if (time_manager_is_trusted_fn()) {
+        struct timeval tv;
+        gettimeofday(&tv, NULL);
+        struct tm tm_info;
+        gmtime_r(&tv.tv_sec, &tm_info);
+        SD_PUT(snprintf(row + w, size - w, "%04d-%02d-%02dT%02d:%02d:%02d.%03ldZ",
+            tm_info.tm_year + 1900, tm_info.tm_mon + 1, tm_info.tm_mday,
+            tm_info.tm_hour, tm_info.tm_min, tm_info.tm_sec,
+            (long)(tv.tv_usec / 1000)));
+    } else {
+        int64_t boot_ms = esp_timer_get_time() / 1000;
+        SD_PUT(snprintf(row + w, size - w, "boot+%lld.%03lld",
+            (long long)(boot_ms / 1000), (long long)(boot_ms % 1000)));
     }
-
-    // Lazy create: retry if the log hasn't been created yet
-    if (!sd_ch.initialized) {
-        // If the FAT is structurally corrupt, stop retrying entirely.
-        // User must reformat the card and run 'mount'.
-        if (sd_log_bus_failed()) return;
-
-        static int64_t last_retry = 0;
-        int64_t now_us = esp_timer_get_time();
-        if (now_us - last_retry < 5000000LL) return;  // 5s throttle
-        last_retry = now_us;
-
-        extern bool sd_is_mounted(void);
-
-        // 1. If we have a previous filename and card is mounted, try reopen
-        if (sd_ch.filename[0] && sd_is_mounted()) {
-            sd_log_ch_reopen(&sd_ch);
-            if (sd_ch.initialized && sd_log_buf_pos > 0) {
-                sd_log_flush();  // flush any buffered data from before failure
-            }
-        }
-
-        // 2. Card mounted but reopen failed (or no previous file) → new file
-        if (!sd_ch.initialized && sd_is_mounted()) {
-            sd_log_create();
-            if (sd_ch.initialized && sd_log_buf_pos > 0) {
-                sd_log_flush();  // flush old buffer to new file
-            }
-        }
-
-        // 3. Card not mounted → try recovery, then reopen or create
-        if (!sd_ch.initialized) {
-            if (sd_log_try_recovery(TAG)) {
-                // Recovery succeeded — try reopen original file
-                if (sd_ch.filename[0]) {
-                    sd_log_ch_reopen(&sd_ch);
-                }
-                // If reopen failed, create new file
-                if (!sd_ch.initialized) {
-                    sd_log_create();
-                }
-                if (sd_ch.initialized && sd_log_buf_pos > 0) {
-                    sd_log_flush();
-                }
-            }
-        }
-
-        // 4. Card is mounted but we still can't create files → FAT is
-        //    structurally corrupt (zombie card).  Stop retrying to avoid
-        //    an infinite 5s loop of failed fopen() calls.
-        if (!sd_ch.initialized && sd_is_mounted()) {
-            sd_log_bus_fail("Card mounted but cannot create files "
-                            "— FAT corrupted, reformat card and run 'mount'");
-        }
-
-        if (!sd_ch.initialized) return;
-    }
-
-    // Check buffer space — flush if getting full (leave 512B headroom)
-    if (sd_log_buf_pos > SD_LOG_BUFSIZE - 512) {
-        sd_log_flush();
-    }
-
-    const receiver_pos_t rx = *rxp;
-
-    // Write to PSRAM buffer (not to disk)
-    sd_log_buf_timestamp();
-
-    int avail = SD_LOG_BUFSIZE - sd_log_buf_pos;
-    if (avail < 256) return;  // safety margin
 
     // Raw hex message
-    int n = snprintf(sd_log_buf + sd_log_buf_pos, avail, ",");
-    if (n > 0) sd_log_buf_pos += n;
-
+    SD_PUT(snprintf(row + w, size - w, ","));
     if (mm) {
         int msglen = mm->msgbits / 8;
         if (msglen > 14) msglen = 14;
-        sd_log_buf_pos += adsb_put_hex(sd_log_buf + sd_log_buf_pos, SD_LOG_BUFSIZE - sd_log_buf_pos,
-                                       mm->msg, msglen);
+        SD_PUT(adsb_put_hex(row + w, size - w, mm->msg, msglen));
     }
 
     // ",ICAO,callsign,alt,speed,heading,vrate,lat,lon,squawk,rxlat,rxlon,range_km,bearing,sats,hdop"
-    {
-        char *b = sd_log_buf + sd_log_buf_pos;
-        int left = SD_LOG_BUFSIZE - sd_log_buf_pos, w = 0;
-#define SD_PUT(expr) do { int k_ = (expr); if (k_ > 0 && k_ < left - w) w += k_; } while (0)
-        SD_PUT(snprintf(b + w, left - w, ",%06lX,%s,%d,%d,%d,%d,",
-                        (unsigned long)ac->icao, ac->callsign[0] ? ac->callsign : "",
-                        ac->altitude, ac->speed, ac->heading, ac->vert_rate));
-        SD_PUT(adsb_put_fixed(b + w, left - w, ac->lat, 5, 0, ' '));
-        SD_PUT(snprintf(b + w, left - w, ","));
-        SD_PUT(adsb_put_fixed(b + w, left - w, ac->lon, 5, 0, ' '));
-        SD_PUT(snprintf(b + w, left - w, ",%04d,", ac->squawk));
-        SD_PUT(adsb_put_fixed(b + w, left - w, rx.fix_valid ? rx.lat : 0.0, 5, 0, ' '));
-        SD_PUT(snprintf(b + w, left - w, ","));
-        SD_PUT(adsb_put_fixed(b + w, left - w, rx.fix_valid ? rx.lon : 0.0, 5, 0, ' '));
-        SD_PUT(snprintf(b + w, left - w, ","));
-        SD_PUT(adsb_put_fixed_f(b + w, left - w, range_km, 1, 0, ' '));
-        SD_PUT(snprintf(b + w, left - w, ","));
-        SD_PUT(adsb_put_fixed_f(b + w, left - w, bearing, 0, 0, ' '));
-        SD_PUT(snprintf(b + w, left - w, ",%d,", rx.sats));
-        SD_PUT(adsb_put_fixed(b + w, left - w, rx.hdop, 1, 0, ' '));
-        SD_PUT(snprintf(b + w, left - w, "\n"));
+    const receiver_pos_t rx = *rxp;
+    SD_PUT(snprintf(row + w, size - w, ",%06lX,%s,%d,%d,%d,%d,",
+                    (unsigned long)ac->icao, ac->callsign[0] ? ac->callsign : "",
+                    ac->altitude, ac->speed, ac->heading, ac->vert_rate));
+    SD_PUT(adsb_put_fixed(row + w, size - w, ac->lat, 5, 0, ' '));
+    SD_PUT(snprintf(row + w, size - w, ","));
+    SD_PUT(adsb_put_fixed(row + w, size - w, ac->lon, 5, 0, ' '));
+    SD_PUT(snprintf(row + w, size - w, ",%04d,", ac->squawk));
+    SD_PUT(adsb_put_fixed(row + w, size - w, rx.fix_valid ? rx.lat : 0.0, 5, 0, ' '));
+    SD_PUT(snprintf(row + w, size - w, ","));
+    SD_PUT(adsb_put_fixed(row + w, size - w, rx.fix_valid ? rx.lon : 0.0, 5, 0, ' '));
+    SD_PUT(snprintf(row + w, size - w, ","));
+    SD_PUT(adsb_put_fixed_f(row + w, size - w, range_km, 1, 0, ' '));
+    SD_PUT(snprintf(row + w, size - w, ","));
+    SD_PUT(adsb_put_fixed_f(row + w, size - w, bearing, 0, 0, ' '));
+    SD_PUT(snprintf(row + w, size - w, ",%d,", rx.sats));
+    SD_PUT(adsb_put_fixed(row + w, size - w, rx.hdop, 1, 0, ' '));
+    SD_PUT(snprintf(row + w, size - w, "\n"));
 #undef SD_PUT
-        sd_log_buf_pos += w;
-    }
-
-    // Periodic flush:
-    //   • Buffer nearly full → immediate (safety)
-    //   • ≥1s since last flush AND ≥512 bytes → flush (one full sector min)
-    //   • ≥5s since last flush → flush regardless of size (low-traffic fallback)
-    int64_t sync_now = esp_timer_get_time();
-    int64_t since_self = sync_now - sd_log_last_sync;
-    bool buf_critical = sd_log_buf_pos > SD_LOG_BUFSIZE - 512;
-    bool has_block = sd_log_buf_pos >= SD_SYNC_MIN_BYTES;
-
-    bool should_flush = false;
-    if (buf_critical) {
-        should_flush = true;
-    } else if (since_self >= SD_SYNC_MAX_US && sd_log_buf_pos > 0) {
-        should_flush = true;                                          // 5s hard max
-    } else if (since_self >= SD_SYNC_INTERVAL_US && has_block) {
-        should_flush = true;                                          // 1s + ≥512B
-    }
-
-    if (should_flush) {
-        sd_log_flush();
-    }
+    if (w > 0 && row[w - 1] == '\n') sdq_push(row, (uint32_t)w);
 }
 // ============================================================
 
@@ -2544,7 +2613,8 @@ void on_msg(mode_s_t *self, struct mode_s_msg *mm)
     // (A lookup that is not in the cache reads the SD card.)
     if (first_msg && aircraft_db_ready()) {
         aircraft_db_entry_t db;
-        if (aircraft_db_lookup(icao, &db)) {
+        // Never waits (aircraft_db.h): a busy card must not stall the decoder.
+        if (aircraft_db_lookup_nowait(icao, &db)) {
             char _ts[32]; log_format_timestamp(_ts, sizeof(_ts));
             adsb_logq_printf("%sICAO: %06lX|%s|%s|%s|%s|%s|%s|%c\n",
                 _ts, (unsigned long)icao,
@@ -2815,7 +2885,7 @@ void demodulate(uint8_t *source, int length)
             char _ts[32]; log_format_timestamp(_ts, sizeof(_ts));
             adsb_logq_printf("%sLOAD: capture %lu.%lu%% (USB %lu.%lu%%), decode %lu.%lu%% of one core (SD log %lu.%lu%%), "
                              "ring max %lu%% dropped %lu, USB starved %lu, "
-                             "log %lu lines/s %lu B/s dropped %lu, %.0f msg/s\n",
+                             "log %lu lines/s %lu B/s dropped %lu, SD rows dropped %lu, %.0f msg/s\n",
                              _ts, (unsigned long)(cap_pm / 10), (unsigned long)(cap_pm % 10),
                              (unsigned long)(usb_pm / 10), (unsigned long)(usb_pm % 10),
                              (unsigned long)(dec_pm / 10), (unsigned long)(dec_pm % 10),
@@ -2823,7 +2893,7 @@ void demodulate(uint8_t *source, int length)
                              (unsigned long)(s_ring.max_fill * 100 / (ADSB_RING_SLOTS - 1)),
                              (unsigned long)s_ring.dropped, (unsigned long)s_usb_starved,
                              (unsigned long)lines_s, (unsigned long)bytes_s, (unsigned long)dropped_total,
-                             (double)s_msg_rate);
+                             (unsigned long)s_sd_rows_dropped, (double)s_msg_rate);
             // And what the decoder's repair stages did since the last such
             // line (or since the options changed). "DECODER:" cannot be
             // taken for an aircraft line: 'O' is not a hex digit.
@@ -3559,18 +3629,10 @@ static void adsb_reader_task(void *arg)
              (unsigned)(uxTaskGetStackHighWaterMark(NULL) * sizeof(StackType_t)),
              heap_caps_check_integrity_all(true) ? "OK" : "CORRUPT");
 
-    // Allocate SD log buffer and initialize channel before creating the log
-    // file.  sd_log_aircraft() has a lazy-init path, but it re-inits the
-    // channel (memset) which would zero out an already-open file handle if
-    // sd_log_create() ran first.  Do the allocation here so both paths agree.
-    if (!sd_log_buf) {
-        sd_log_buf = heap_caps_malloc(SD_LOG_BUFSIZE, MALLOC_CAP_SPIRAM);
-        if (sd_log_buf) {
-            sd_log_buf_pos = 0;
-            sd_log_ch_init(&sd_ch, TAG);
-        }
-    }
-    sd_log_create();
+    // The SD log's ring and writer task (created once, kept), then a new
+    // file: the writer opens it before the decoder makes its first row.
+    adsb_sdlog_start();
+    sd_request(SDREQ_CREATE, true);
 
     s_msg_window_start = esp_timer_get_time();
 
