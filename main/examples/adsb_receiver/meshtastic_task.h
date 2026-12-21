@@ -141,9 +141,9 @@ uint32_t    meshy_mc_node_num(void);                     // this node, by the fi
 bool meshy_send_text(const char *text);
 
 /**
- * Queue a direct message to one node, encrypted the way Meshtastic encrypts
- * direct messages (meshtastic_pkc.h). Needs the node's public key, which
- * arrives with its NodeInfo.
+ * Queue a direct message to one node: in Meshtastic mode encrypted for that
+ * node (meshy's PKI, meshtastic_dm.h), which needs the public key from its
+ * NodeInfo; in MeshCore mode a text message to a contact heard in an ADVERT.
  */
 typedef enum {
     MESHY_DM_QUEUED = 0,
@@ -170,12 +170,6 @@ int meshy_find_node(const char *who, uint32_t *node_num);
  * *key_ok says whether the stored public key belongs to the private key.
  */
 int meshy_pkc_status(bool *key_ok, uint8_t public_key[32]);
-
-/**
- * Get next received message (non-blocking).
- * Returns true if a message was available, populates *msg.
- */
-bool meshy_recv(meshy_msg_t *msg);
 
 /**
  * Get the current node table. Caller provides array and max count.

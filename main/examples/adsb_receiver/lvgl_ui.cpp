@@ -841,14 +841,22 @@ namespace Lvgl_Ui
                                         if (self->_registry.win.adsb.has_user_rotation) {
                                             // Load instantly, then apply rotation after a short
                                             // delay so the home screen is fully gone first.
+                                            // The home screen is deleted once this event (on one of
+                                            // its buttons) is over, as the other path does at the
+                                            // end of its fade, and the first ADS-B screen once the
+                                            // rotated one replaces it: up to coh8 both leaked.
+                                            lv_obj_t *home_root = lv_screen_active();
                                             lv_screen_load(self->_registry.win.adsb.root);
+                                            if (home_root && home_root != self->_registry.win.adsb.root) lv_obj_delete_async(home_root);
                                             lv_timer_create([](lv_timer_t *t) {
                                                 System *s = static_cast<System *>(lv_timer_get_user_data(t));
+                                                lv_obj_t *old_root = s->_registry.win.adsb.root;
                                                 lv_display_set_rotation(lv_display_get_default(), s->_registry.win.adsb.user_rotation);
                                                 s->_registry.win.adsb.rotated = true;
                                                 s->_registry.win.adsb.divider_y = 0;
                                                 s->init_win_adsb();
                                                 lv_screen_load(s->_registry.win.adsb.root);
+                                                if (old_root && old_root != s->_registry.win.adsb.root) lv_obj_delete_async(old_root);
                                                 lv_timer_delete(t);
                                             }, 100, self);
                                         } else {
@@ -1083,6 +1091,7 @@ namespace Lvgl_Ui
 
     void System::status_bar_time_update(void)
     {
+        if (!_registry.status_bar.root) return;   // none on this screen (landscape ADS-B), or its screen was deleted
         char buffer_time[16];
         format_clock_time(_time.hour, _time.minute, buffer_time, sizeof(buffer_time), g_settings.show_seconds ? _time.second : -1);
         lv_label_set_text(_registry.status_bar.time_label, buffer_time);
@@ -1090,6 +1099,7 @@ namespace Lvgl_Ui
 
     void System::status_bar_battery_level_update(void)
     {
+        if (!_registry.status_bar.root) return;   // none on this screen (landscape ADS-B), or its screen was deleted
         if (_battery_level == 100)
         {
             lv_label_set_text(_registry.status_bar.battery_icon, LV_SYMBOL_BATTERY_FULL);
@@ -1117,6 +1127,7 @@ namespace Lvgl_Ui
     //   arrow        hidden: MQTT off     amber: wanted, broker not reached   green: connected to the broker
     void System::status_bar_wifi_connect_status_update(void)
     {
+        if (!_registry.status_bar.root) return;   // none on this screen (landscape ADS-B), or its screen was deleted
         lv_obj_t *wifi = _registry.status_bar.wifi_signal_icon, *mqtt = _registry.status_bar.mqtt_icon;
         if (!wifi) return;
         if (_net_wifi == 0)
@@ -1148,6 +1159,7 @@ namespace Lvgl_Ui
 
     void System::status_bar_gps_update(void)
     {
+        if (!_registry.status_bar.root) return;   // none on this screen (landscape ADS-B), or its screen was deleted
         if (!_registry.status_bar.gps_icon) return;  // not yet created
         char buf[16];
         if (_gps_fix_valid && _gps_sats > 0) {
@@ -1189,6 +1201,7 @@ namespace Lvgl_Ui
 
     void System::status_bar_adsb_update(void)
     {
+        if (!_registry.status_bar.root) return;   // none on this screen (landscape ADS-B), or its screen was deleted
         if (!_registry.status_bar.adsb_icon) return;  // not yet created
         char buf[16];
         if (_adsb_error) {
@@ -1239,6 +1252,7 @@ namespace Lvgl_Ui
 
     void System::status_bar_sd_update(void)
     {
+        if (!_registry.status_bar.root) return;   // none on this screen (landscape ADS-B), or its screen was deleted
         if (_sd_msc) {
             // Blue — USB Mass Storage mode active
             lv_label_set_text(_registry.status_bar.sd_icon, LV_SYMBOL_USB);
@@ -1372,6 +1386,13 @@ namespace Lvgl_Ui
     {
         // 创建一个容器来放置状态栏内容
         _registry.status_bar.root = lv_obj_create(parent);
+        // When the screen it is on is deleted, the registry must not keep
+        // pointing into it: the status updaters run every second.
+        lv_obj_add_event_cb(_registry.status_bar.root, [](lv_event_t *e) {
+            System *self = static_cast<System *>(lv_event_get_user_data(e));
+            if (self->_registry.status_bar.root == lv_event_get_target_obj(e))
+                memset(&self->_registry.status_bar, 0, sizeof self->_registry.status_bar);
+        }, LV_EVENT_DELETE, this);
         lv_obj_set_size(_registry.status_bar.root, LV_HOR_RES, 50);                                                // 设置状态栏的宽度和高度
         lv_obj_set_style_bg_opa(_registry.status_bar.root, LV_OPA_20, (lv_style_selector_t)LV_PART_MAIN);          // 设置背景透明度
         lv_obj_set_style_bg_color(_registry.status_bar.root, lv_color_black(), (lv_style_selector_t)LV_PART_MAIN); // 设置背景颜色
@@ -3340,9 +3361,13 @@ namespace Lvgl_Ui
                                 self->_registry.win.adsb.user_rotation = next;
                                 self->_registry.win.adsb.has_user_rotation = true;
                                 self->_registry.win.adsb.divider_y = 0;  // reset divider for new aspect
-                                // Rebuild with new dimensions
+                                // Rebuild with new dimensions. The old screen is deleted
+                                // once this event is over (up to coh8 each rotation
+                                // leaked a whole screen).
+                                lv_obj_t *old_root = self->_registry.win.adsb.root;
                                 self->init_win_adsb();
                                 lv_screen_load(self->_registry.win.adsb.root);
+                                if (old_root && old_root != self->_registry.win.adsb.root) lv_obj_delete_async(old_root);
                             }, LV_EVENT_ALL, this);
 
         int32_t content_top = status_h + title_h + 4;
@@ -3494,9 +3519,12 @@ namespace Lvgl_Ui
                 }
                 adsb_set_sort(self->_registry.win.adsb.sort_col,
                               self->_registry.win.adsb.sort_asc);
-                // Rebuild to update header visuals
+                // Rebuild to update header visuals; the old screen is deleted
+                // once this event is over (up to coh8 each sort leaked a screen)
+                lv_obj_t *old_root = self->_registry.win.adsb.root;
                 self->init_win_adsb();
                 lv_screen_load(self->_registry.win.adsb.root);
+                if (old_root && old_root != self->_registry.win.adsb.root) lv_obj_delete_async(old_root);
             }, LV_EVENT_ALL, this);
         }
 

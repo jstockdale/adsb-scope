@@ -149,6 +149,16 @@ static SemaphoreHandle_t s_session_mutex = nullptr;
 static bool          s_mc_mode = false;
 static mcnode::Node *s_mc = nullptr;
 static uint32_t      s_mc_node_num = 0;
+// The ids (first four bytes of the packet hash) of the last frames this node
+// sent in MeshCore mode: a copy relayed back by a repeater is logged as an
+// echo, the evidence that the frame was heard and passed on.
+static uint32_t      s_mc_sent[8];
+static int           s_mc_sent_w = 0;
+static void meshy_mc_note_sent(uint32_t id) { s_mc_sent[s_mc_sent_w] = id; s_mc_sent_w = (s_mc_sent_w + 1) % 8; }
+static bool meshy_mc_was_sent(uint32_t id) {
+    for (int i = 0; i < 8; i++) if (id && s_mc_sent[i] == id) return true;
+    return false;
+}
 
 static inline uint32_t meshy_our_node(void) { return s_mc_mode ? s_mc_node_num : s_session.node_num; }
 
@@ -207,7 +217,6 @@ static TaskHandle_t s_tx_task_hdl = nullptr;
 
 // ─── Queues ─────────────────────────────────────────────────────────────────
 
-static QueueHandle_t s_rx_queue  = nullptr;  // meshy_msg_t → UI
 static QueueHandle_t s_tx_queue  = nullptr;  // tx_request_t → TX task
 
 // SPI bus mutex — shared between RX and TX tasks for SX1262 access
@@ -1046,6 +1055,9 @@ static void meshcore_on_frame(const uint8_t *raw, size_t len, float rssi, float 
     switch (ev.kind) {
     case mcnode::Kind::Duplicate:
         s_stats.rx_duplicates++;
+        if (meshy_mc_was_sent(id))
+            MESHY_LOGI("[ECHO] our id:%08lx relayed back by a repeater (%u hops, RSSI:%.0f SNR:%.1f)",
+                       (unsigned long)id, ev.hops, rssi, snr);
         return;
     case mcnode::Kind::Advert: {
         s_stats.rx_decoded++;
@@ -1101,7 +1113,6 @@ static void meshcore_on_frame(const uint8_t *raw, size_t len, float rssi, float 
         msg.rx_count = 1;
         msg.is_pki = dm;
         meshy_sd_log_msg(&msg);
-        xQueueSend(s_rx_queue, &msg, 0);
         s_msg_history[s_msg_write_idx] = msg;
         s_msg_write_idx = (s_msg_write_idx + 1) % MESHY_MSG_HISTORY;
         if (s_msg_count < MESHY_MSG_HISTORY) s_msg_count++;
@@ -1277,8 +1288,6 @@ static void meshy_rx_task(void *arg) {
                 // Log to SD card
                 meshy_sd_log_msg(&msg);
 
-                // Push to queue (non-blocking — drop if full)
-                xQueueSend(s_rx_queue, &msg, 0);
 
                 // Store in ring buffer (a repeat never gets here: is_duplicate above)
                 s_msg_history[s_msg_write_idx] = msg;
@@ -1453,6 +1462,7 @@ static bool transmit_advert(void) {
     if (frame_len == 0) { ESP_LOGE(TAG, "Failed to build ADVERT"); return false; }
     if (!transmit_frame(frame, frame_len)) return false;
     s_stats.tx_packets++;
+    meshy_mc_note_sent(meshy_mc_frame_id(frame, frame_len));
     static char safe[4 * 40 + 1];
     MESHY_LOGI("[TX:ADVERT] \"%s\" (!%08lx)", meshy_console_safe(safe, sizeof safe, long_name, 40),
                (unsigned long)s_mc_node_num);
@@ -1627,6 +1637,7 @@ static void meshy_tx_task(void *arg) {
 
             if (transmit_frame(frame, frame_len)) {
                 s_stats.tx_packets++;
+                if (s_mc_mode) meshy_mc_note_sent(tx_id);
                 // Escaped like received text, so the log reads one way (TX task only)
                 static EXT_RAM_BSS_ATTR char tx_safe[4 * MESHY_MAX_TEXT + 1];   // PSRAM
                 meshy_console_safe(tx_safe, sizeof(tx_safe), req.text, sizeof(req.text));
@@ -1825,9 +1836,10 @@ extern "C" bool meshy_start(void) {
                    tx_pwr, s_mc->chan_hash);
     }
 
-    // Create queues in PSRAM — meshy_msg_t is ~400 bytes × 16 = ~6.4 KB,
-    // tx_request_t is ~248 bytes × 8 = ~2 KB. No DMA involved, PSRAM is safe.
-    if (!s_rx_queue) s_rx_queue = xQueueCreateWithCaps(16, sizeof(meshy_msg_t), MALLOC_CAP_SPIRAM);
+    // The TX queue in PSRAM (tx_request_t is ~248 bytes x 8). Received
+    // messages go to s_msg_history, which the UI reads. Up to coh8 they were
+    // also copied into a 16-slot queue nothing read (meshy_recv had no
+    // caller): it filled and every later copy failed.
     if (!s_tx_queue) s_tx_queue = xQueueCreateWithCaps(8, sizeof(tx_request_t), MALLOC_CAP_SPIRAM);
     if (!s_node_mutex) s_node_mutex = xSemaphoreCreateMutex();
     if (!s_spi_mutex)  s_spi_mutex  = xSemaphoreCreateMutex();
@@ -1982,11 +1994,6 @@ extern "C" int meshy_find_node(const char *who, uint32_t *node_num) {
     }
     xSemaphoreGive(s_node_mutex);
     return matches > 1 ? 2 : matches;
-}
-
-extern "C" bool meshy_recv(meshy_msg_t *msg) {
-    if (!s_rx_queue) return false;
-    return xQueueReceive(s_rx_queue, msg, 0) == pdTRUE;
 }
 
 extern "C" int meshy_get_nodes(meshy_node_t *out, int max_count) {
