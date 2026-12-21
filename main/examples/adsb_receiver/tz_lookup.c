@@ -89,6 +89,11 @@ static bool is_dst_active(int year, int month, int day, const tz_dst_rule_t *rul
  * Look up region_id from the RLE-compressed grid.
  */
 static uint8_t grid_lookup(double lat, double lon) {
+    // A position that is not a number (a GPS driver with no fix yet) would
+    // pass every comparison below and index far outside the table: UTC.
+    // (The same fix as geotz-embedded 30e17cb.)
+    if (lat != lat || lon != lon) return 0;
+
     // Clamp to grid bounds
     if (lat < -90.0) lat = -90.0;
     if (lat > 89.99) lat = 89.99;
