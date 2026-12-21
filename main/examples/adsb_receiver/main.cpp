@@ -1469,8 +1469,14 @@ void device_gps_task(void *arg)
                                     _gts, (long long)gps_epoch);
                             }
 
-                            // Only step clock if off by more than 1 second
-                            if (drift_s > 1 || drift_s < -1) {
+                            // Step the clock when it is off by more than 1 second, and
+                            // pass the first fix on in any case while the time is not
+                            // trusted yet. Up to coh8 a clock already right to the
+                            // second - set from the RTC at boot (stratum 16, never
+                            // trusted by itself) - never heard from GPS: the time stayed
+                            // untrusted for the whole boot, logs kept boot-relative time
+                            // stamps and _boot file names, and MeshCore ADVERTs waited.
+                            if (drift_s > 1 || drift_s < -1 || !time_manager_is_trusted()) {
                                 bool applied = time_manager_gps_update(gps_epoch, GPS_SERIAL_DELAY_US);
                                 if (applied) {
                                     // Read back the clock we just set to show the compensated time
