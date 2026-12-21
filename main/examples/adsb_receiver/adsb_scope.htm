@@ -1102,7 +1102,7 @@ function parse(l){
     if(mqttConnected)mqttPubMeta();  // announce device on adsb/ topics
   }
   // SD card status – distinguish ADS-B vs Meshy log events
-  if(/Failed to reopen/.test(l)){
+  if(/SD reopen failed|SD flush: cannot reopen|Failed to reopen/.test(l)){   // sd_logger.c (up to v1.0.10 only a message nothing printed)
     const isMeshy=/meshy/i.test(l);
     const fn=l.match(/(\/\S+\.csv)/);
     updSD(isMeshy?'meshy':'adsb','lost',fn?fn[1]:null);
@@ -1218,8 +1218,9 @@ function parse(l){
   if(m=PR.exec(l)){
     const pLat=parseFloat(m[1])*(m[2]==='S'?-1:1);
     const pLon=parseFloat(m[3])*(m[4]==='W'?-1:1);
-    // Sanity: reject positions at exactly 0,0 or clearly outside CONUS/nearby
-    if(Math.abs(pLat)>0.1&&Math.abs(pLon)>0.1){
+    // Only (0,0) is taken for "no position" (up to v1.0.10 anything within
+    // 0.1 deg of the equator or the Greenwich meridian was dropped)
+    if(pLat!==0||pLon!==0){
       ac.lat=pLat;ac.lon=pLon;ac.hasPos=true;
     }
   }
@@ -1972,6 +1973,7 @@ async function takeScreenshot(){
 function parseMeshySd(b){
   let m;
   if(/^Failed to open SD log/.test(b))updSD('meshy','fail',null);
+  else if(m=/^(?:SD reopen failed|SD flush: cannot reopen):? (\/\S+\.csv)/.exec(b))updSD('meshy','lost',m[1]);
   else if(m=/^SD log renamed: .* → (\/\S+)/.exec(b))updSD('meshy',true,m[1]);
   else if(m=/^SD log: (\/\S+)/.exec(b))updSD('meshy',true,m[1]);
 }
@@ -3520,6 +3522,31 @@ function csvSplitRow(line){
   fields.push(field);return fields;
 }
 
+// A CSV time stamp: ISO-8601 UTC, or relative to boot when the device's
+// clock was not set yet - "boot+12.345" (ADS-B log) or "boot+12345ms"
+// (Meshtastic log). Returns {t, boot}; t is NaN when it is neither.
+// Up to v1.0.10 boot-relative rows were dropped: a log made before GPS or
+// NTP time replayed as "No valid rows".
+function csvTime(ts){
+  const m=/^boot\+(\d+)(?:\.(\d{1,3}))?(ms)?$/.exec((ts||'').trim());
+  if(m)return{t:m[3]?parseInt(m[1]):parseInt(m[1])*1000+parseInt((m[2]||'0').padEnd(3,'0')),boot:true};
+  return{t:new Date(ts).getTime(),boot:false};
+}
+// A log renamed when the clock was set holds boot-relative rows first, then
+// UTC ones: the boot-relative rows are placed just before the first UTC row,
+// keeping their spacing. With no UTC row they stay counted from 1970-01-01,
+// so the replay shows the time since boot.
+function csvAlignBootRows(rows){
+  const firstUtc=rows.find(r=>!r._boot);
+  const boots=rows.filter(r=>r._boot);
+  if(firstUtc&&boots.length){
+    const shift=firstUtc.t-boots[boots.length-1].t-1000;
+    for(const r of boots)r.t+=shift;
+  }
+  for(const r of rows)delete r._boot;
+  return rows;
+}
+
 function parseAdsbCSVRows(text){
   const lines=text.split('\n');
   const hdr=lines[0].split(',');
@@ -3527,12 +3554,11 @@ function parseAdsbCSVRows(text){
   const rows=[];
   for(let i=1;i<lines.length;i++){
     const f=lines[i].split(',');if(f.length<10)continue;
-    const ts=f[cols.timestamp_utc]||'';
-    const t=new Date(ts).getTime();
+    const ct=csvTime(f[cols.timestamp_utc]),t=ct.t;
     if(isNaN(t))continue;
     const icao=(f[cols.icao]||'').trim().toUpperCase();
     if(!/^[0-9A-F]{6}$/.test(icao))continue;
-    rows.push({type:'adsb',t,icao,cs:f[cols.callsign]||'',
+    rows.push({type:'adsb',t,_boot:ct.boot,icao,cs:f[cols.callsign]||'',
       alt:parseInt(f[cols.altitude_ft])||null,speed:parseInt(f[cols.speed_kt])||null,
       hdg:parseInt(f[cols.heading_deg])||null,vr:parseInt(f[cols.vrate_fpm])||null,
       lat:parseFloat(f[cols.lat])||null,lon:parseFloat(f[cols.lon])||null,
@@ -3541,7 +3567,7 @@ function parseAdsbCSVRows(text){
       sats:parseInt(f[cols.rx_sats])||0,hdop:parseFloat(f[cols.rx_hdop])||0
     });
   }
-  return rows;
+  return csvAlignBootRows(rows);
 }
 
 function parseMeshyCSVRows(text){
@@ -3551,11 +3577,10 @@ function parseMeshyCSVRows(text){
   const rows=[];
   for(let i=1;i<lines.length;i++){
     const f=csvSplitRow(lines[i]);if(f.length<15)continue;
-    const ts=f[cols.timestamp_utc]||'';
-    const t=new Date(ts).getTime();
+    const ct=csvTime(f[cols.timestamp_utc]),t=ct.t;
     if(isNaN(t))continue;
     const lat=parseFloat(f[cols.lat])||0,lon=parseFloat(f[cols.lon])||0;
-    rows.push({type:'meshy',t,
+    rows.push({type:'meshy',t,_boot:ct.boot,
       from:f[cols.from_hex]||'',  // keep full 8-char hex to match live nodeId format
       to:f[cols.to_hex]||'',packetId:f[cols.packet_id]||'',
       channel:parseInt(f[cols.channel])||0,
@@ -3563,7 +3588,7 @@ function parseMeshyCSVRows(text){
       hopLimit:parseInt(f[cols.hop_limit])||0,hopStart:parseInt(f[cols.hop_start])||0,
       portnum:parseInt(f[cols.portnum])||0,portName:f[cols.port_name]||'',
       text:f[cols.text]||'',
-      lat:(Math.abs(lat)>0.001)?lat:null,lon:(Math.abs(lon)>0.001)?lon:null,
+      lat:(lat!==0||lon!==0)?lat:null,lon:(lat!==0||lon!==0)?lon:null,
       alt:parseInt(f[cols.altitude_m])||0,
       longName:f[cols.long_name]||'',shortName:f[cols.short_name]||'',
       bat:parseInt(f[cols.battery_pct])||0,voltage:parseFloat(f[cols.voltage])||0,
@@ -3572,7 +3597,7 @@ function parseMeshyCSVRows(text){
       pki:parseInt(f[cols.is_pki])||0
     });
   }
-  return rows;
+  return csvAlignBootRows(rows);
 }
 
 function loadCSV(input){
@@ -3674,7 +3699,7 @@ function feedCSVRow(row){
   if(row.speed!=null)ac.speed=row.speed;
   if(row.hdg!=null)ac.hdg=row.hdg;
   if(row.vr!=null)ac.vr=row.vr;
-  if(row.lat&&row.lon&&Math.abs(row.lat)>0.1&&Math.abs(row.lon)>0.1){
+  if(row.lat!=null&&row.lon!=null&&(row.lat!==0||row.lon!==0)){
     ac.lat=row.lat;ac.lon=row.lon;ac.hasPos=true;
   }
   if(row.dist!=null)ac.dist=row.dist*(1/1.852);// km→nm
@@ -4506,9 +4531,9 @@ async function serialSendFile(fileData,sdPath,onProgress,onLog){
       log('[xfer] Data+CRC sent, awaiting response...','fl-info');
       const result=await chunkDone;
       log('[xfer] Result: '+result,'fl-info');
-      if(result.includes('crc_mismatch')||result.includes('CRC_MISMATCH')||result.includes('timeout')||result.includes('truncated')||result.includes('chunk_overflow')){
+      if(result.includes('crc_mismatch')||result.includes('CRC_MISMATCH')||result.includes('timeout')||result.includes('truncated')||result.includes('sd card busy')){
         retries++;
-        const reason=result.includes('timeout')?'timeout':result.includes('truncated')?'truncated':result.includes('chunk_overflow')?'chunk overflow':'CRC mismatch';
+        const reason=result.includes('timeout')?'timeout':result.includes('truncated')?'truncated':result.includes('sd card busy')?'SD card busy':'CRC mismatch';
         log('  '+reason+' on chunk at offset '+offset+' (retry '+retries+'/'+MAX_RETRIES+')','fl-err');
         continue;
       }

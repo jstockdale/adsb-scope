@@ -132,6 +132,25 @@ const checks = String.raw`
     "2026-03-16T04:13:36.123Z,8D,A1'),alert(1)//,X,1,1,1,1,1,1,0000\n");
   ck(rows.length === 1 && rows[0].icao === 'A105E8', 'CSV replay keeps real addresses only');
 
+  // --- other page fixes: positions near 0 deg, boot-relative CSV rows, SD "lost" ---
+  handleLine(ts + '400A0B BAW123   2000ft (51.5050N,0.0550E) [8D]');
+  ck(A.get('400A0B') && A.get('400A0B').hasPos && Math.abs(A.get('400A0B').lon - 0.055) < 1e-9, 'a position 0.055 deg from Greenwich is kept');
+  ck(typeof csvTime === 'function' && csvTime('boot+12.345').t === 12345 && csvTime('boot+12.345').boot && csvTime('boot+12345ms').t === 12345 &&
+     csvTime('2026-03-16T04:13:35.123Z').t === Date.UTC(2026, 2, 16, 4, 13, 35, 123) && isNaN(csvTime('junk').t), 'csvTime');
+  {
+    const hdr = 'timestamp_utc,raw_msg,icao,callsign,altitude_ft,speed_kt,heading_deg,vrate_fpm,lat,lon,squawk\n';
+    const rows = parseAdsbCSVRows(hdr + 'boot+10.000,8D,A1B2C3,X,1,1,1,1,37.7,-122.4,0000\n' + 'boot+12.500,8D,A1B2C3,X,1,1,1,1,37.7,-122.4,0000\n' +
+                                  '2026-03-16T04:13:35.000Z,8D,A1B2C3,X,1,1,1,1,37.7,-122.4,0000\n');
+    const u = Date.UTC(2026, 2, 16, 4, 13, 35, 0);
+    ck(rows.length === 3 && rows[2].t === u && rows[1].t === u - 1000 && rows[0].t === u - 3500, 'boot rows kept and placed before the first UTC row: ' + JSON.stringify(rows.map(r => r.t)));
+    const only = parseAdsbCSVRows(hdr + 'boot+10.000,8D,A1B2C3,X,1,1,1,1,37.7,-122.4,0000\n');
+    ck(only.length === 1 && only[0].t === 10000, 'a log made before the clock was set replays');
+  }
+  handleLine('W (1234) CLASS: SD reopen failed: /sdcard/logs/adsb_boot00000650.csv (errno=5: I/O error)');
+  ck(sdAdsb.err === 'lost', 'ADS-B SD log lost on "SD reopen failed": ' + JSON.stringify(sdAdsb));
+  handleLine('W (1235) MESHY: SD flush: cannot reopen /sdcard/logs/mesh_boot00000650.csv (5 consecutive, errno=5: I/O error)');
+  ck(sdMeshy.err === 'lost', 'Meshtastic SD log lost on "cannot reopen": ' + JSON.stringify(sdMeshy));
+
   // --- sendCmd's hard limit no longer depends on inactMs ---
   ck(!/Math\.max\(inactMs\*3/.test(sendCmd.toString()) && /Math\.max\(cmdInactivityMs\*3,15000\)/.test(sendCmd.toString()), 'sendCmd hard limit from cmdInactivityMs');
 
