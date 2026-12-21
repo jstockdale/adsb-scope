@@ -71,6 +71,9 @@ static SemaphoreHandle_t meshy_rng_mutex(void) {
 #include <meshy/meshy.h>
 #define MESHTASTIC_DM_IMPLEMENTATION
 #include "meshtastic_dm.h"
+#include "meshcore_node.h"
+#include "meshcore_public_channel.inc"
+#include <new>
 #include "esp_random.h"
 #include "esp_attr.h"   // EXT_RAM_BSS_ATTR
 
@@ -134,6 +137,68 @@ static bool s_running = false;
 // every call. Up to coh8 nothing did, and both used the packet history and
 // the id generator at once.
 static SemaphoreHandle_t s_session_mutex = nullptr;
+
+// ─── MeshCore mode ──────────────────────────────────────────────────────────
+// g_settings.meshy_protocol == 1: the radio is tuned to a MeshCore network
+// (mcnode::kPresets) and every frame goes to meshcore_node.h instead of the
+// Meshtastic session; texts, direct messages and the periodic announcement
+// (an ADVERT instead of a NODEINFO) are MeshCore's. The two protocols use
+// different sync words, so the radio hears one or the other, never both.
+// s_mc is about 10 kB, in PSRAM; the RX and TX tasks use it under
+// s_session_mutex.
+static bool          s_mc_mode = false;
+static mcnode::Node *s_mc = nullptr;
+static uint32_t      s_mc_node_num = 0;
+
+static inline uint32_t meshy_our_node(void) { return s_mc_mode ? s_mc_node_num : s_session.node_num; }
+
+extern "C" int meshy_mc_preset_count(void) { return mcnode::kPresetCount; }
+extern "C" const char *meshy_mc_preset_name(int i) { return mcnode::preset(i).name; }
+extern "C" void meshy_mc_preset_info(int i, uint32_t *freq_hz, uint32_t *bw_hz, uint8_t *sf) {
+    const mcnode::Preset &p = mcnode::preset(i);
+    if (freq_hz) *freq_hz = p.freq_hz;
+    if (bw_hz) *bw_hz = p.bw_hz;
+    if (sf) *sf = p.sf;
+}
+extern "C" bool meshy_mc_active(void) { return s_mc_mode; }
+extern "C" uint32_t meshy_mc_node_num(void) { return s_mc_node_num; }
+
+// This node's MeshCore identity: a 32-byte Ed25519 seed, made once and kept
+// in NVS (namespace of the Meshtastic channels, key "mc_seed"). The public key
+// and the number shown for it follow from the seed.
+#define MESHY_MC_SEED_KEY "mc_seed"
+static void meshy_mc_seed_save_now(void *arg) {
+    nvs_handle_t nvs;
+    if (nvs_open(MESHY_CH_NVS_NAMESPACE, NVS_READWRITE, &nvs) != ESP_OK) return;
+    if (nvs_set_blob(nvs, MESHY_MC_SEED_KEY, arg, 32) == ESP_OK) nvs_commit(nvs);
+    nvs_close(nvs);
+}
+static bool meshy_mc_seed(uint8_t seed[32]) {
+    nvs_handle_t nvs;
+    if (nvs_open(MESHY_CH_NVS_NAMESPACE, NVS_READONLY, &nvs) == ESP_OK) {
+        size_t len = 32;
+        esp_err_t err = nvs_get_blob(nvs, MESHY_MC_SEED_KEY, seed, &len);
+        nvs_close(nvs);
+        if (err == ESP_OK && len == 32) return true;
+    }
+    meshy::meshcore::Identity id;
+    if (meshy::meshcore::generate_identity(id) != meshy::meshcore::Status::Ok) return false;
+    memcpy(seed, id.seed, 32);
+    meshy::meshcore::secure_zero(&id, sizeof id);
+    nvs_safe_run(meshy_mc_seed_save_now, seed);      // a flash write: on an internal-RAM stack
+    MESHY_LOGI("MeshCore identity created and saved");
+    return true;
+}
+
+// The id this application logs for a MeshCore frame: the first four bytes of
+// its packet hash (the frame has no packet id of its own).
+static uint32_t meshy_mc_frame_id(const uint8_t *frame, size_t len) {
+    meshy::meshcore::Frame f;
+    uint8_t h[8];
+    if (meshy::meshcore::decode_frame(meshy::meshcore::const_byte_span{ frame, len }, f) != meshy::meshcore::Status::Ok ||
+        meshy::meshcore::packet_hash(f, h) != meshy::meshcore::Status::Ok) return 0;
+    return (uint32_t)h[0] << 24 | (uint32_t)h[1] << 16 | (uint32_t)h[2] << 8 | h[3];
+}
 
 // ─── Task Handles ───────────────────────────────────────────────────────────
 
@@ -621,7 +686,8 @@ static void build_msg(const MeshRxResult *result, meshy_msg_t *msg) {
 static Cpp_Bus_Driver::Sx126x::Lora_Bw meshBwToEnum(float bw_khz) {
     if (bw_khz >= 500.0f) return Cpp_Bus_Driver::Sx126x::Lora_Bw::BW_500000HZ;
     if (bw_khz >= 250.0f) return Cpp_Bus_Driver::Sx126x::Lora_Bw::BW_250000HZ;
-    return Cpp_Bus_Driver::Sx126x::Lora_Bw::BW_125000HZ;
+    if (bw_khz >= 125.0f) return Cpp_Bus_Driver::Sx126x::Lora_Bw::BW_125000HZ;
+    return Cpp_Bus_Driver::Sx126x::Lora_Bw::BW_62500HZ;     // MeshCore's narrow networks
 }
 
 // Map meshtastic SF (7-12) → Cpp_Bus_Driver enum
@@ -661,6 +727,18 @@ static bool configure_radio(void) {
     const char *ch_name = s_session.channels.effectiveName(0);
     int8_t tx_pwr = (int8_t)g_settings.meshy_tx_power;
     MeshRadioConfig rc = s_session.radioConfig(tx_pwr);
+    if (s_mc_mode) {
+        // MeshCore: sync word, preamble, CRC and header fixed by the
+        // specification; frequency, bandwidth, SF from the chosen network
+        const mcnode::Preset &mp = mcnode::preset(g_settings.meshcore_preset);
+        rc.frequency_mhz    = (float)(mp.freq_hz / 1e6);
+        rc.bandwidth_khz    = mp.bw_hz / 1000.0f;
+        rc.spreading_factor = mp.sf;
+        rc.coding_rate      = meshy::meshcore::kDefaultCodingRate;
+        rc.sync_word        = meshy::meshcore::kLoRaSyncWord;
+        rc.preamble_length  = meshy::meshcore::kLoRaPreambleSymbols;
+        ch_name = mp.name;
+    }
 
     MESHY_LOGI("Configuring SX1262: %.3f MHz, BW%.0f, SF%d, CR4/%d, SW 0x%02X, %ddBm",
              rc.frequency_mhz, rc.bandwidth_khz, rc.spreading_factor,
@@ -953,6 +1031,110 @@ static void meshy_pki_sync(void) {
 // for the TX task. One slot, like the session's own: a newer one replaces it.
 static struct { bool used; uint8_t len; uint32_t for_id; uint8_t frame[MESH_MAX_PAYLOAD]; } s_ack;
 
+// What this device does with a frame in MeshCore mode (RX task only). The
+// log lines take the Meshtastic side's forms, so the web app and the log
+// tools read them: a node is shown by the first four bytes of its key, a
+// packet by the first four of its hash, hops as hop:0/<hops taken>.
+static void meshcore_on_frame(const uint8_t *raw, size_t len, float rssi, float snr) {
+    static mcnode::RxEvent ev;
+    xSemaphoreTake(s_session_mutex, portMAX_DELAY);
+    mcnode::handle_frame(*s_mc, raw, len, ev);
+    xSemaphoreGive(s_session_mutex);
+    const uint32_t id = meshy_mc_frame_id(raw, len);
+    static char name_safe[4 * (mcnode::kNameMax + 1)], text_safe[4 * (mcnode::kTextMax + 1)];
+
+    switch (ev.kind) {
+    case mcnode::Kind::Duplicate:
+        s_stats.rx_duplicates++;
+        return;
+    case mcnode::Kind::Advert: {
+        s_stats.rx_decoded++;
+        char shortn[5];
+        snprintf(shortn, sizeof shortn, "%04lx", (unsigned long)(ev.from >> 16));
+        xSemaphoreTake(s_node_mutex, portMAX_DELAY);
+        meshy_node_t *node = find_or_create_node(ev.from);
+        node->last_rssi = rssi; node->last_snr = snr; node->last_seen_ms = esp_log_timestamp();
+        snprintf(node->long_name, sizeof node->long_name, "%s", ev.name);
+        memcpy(node->short_name, shortn, sizeof node->short_name);
+        if (ev.has_pos) { node->has_position = true; node->lat = ev.lat; node->lon = ev.lon; }
+        memcpy(node->public_key, s_mc->contacts[ev.contact].pubkey, 32);   // the Ed25519 key
+        node->public_key_len = 32;
+        s_stats.known_nodes = s_node_count;
+        xSemaphoreGive(s_node_mutex);
+        static const char *const types[] = { "none", "chat", "repeater", "room server", "sensor" };
+        meshy_console_safe(name_safe, sizeof name_safe, ev.name, sizeof ev.name);
+        MESHY_LOGI("[NODE] !%08lx (%s) id:%08lx RSSI:%.0f SNR:%.1f hop:0/%u ch:0",
+                   (unsigned long)ev.from, shortn, (unsigned long)id, rssi, snr, ev.hops);
+        MESHY_LOGI("Node !%08lx: %s (%s) [MeshCore %s]", (unsigned long)ev.from, name_safe, shortn,
+                   ev.adv_type < 5 ? types[ev.adv_type] : "?");
+        if (ev.has_pos) {
+            MESHY_LOGI("[POS] !%08lx (%s) id:%08lx RSSI:%.0f SNR:%.1f hop:0/%u ch:0",
+                       (unsigned long)ev.from, shortn, (unsigned long)id, rssi, snr, ev.hops);
+            MESHY_LOGI("  pos:%.6f,%.6f alt:0", ev.lat, ev.lon);
+        }
+        return;
+    }
+    case mcnode::Kind::ChannelText:
+    case mcnode::Kind::DirectText: {
+        s_stats.rx_decoded++;
+        const bool dm = ev.kind == mcnode::Kind::DirectText;
+        // A group text names its sender only inside the text: shown by the
+        // contact of that name, else by a number made from the name.
+        uint32_t from = ev.from;
+        if (!dm) {
+            int c = ev.name[0] ? mcnode::find_contact(*s_mc, ev.name) : -1;
+            from = c >= 0 ? mcnode::node_num_of(s_mc->contacts[c].pubkey) : (meshDjb2Hash(ev.name) | 1u);
+        }
+        static meshy_msg_t msg;
+        memset(&msg, 0, sizeof msg);
+        msg.from = from;
+        msg.to = dm ? s_mc_node_num : MESH_ADDR_BROADCAST;
+        msg.id = id;
+        msg.channel_idx = dm ? -1 : 0;
+        msg.rssi = rssi; msg.snr = snr;
+        msg.hop_limit = 0; msg.hop_start = ev.hops;
+        msg.portnum = PORT_TEXT_MESSAGE;
+        snprintf(msg.text, sizeof msg.text, "%s", ev.text);
+        msg.text_len = strlen(msg.text);
+        snprintf(msg.long_name, sizeof msg.long_name, "%s", ev.name);
+        msg.rx_time_ms = esp_log_timestamp();
+        msg.rx_count = 1;
+        msg.is_pki = dm;
+        meshy_sd_log_msg(&msg);
+        xQueueSend(s_rx_queue, &msg, 0);
+        s_msg_history[s_msg_write_idx] = msg;
+        s_msg_write_idx = (s_msg_write_idx + 1) % MESHY_MSG_HISTORY;
+        if (s_msg_count < MESHY_MSG_HISTORY) s_msg_count++;
+        meshy_console_safe(name_safe, sizeof name_safe, ev.name[0] ? ev.name : "?", sizeof ev.name);
+        MESHY_LOGI("[TEXT] !%08lx (%s) id:%08lx RSSI:%.0f SNR:%.1f hop:0/%u ch:%s",
+                   (unsigned long)from, name_safe, (unsigned long)id, rssi, snr, ev.hops, dm ? "PKI" : "0");
+        MESHY_LOGI("  \"%s\"", meshy_console_safe(text_safe, sizeof text_safe, ev.text, ev.text_len));
+        if (dm) MESHY_LOGI("[DM] from !%08lx: not acknowledged - this device does not send MeshCore ACKs yet",
+                           (unsigned long)from);
+        return;
+    }
+    case mcnode::Kind::Ack:
+        if (ev.ack_matched) {
+            s_stats.rx_decoded++;
+            MESHY_LOGI("[DM] delivered to !%08lx (%s): its ACK arrived", (unsigned long)ev.from,
+                       meshy_console_safe(name_safe, sizeof name_safe, ev.name, sizeof ev.name));
+        }
+        return;
+    case mcnode::Kind::AdvertRefused:
+        MESHY_LOGI("ADVERT from !%08lx refused: %s", (unsigned long)ev.from,
+                   ev.status == meshy::meshcore::Status::SignatureInvalid ? "its signature does not verify"
+                                                                          : "not newer than the last one from that key");
+        return;
+    default:
+        if (s_log_undecoded) {
+            MESHY_LOGI("MeshCore frame %s: route %u type %u, %u hops, %u bytes (%s)", mcnode::kind_name(ev.kind),
+                       ev.route_type, ev.payload_type, ev.hops, (unsigned)len, meshy::meshcore::to_string(ev.status));
+            meshy_log_undecoded(raw, len, rssi, snr);
+        }
+        return;
+    }
+}
+
 static void meshy_rx_task(void *arg) {
     ESP_LOGI(TAG, "RX task started");
     meshy_pkc_check();
@@ -1036,6 +1218,11 @@ static void meshy_rx_task(void *arg) {
             }
 
             s_stats.rx_packets++;
+            if (s_mc_mode) {
+                meshcore_on_frame(raw, len, rssi, snr);
+                vTaskDelay(pdMS_TO_TICKS(10));
+                continue;
+            }
             meshy_relay_consider(raw, len, snr);
 
             // Process through Meshtastic protocol: parse, dedup, PKI then the
@@ -1175,7 +1362,9 @@ static bool transmit_frame(const uint8_t *frame, size_t frame_len) {
     }
 
     // CSMA/CA random backoff (before taking mutex — don't block RX during backoff)
-    uint32_t delay = meshTxDelayMs(s_session.preset);
+    // MeshCore: a random wait of up to a second (the specification leaves
+    // the timing to the implementation; meshy has none yet)
+    uint32_t delay = s_mc_mode ? esp_random() % 1000u : meshTxDelayMs(s_session.preset);
     if (delay > 0) {
         ESP_LOGI(TAG, "CSMA/CA backoff: %lu ms", (unsigned long)delay);
         vTaskDelay(pdMS_TO_TICKS(delay));
@@ -1206,7 +1395,8 @@ static bool transmit_frame(const uint8_t *frame, size_t frame_len) {
     // air at this preset, with margin. Up to coh8 a fixed 5 s: a 255-byte
     // frame on LongSlow takes ~14 s, and the radio was taken back to RX
     // in the middle of it.
-    const uint32_t airtime_ms = meshPacketAirtimeMs(s_session.preset, frame_len);
+    const uint32_t airtime_ms = s_mc_mode ? mcnode::airtime_ms(mcnode::preset(g_settings.meshcore_preset), frame_len)
+                                          : meshPacketAirtimeMs(s_session.preset, frame_len);
     const uint32_t polls = (airtime_ms + airtime_ms / 2 + 1000) / 10;   // 1.5 x airtime + 1 s
     uint32_t timeout = 0;
     bool tx_ok = false;
@@ -1247,7 +1437,30 @@ static bool transmit_frame(const uint8_t *frame, size_t frame_len) {
  * Build and transmit a NODEINFO broadcast.
  * Uses identity from NVS store (meshy_channels).
  */
+// MeshCore's announcement: a signed ADVERT with this node's name. Receivers
+// keep only one newer than the last they accepted from this key, so it is
+// sent only with a clock that GPS, NTP or PPS has set.
+static bool transmit_advert(void) {
+    if (!time_manager_is_trusted_fn()) {
+        MESHY_LOGI("[TX:ADVERT] not sent: the clock is not set yet (GPS or NTP); MeshCore nodes would refuse it");
+        return false;
+    }
+    const char *long_name = meshy_channels_long_name();
+    static uint8_t frame[meshy::meshcore::kMaxFrameSize];
+    xSemaphoreTake(s_session_mutex, portMAX_DELAY);
+    size_t frame_len = mcnode::build_advert(*s_mc, (uint32_t)time(nullptr), long_name, frame);
+    xSemaphoreGive(s_session_mutex);
+    if (frame_len == 0) { ESP_LOGE(TAG, "Failed to build ADVERT"); return false; }
+    if (!transmit_frame(frame, frame_len)) return false;
+    s_stats.tx_packets++;
+    static char safe[4 * 40 + 1];
+    MESHY_LOGI("[TX:ADVERT] \"%s\" (!%08lx)", meshy_console_safe(safe, sizeof safe, long_name, 40),
+               (unsigned long)s_mc_node_num);
+    return true;
+}
+
 static bool transmit_nodeinfo(void) {
+    if (s_mc_mode) return transmit_advert();
     const char *long_name  = meshy_channels_long_name();
     const char *short_name = meshy_channels_short_name();
     bool ok_to_mqtt = g_settings.meshy_ok_to_mqtt;
@@ -1350,7 +1563,18 @@ static void meshy_tx_task(void *arg) {
             size_t frame_len = 0;
             uint32_t tx_id = 0;
             xSemaphoreTake(s_session_mutex, portMAX_DELAY);
-            if (req.pkc) {
+            if (s_mc_mode) {
+                const uint32_t now_s = (uint32_t)time(nullptr);
+                if (req.pkc) {
+                    char who[12];
+                    snprintf(who, sizeof who, "!%08lx", (unsigned long)req.to);
+                    const int c = mcnode::find_contact(*s_mc, who);
+                    if (c < 0) MESHY_LOGI("[DM] not sent: !%08lx is not a MeshCore contact (no ADVERT heard)", (unsigned long)req.to);
+                    else frame_len = mcnode::build_direct_text(*s_mc, c, now_s, req.text, esp_log_timestamp(), frame);
+                } else {
+                    frame_len = mcnode::build_channel_text(*s_mc, now_s, meshy_channels_long_name(), req.text, frame);
+                }
+            } else if (req.pkc) {
                 // Direct message: a Data protobuf, encrypted for the addressee
                 // alone, with the key the session holds for it (meshy's store)
                 uint8_t dest_pub[32];
@@ -1391,7 +1615,8 @@ static void meshy_tx_task(void *arg) {
                     g_settings.meshy_hop_limit);
             }
             xSemaphoreGive(s_session_mutex);
-            if (frame_len >= MESH_HEADER_LEN) tx_id = meshReadU32LE(frame + 8);   // the header's packet id
+            if (s_mc_mode) tx_id = meshy_mc_frame_id(frame, frame_len);
+            else if (frame_len >= MESH_HEADER_LEN) tx_id = meshReadU32LE(frame + 8);   // the header's packet id
 
             if (frame_len == 0) {
                 ESP_LOGE(TAG, "Failed to build TX frame");
@@ -1411,7 +1636,7 @@ static void meshy_tx_task(void *arg) {
                               (unsigned long)tx_id, tx_safe);
                 } else {
                     MESHY_LOGI("[TX] !%08lx id:%08lx \"%s\"",
-                              (unsigned long)s_session.node_num,
+                              (unsigned long)meshy_our_node(),
                               (unsigned long)tx_id, tx_safe);
                 }
 
@@ -1419,7 +1644,7 @@ static void meshy_tx_task(void *arg) {
                 if (s_msg_history) {
                     meshy_msg_t echo;
                     memset(&echo, 0, sizeof(echo));
-                    echo.from = s_session.node_num;
+                    echo.from = meshy_our_node();
                     echo.to = req.to;
                     echo.id = tx_id;  // match actual TX packet ID
                     echo.portnum = PORT_TEXT_MESSAGE;
@@ -1578,6 +1803,28 @@ extern "C" bool meshy_start(void) {
     meshy_pki_ensure();
     meshy_pki_sync();
 
+    // MeshCore mode: this node's identity and the public channel
+    s_mc_mode = g_settings.meshy_protocol == 1;
+    if (s_mc_mode) {
+        if (!s_mc) {
+            void *mem = heap_caps_calloc(1, sizeof(mcnode::Node), MALLOC_CAP_SPIRAM);
+            if (mem) s_mc = new (mem) mcnode::Node();
+        }
+        uint8_t seed[32];
+        if (!s_mc || !meshy_mc_seed(seed) ||
+            mcnode::node_init(*s_mc, seed, kPublicChannelPsk, sizeof kPublicChannelPsk) != meshy::meshcore::Status::Ok) {
+            memset(seed, 0, sizeof seed);
+            ESP_LOGE(TAG, "MeshCore mode: no identity (memory, NVS or Ed25519) - not started");
+            return false;
+        }
+        memset(seed, 0, sizeof seed);
+        s_mc_node_num = mcnode::node_num_of(s_mc->id.pubkey);
+        const mcnode::Preset &mp = mcnode::preset(g_settings.meshcore_preset);
+        MESHY_LOGI("MeshCore node: !%08lx network=%s (%.3f MHz, %lu Hz, SF%u) tx=%ddBm, public channel %02x",
+                   (unsigned long)s_mc_node_num, mp.name, mp.freq_hz / 1e6, (unsigned long)mp.bw_hz, mp.sf,
+                   tx_pwr, s_mc->chan_hash);
+    }
+
     // Create queues in PSRAM — meshy_msg_t is ~400 bytes × 16 = ~6.4 KB,
     // tx_request_t is ~248 bytes × 8 = ~2 KB. No DMA involved, PSRAM is safe.
     if (!s_rx_queue) s_rx_queue = xQueueCreateWithCaps(16, sizeof(meshy_msg_t), MALLOC_CAP_SPIRAM);
@@ -1671,6 +1918,21 @@ extern "C" bool meshy_send_text(const char *text) {
 
 extern "C" meshy_dm_result_t meshy_send_dm(uint32_t dest_node, const char *text) {
     if (!s_running || !s_tx_queue || !s_node_mutex) return MESHY_DM_NOT_RUNNING;
+    if (s_mc_mode) {
+        if (strlen(text) > mcnode::kTextMax) return MESHY_DM_TOO_LONG;
+        char who[12];
+        snprintf(who, sizeof who, "!%08lx", (unsigned long)dest_node);
+        xSemaphoreTake(s_session_mutex, portMAX_DELAY);
+        const int c = mcnode::find_contact(*s_mc, who);
+        xSemaphoreGive(s_session_mutex);
+        if (c < 0) return MESHY_DM_UNKNOWN_NODE;
+        tx_request_t req;
+        memset(&req, 0, sizeof(req));
+        req.to = dest_node;
+        req.pkc = true;
+        strncpy(req.text, text, MESHY_MAX_TEXT - 1);
+        return xQueueSend(s_tx_queue, &req, pdMS_TO_TICKS(100)) == pdTRUE ? MESHY_DM_QUEUED : MESHY_DM_QUEUE_FULL;
+    }
     if (!meshy_pki_private_key()) return MESHY_DM_NO_OWN_KEY;
     if (strlen(text) > MESHY_DM_MAX_TEXT) return MESHY_DM_TOO_LONG;
 
@@ -1797,10 +2059,10 @@ extern "C" int meshy_format_messages(char *buf, int bufsize) {
         }
 
         // Look up sender name — show "You" for our own TX echoes
-        const char *name = "???";
-        if (m->from == s_session.node_num) {
+        const char *name = m->long_name[0] && m->portnum == PORT_TEXT_MESSAGE ? m->long_name : "???";   // MeshCore text: its sender's name
+        if (m->from == meshy_our_node()) {
             name = "You";
-        } else if (s_node_mutex) {
+        } else if (s_node_mutex && !m->long_name[0]) {
             xSemaphoreTake(s_node_mutex, portMAX_DELAY);
             for (int j = 0; j < s_node_count; j++) {
                 if (s_nodes[j].node_num == m->from && s_nodes[j].short_name[0]) {

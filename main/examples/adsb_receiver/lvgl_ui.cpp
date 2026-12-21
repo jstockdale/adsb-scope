@@ -5809,6 +5809,37 @@ namespace Lvgl_Ui
             add_toggle(row, &g_settings.meshy_sd_logging);
         }
 
+        // Protocol: which mesh the radio speaks
+        {
+            lv_obj_t *row = add_row();
+            add_row_label(row, "Protocol");
+            lv_obj_t *btn = add_value_btn(row, g_settings.meshy_protocol == 1 ? "MeshCore" : "Meshtastic");
+            lv_obj_add_event_cb(btn, [](lv_event_t *e) {
+                if (lv_event_get_code(e) != LV_EVENT_CLICKED) return;
+                g_settings.meshy_protocol = g_settings.meshy_protocol == 1 ? 0 : 1;
+                lv_obj_t *lbl = lv_obj_get_child(lv_event_get_target_obj(e), 0);
+                if (lbl) lv_label_set_text(lbl, g_settings.meshy_protocol == 1 ? "MeshCore" : "Meshtastic");
+                settings_save();
+                if (g_settings.meshy_enabled) meshy_restart();
+            }, LV_EVENT_ALL, nullptr);
+        }
+
+        // MeshCore network (used in MeshCore mode; Region, Preset and Freq
+        // Slot below are Meshtastic's)
+        {
+            lv_obj_t *row = add_row();
+            add_row_label(row, "MeshCore Net");
+            lv_obj_t *btn = add_value_btn(row, meshy_mc_preset_name(g_settings.meshcore_preset));
+            lv_obj_add_event_cb(btn, [](lv_event_t *e) {
+                if (lv_event_get_code(e) != LV_EVENT_CLICKED) return;
+                g_settings.meshcore_preset = (uint8_t)((g_settings.meshcore_preset + 1) % meshy_mc_preset_count());
+                lv_obj_t *lbl = lv_obj_get_child(lv_event_get_target_obj(e), 0);
+                if (lbl) lv_label_set_text(lbl, meshy_mc_preset_name(g_settings.meshcore_preset));
+                settings_save();
+                if (g_settings.meshy_enabled && g_settings.meshy_protocol == 1) meshy_restart();
+            }, LV_EVENT_ALL, nullptr);
+        }
+
         // Region
         {
             lv_obj_t *row = add_row();
