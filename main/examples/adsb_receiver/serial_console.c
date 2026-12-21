@@ -270,17 +270,19 @@ static bool link_next_store(uint32_t baud) {
 }
 
 // The speed stored for this start, removed as it is read: it counts once.
+// Looked up read-only first, so an ordinary start writes nothing: opening a
+// namespace read-write creates it when it is new, and that is a flash write.
 static uint32_t link_next_take(void) {
     nvs_handle_t h;
     uint32_t baud = 0;
-    if (nvs_open(LINK_NVS_NS, NVS_READWRITE, &h) != ESP_OK) return 0;
-    if (nvs_get_u32(h, LINK_NVS_KEY, &baud) == ESP_OK) {
+    if (nvs_open(LINK_NVS_NS, NVS_READONLY, &h) != ESP_OK) return 0;   // no namespace: nothing stored
+    if (nvs_get_u32(h, LINK_NVS_KEY, &baud) != ESP_OK) baud = 0;
+    nvs_close(h);
+    if (baud && nvs_open(LINK_NVS_NS, NVS_READWRITE, &h) == ESP_OK) {
         nvs_erase_key(h, LINK_NVS_KEY);
         nvs_commit(h);
-    } else {
-        baud = 0;
+        nvs_close(h);
     }
-    nvs_close(h);
     return baud;
 }
 
@@ -3264,13 +3266,20 @@ void serial_console_init(void) {
     // Hook ESP_LOG output — gates all ESP_LOGI/W/E in CMD mode
     s_original_log_vprintf = esp_log_set_vprintf(gated_log_vprintf);
 
-    // Console task does file I/O and stdin reads — no SPI/DMA, safe for PSRAM stack.
-    // Pin to core 1 so recv priority boost (5) doesn't preempt
-    // usb_host_lib or class_driver on core 0 — ADS-B keeps full speed.
-    // Must use PSRAM because internal RAM is exhausted by meshy SPI tasks.
-    BaseType_t ret = xTaskCreatePinnedToCoreWithCaps(serial_console_task, "console", 8192, NULL, 3, NULL, 1, MALLOC_CAP_SPIRAM);
+    // The console's stack is in INTERNAL RAM. It reads and writes NVS (the
+    // console speed for the next start, `factory reset`, `nvs`, the Meshy
+    // channel store), and flash work disables the cache that PSRAM is reached
+    // through: ESP-IDF then asserts esp_task_stack_is_sane_cache_disabled()
+    // and restarts. With the stack in PSRAM (v1.0.8 to coh8, when internal RAM
+    // was short because the Meshy tasks lived there; they are in PSRAM now)
+    // coh4 to coh8 restarted ~14 s into every boot on a device whose NVS had no
+    // "console" namespace yet: nvs_open(READWRITE) creates it, a write.
+    // Pinned to core 1, which since coh3 is also the decoder's core.
+    BaseType_t ret = xTaskCreatePinnedToCoreWithCaps(serial_console_task, "console", 8192, NULL, 3, NULL, 1,
+                                                     MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
     if (ret != pdPASS) {
-        // Fallback to internal RAM (smaller stack), still pinned to core 1
-        xTaskCreatePinnedToCore(serial_console_task, "console", 4096, NULL, 3, NULL, 1);
+        // A smaller internal stack before anything in PSRAM: see above
+        ESP_LOGW(CONSOLE_TAG, "console: no 8 kB of internal RAM for its stack, trying 6 kB");
+        xTaskCreatePinnedToCore(serial_console_task, "console", 6144, NULL, 3, NULL, 1);
     }
 }
