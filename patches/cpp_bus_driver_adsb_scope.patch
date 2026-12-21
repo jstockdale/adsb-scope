@@ -294,11 +294,62 @@ index d67b925..3352d51 100644
  #elif defined DEVELOPMENT_FRAMEWORK_ARDUINO_NRF
          BitOrder _bit_order;
  #endif
+diff --git a/src/chip/spi/sx126x.cpp b/src/chip/spi/sx126x.cpp
+index 4a332d2..3519c84 100644
+--- a/src/chip/spi/sx126x.cpp
++++ b/src/chip/spi/sx126x.cpp
+@@ -1022,6 +1022,18 @@ namespace Cpp_Bus_Driver
+         return true;
+     }
+ 
++    bool Sx126x::set_cad(void)
++    {
++        check_busy();
++        if (_bus->write(static_cast<uint8_t>(Cmd::WO_SET_CAD)) == false)
++        {
++            assert_log(Log_Level::CHIP, __FILE__, __LINE__, "write fail\n");
++            return false;
++        }
++
++        return true;
++    }
++
+     bool Sx126x::start_lora_transmit(Chip_Mode chip_mode, uint32_t time_out_us,
+                                      Fallback_Mode fallback_mode, uint16_t preamble_length)
+     {
+diff --git a/src/chip/spi/sx126x.h b/src/chip/spi/sx126x.h
+index bc5be5e..5d59b05 100644
+--- a/src/chip/spi/sx126x.h
++++ b/src/chip/spi/sx126x.h
+@@ -68,6 +68,7 @@ namespace Cpp_Bus_Driver
+ 
+             WO_SET_DIO2_AS_RF_SWITCH_CTRL = 0x9D,
+             RO_GET_STATUS = 0xC0,
++            WO_SET_CAD = 0xC5, // adsb-scope: SetCAD (datasheet 13.1.8)
+             WO_SET_TX_CONTINUOUS_WAVE = 0xD1,
+ 
+         };
+@@ -721,6 +722,15 @@ namespace Cpp_Bus_Driver
+          */
+         bool set_rx(uint32_t time_out_us);
+ 
++        /**
++         * @brief Start channel activity detection (SetCAD, opcode 0xC5; SX1261/2
++         * datasheet section 13.1.8), with the parameters of set_cad_params.
++         * CadDone, and CadDetected when a LoRa preamble was found, are raised
++         * as IRQs. Added by adsb-scope (patches/cpp_bus_driver_adsb_scope.patch).
++         * @return true if the command was written
++         */
++        bool set_cad(void);
++
+         /**
+          * @brief 开始LORA模式传输
+          * @param chip_mode 使用 Chip_Mode:: 配置，芯片的模式
 diff --git a/src/config.h b/src/config.h
 index 5460a2c..c6bdd2e 100644
 --- a/src/config.h
 +++ b/src/config.h
-@@ -66,7 +66,7 @@
+@@ -66,8 +66,8 @@
  
  #include "tool.h"
  
@@ -308,6 +359,7 @@ index 5460a2c..c6bdd2e 100644
 +// #define CPP_BUS_DRIVER_LOG_LEVEL_INFO   // disabled — two lines a second from the GNSS parser, a dozen per bus at start-up
  #define CPP_BUS_DRIVER_LOG_LEVEL_BUS
  #define CPP_BUS_DRIVER_LOG_LEVEL_CHIP
+ 
 diff --git a/src/tool.cpp b/src/tool.cpp
 index c3b2e10..96b19ae 100644
 --- a/src/tool.cpp

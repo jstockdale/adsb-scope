@@ -132,3 +132,12 @@ reviewable.  Contents:
   replaced, `5b1dbb7-dirty` of 2026-04-18, did not print them either.)
   Re-checked 2026-11-18: the patch applies to a fresh clone at the pin and
   the result is byte-identical to `components/cpp_bus_driver`.
+- **`Sx126x::set_cad()` (coh9).**  Sends SetCAD (opcode 0xC5, SX1261/2
+  datasheet 13.1.8), which the driver did not have; `set_cad_params` was
+  there already.  Used by MeshCore mode to listen before transmitting
+  (`meshtastic_task.cpp`, `radio_cad_once`).  The caller enables the
+  CadDone and CadDetected IRQs with `set_dio_irq_params`: the fixed mask
+  of `set_irq_pin_mode` leaves them out, and with it the chip would never
+  report a CAD result.  Re-checked 2026-12-21: the regenerated patch
+  applies to a fresh clone at the pin and the result is byte-identical to
+  `components/cpp_bus_driver`.
