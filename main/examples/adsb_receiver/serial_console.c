@@ -982,9 +982,10 @@ static void cmd_adsb(const char *subcmd) {
                 printf("  Max range: %.1f nm (%06lX)\n",
                        st.farthest_dist_nm, (unsigned long)st.farthest_icao);
             extern bool sd_log_is_active(void);
-            printf("  SD log:    %s%s\n",
+            printf("  SD log:    %s%s; %lu rows dropped since boot (the card busy or away for longer than its 128 kB ring)\n",
                    sd_log_is_active() ? "active" : "inactive",
-                   sd_log_bus_failed() ? " *** SPI BUS FAILED ***" : "");
+                   sd_log_bus_failed() ? " *** SPI BUS FAILED ***" : "",
+                   (unsigned long)st.sd_rows_dropped);
         }
     } else if (strcmp(subcmd, "on") == 0) {
         extern bool adsb_is_stopped(void);
