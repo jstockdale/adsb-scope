@@ -289,6 +289,19 @@ int main(int argc, char **argv) {
     CHECK(ev.kind == Kind::Ack && ev.ack_matched && ev.contact == bob && ev.attempt == 0 && !strcmp(ev.name, "Bob"),
           "PATH return at A: %s matched %d", kind_name(ev.kind), ev.ack_matched);
     CHECK(A.contacts[bob].has_route, "A did not keep the route to B");
+    {   // a text message to a contact with a route goes direct, its path the
+        // route with our next hop first (Follow-up 2): a two-hop route 33 44
+        Contact &k = A.contacts[bob];
+        const Contact saved = k;
+        k.route_len_byte = mc::pack_path_length_byte(2, 0); k.route[0] = 0x33; k.route[1] = 0x44;
+        size_t m = build_direct_text(A, bob, T0 + 40, "along the route", now_ms, g);
+        mc::Frame fr;
+        CHECK(mc::decode_frame(mc::const_byte_span{ g, m }, fr) == mc::Status::Ok &&
+              fr.route_type == (uint8_t)mc::RouteType::Direct && fr.path.size == 2 &&
+              fr.path.data[0] == 0x33 && fr.path.data[1] == 0x44, "direct text message's path");
+        k = saved;
+        memset(A.out, 0, sizeof A.out);
+    }
     CHECK(rx(A, reply, reply_len).kind == Kind::Duplicate, "the same PATH return twice");
     {   // a standalone ACK still matches, a foreign one does not
         uint8_t crc[4], ack[6]; size_t al = 0;
@@ -366,15 +379,15 @@ int main(int argc, char **argv) {
     // 8. our message repeated with the next attempt until its ACK comes;
     //    the ACK of any attempt ends it; after attempt 7, given up (Author Q5)
     {
-        int c = -1; uint8_t att = 0; bool gave = false;
+        int c = -1; uint8_t att = 0; bool gave = false, dir = false;
         // the earlier steps leave messages of A's unanswered (the one to E
         // with no route back); this step starts with none
         memset(A.out, 0, sizeof A.out);
         n = build_direct_text(A, bob, T0 + 9, "are you there", now_ms, f);
-        CHECK(next_retry(A, now_ms + 1000, g, &c, &att, &gave) == 0 && !gave, "repeated before its wait");
+        CHECK(next_retry(A, now_ms + 1000, g, &c, &att, &gave, &dir) == 0 && !gave, "repeated before its wait");
         now_ms += 12000;
-        n = next_retry(A, now_ms, g, &c, &att, &gave);
-        CHECK(n > 0 && c == bob && att == 1 && !gave, "first repeat: %zu bytes attempt %u", n, att);
+        n = next_retry(A, now_ms, g, &c, &att, &gave, &dir);
+        CHECK(n > 0 && c == bob && att == 1 && !gave && dir, "first repeat (direct, A having B's route): %zu bytes attempt %u dir %d", n, att, dir);
         rx(B, g, n);
         CHECK(ev.kind == Kind::DirectText && ev.attempt == 1 && !strcmp(ev.text, "are you there") && ev.reply_len > 0,
               "repeat at B: %s attempt %u", kind_name(ev.kind), ev.attempt);
@@ -382,29 +395,47 @@ int main(int argc, char **argv) {
         rx(A, reply, reply_len);
         CHECK(ev.kind == Kind::Ack && ev.ack_matched && ev.attempt == 1, "ACK of attempt 1: matched %d attempt %u",
               ev.ack_matched, ev.attempt);
-        CHECK(next_retry(A, now_ms + 100000, g, &c, &att, &gave) == 0 && !gave, "repeated after its ACK");
+        CHECK(next_retry(A, now_ms + 100000, g, &c, &att, &gave, &dir) == 0 && !gave, "repeated after its ACK");
 
         // a late ACK: attempt 1 has gone out when the ACK of attempt 0 comes
         n = build_direct_text(A, bob, T0 + 20, "late ack", now_ms, f);
         now_ms += 12000;
-        CHECK(next_retry(A, now_ms, g, &c, &att, &gave) > 0 && att == 1, "late-ack repeat");
+        CHECK(next_retry(A, now_ms, g, &c, &att, &gave, &dir) > 0 && att == 1, "late-ack repeat");
         rx(B, f, n);                                   // attempt 0, heard by B only now
         memcpy(reply, ev.reply, ev.reply_len); reply_len = ev.reply_len;
         rx(A, reply, reply_len);
         CHECK(ev.kind == Kind::Ack && ev.ack_matched && ev.attempt == 0, "a late ACK of attempt 0: matched %d attempt %u",
               ev.ack_matched, ev.attempt);
-        CHECK(next_retry(A, now_ms + 100000, g, &c, &att, &gave) == 0 && !gave, "repeated after a late ACK");
+        CHECK(next_retry(A, now_ms + 100000, g, &c, &att, &gave, &dir) == 0 && !gave, "repeated after a late ACK");
+
+        // A has a route to B by now (from B's PATH return), so these went
+        // direct: 6 s waits, not 12
+        CHECK(A.contacts[bob].has_route, "A lost its route to B");
+        n = build_direct_text(A, bob, T0 + 21, "short wait", now_ms, f);
+        CHECK(next_retry(A, now_ms + 5000, g, &c, &att, &gave, &dir) == 0, "a direct message repeated before 6 s");
+        CHECK(next_retry(A, now_ms + 6000, g, &c, &att, &gave, &dir) > 0 && dir && att == 1, "a direct message not repeated at 6 s");
+        memset(A.out, 0, sizeof A.out);
 
         n = build_direct_text(A, bob, T0 + 10, "nobody hears", now_ms, f);
         int sent = 0;
         for (int k = 0; k < 20; k++) {
             now_ms += 40000;
-            size_t m = next_retry(A, now_ms, g, &c, &att, &gave);
+            size_t m = next_retry(A, now_ms, g, &c, &att, &gave, &dir);
             if (m) sent++;
             if (gave) break;
         }
         CHECK(sent == kMaxAttempt && gave && att == kMaxAttempt, "given up after %d repeats (attempt %u, gave %d)", sent, att, gave);
-        CHECK(next_retry(A, now_ms + 100000, g, &c, &att, &gave) == 0 && !gave, "repeated after giving up");
+        // a direct message given up drops the route, which may be stale: the
+        // next message to that contact goes by flood
+        CHECK(dir && !A.contacts[bob].has_route, "the stale route was kept");
+        n = build_direct_text(A, bob, T0 + 22, "by flood again", now_ms, f);
+        {
+            mc::Frame fr;
+            CHECK(mc::decode_frame(mc::const_byte_span{ f, n }, fr) == mc::Status::Ok &&
+                  fr.route_type == (uint8_t)mc::RouteType::Flood, "after a dropped route, not by flood");
+        }
+        memset(A.out, 0, sizeof A.out);
+        CHECK(next_retry(A, now_ms + 100000, g, &c, &att, &gave, &dir) == 0 && !gave, "repeated after giving up");
     }
 
     // 9. a message from a sender with no ADVERT yet is held, and opened when
@@ -434,6 +465,56 @@ int main(int argc, char **argv) {
         now_ms += kHoldMs + 1000;
         rx(B, g, m);
         CHECK(!next_held(B, now_ms, ev), "a message held too long opened");
+    }
+
+    // 9b. one history of 160 packet hashes, every type, oldest out first, a hit
+    //     not reordering it (Author Q6)
+    {
+        SeenRing r; r.clear();
+        uint8_t h[8] = { 0 };
+        for (int i = 0; i < kSeenSlots; i++) { h[0] = (uint8_t)i; h[1] = (uint8_t)(i >> 8); CHECK(!r.check_and_add(h), "new hash %d seen", i); }
+        auto has = [&](int i) { uint8_t k[8] = { (uint8_t)i, (uint8_t)(i >> 8) }; return r.contains(k); };
+        h[0] = 0; h[1] = 0;
+        CHECK(r.check_and_add(h), "the first hash forgotten too early");   // a hit: must not move it
+        h[0] = 0xEE; h[1] = 0xEE;
+        CHECK(!r.check_and_add(h), "a new hash seen");
+        // the 161st pushed out hash 0, the oldest, though it had just been hit
+        CHECK(!has(0) && has(1) && has(159), "not oldest-first (a hit reordered the ring?)");
+        h[0] = 0; h[1] = 0;
+        CHECK(!r.check_and_add(h), "an evicted hash still seen");
+        CHECK(!has(1) && has(2), "hash 1 not next out");
+        // two 6-byte ACKs for the same message differ in their random byte, so
+        // the second is not a duplicate; the same ACK twice is
+        Node X, Y; uint8_t sx[32], sy[32]; memset(sx, 0x58, 32); memset(sy, 0x59, 32);
+        node_init(X, sx, kPublicChannelPsk, sizeof kPublicChannelPsk, fixed_rand);
+        node_init(Y, sy, kPublicChannelPsk, sizeof kPublicChannelPsk, fixed_rand);
+        uint8_t ack[6] = { 1, 2, 3, 4, 0, 0x10 };
+        mc::Frame af;
+        af.route_type = (uint8_t)mc::RouteType::Flood; af.payload_type = (uint8_t)mc::PayloadType::Ack;
+        af.payload_version = 0; af.has_transport_codes = false; af.transport_code_1 = af.transport_code_2 = 0;
+        af.path_length_byte = mc::pack_path_length_byte(0, 0); af.path = mc::const_byte_span{ nullptr, 0 };
+        af.payload = mc::const_byte_span{ ack, 6 };
+        size_t al = 0;
+        mc::encode_frame(af, mc::byte_span{ g, sizeof g }, &al);
+        CHECK(rx(X, g, al).kind == Kind::Ack, "first ACK");
+        CHECK(rx(X, g, al).kind == Kind::Duplicate, "the same ACK twice not a duplicate");
+        ack[5] = 0x11;
+        mc::encode_frame(af, mc::byte_span{ g, sizeof g }, &al);
+        CHECK(rx(X, g, al).kind == Kind::Ack, "an ACK with another random byte taken for a duplicate");
+        (void)Y;
+    }
+
+    // 9c. the ACK checksum of the sample sent to the author (meshcore-spec-followup.md),
+    //     which he recomputed (Follow-up 3), as did Python's hashlib: 18e823c9
+    {
+        Node P; uint8_t sp[32]; memset(sp, 0x41, 32);
+        node_init(P, sp, kPublicChannelPsk, sizeof kPublicChannelPsk, fixed_rand);
+        uint8_t crc[4];
+        const char *t = "hello from adsb-scope";
+        CHECK(mc::compute_ack_crc_txt_plain(1797840100u, 0, mc::const_byte_span{ (const uint8_t *)t, strlen(t) },
+                                            P.id.pubkey, crc) == mc::Status::Ok &&
+              crc[0] == 0x18 && crc[1] == 0xe8 && crc[2] == 0x23 && crc[3] == 0xc9, "sample checksum %02x%02x%02x%02x",
+              crc[0], crc[1], crc[2], crc[3]);
     }
 
     // 10. the specification author's known answer (grp_txt_flood_public_channel):
