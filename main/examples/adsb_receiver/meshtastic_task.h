@@ -95,6 +95,8 @@ typedef struct {
     uint32_t tx_packets;              // total packets sent
     uint32_t known_nodes;             // nodes in table
     uint32_t rx_crc_errors;           // receptions refused for a bad CRC
+    uint32_t rx_duplicates;           // decrypted, but heard before (a relay, a retransmission, our own echo)
+    uint32_t tx_acks;                 // acknowledgements sent for messages addressed to us
     float    freq_mhz;                // current frequency
     bool     running;                 // true if tasks are active
 } meshy_stats_t;
