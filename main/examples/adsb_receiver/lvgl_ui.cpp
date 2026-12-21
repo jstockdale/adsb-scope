@@ -3784,8 +3784,22 @@ namespace Lvgl_Ui
         _registry.win.meshy.msg_canvas_stride = 0;
 
         lv_obj_t *mc = lv_canvas_create(msg_panel);
-        lv_draw_buf_t *db = lv_draw_buf_create(msg_canvas_w, msg_canvas_h,
+        // One buffer for the life of the program, reused on every visit: an
+        // LVGL canvas does not free the draw buffer it was given (its
+        // destructor only drops the image cache), and up to coh8 each visit
+        // to this page leaked a new one - (width - 40) x 1800 x 2 bytes,
+        // ~1.8 MB of PSRAM, so a few visits used up the free PSRAM. The size
+        // follows the screen's width, which does not change.
+        static lv_draw_buf_t *s_msg_canvas_db = nullptr;
+        if (s_msg_canvas_db && (s_msg_canvas_db->header.w != (uint32_t)msg_canvas_w ||
+                                s_msg_canvas_db->header.h != (uint32_t)msg_canvas_h)) {
+            lv_draw_buf_destroy(s_msg_canvas_db);
+            s_msg_canvas_db = nullptr;
+        }
+        if (!s_msg_canvas_db)
+            s_msg_canvas_db = lv_draw_buf_create(msg_canvas_w, msg_canvas_h,
                                                  LV_COLOR_FORMAT_RGB565, LV_STRIDE_AUTO);
+        lv_draw_buf_t *db = s_msg_canvas_db;
         if (mc && db) {
             lv_canvas_set_draw_buf(mc, db);
             lv_canvas_fill_bg(mc, lv_color_hex(0x0A1A10), LV_OPA_COVER);
@@ -3797,7 +3811,7 @@ namespace Lvgl_Ui
         } else {
             ESP_LOGW("MESHY", "Canvas alloc failed — falling back to label");
             if (mc) lv_obj_delete(mc);
-            if (db) lv_draw_buf_destroy(db);
+            // (db, if any, is the kept buffer: left for the next visit)
             _registry.win.meshy.msg_canvas = nullptr;
             _registry.win.meshy.msg_canvas_buf = nullptr;
             _registry.win.meshy.msg_label = lv_label_create(msg_panel);
@@ -3849,11 +3863,24 @@ namespace Lvgl_Ui
             int32_t max_visual_lines = (buf_h - 10) / line_h;
             int32_t max_lines = max_visual_lines * 2 / 3;  // ~42 messages, room for ~21 wraps
 
-            // Parse lines from message text
+            // Parse lines from message text: the newest 200. The text is
+            // oldest first (meshy_format_messages, up to 1000 messages);
+            // up to coh8 the first 200 lines were kept, so once the history
+            // was longer the newest messages never reached the screen.
             static const char *line_starts[200];
             static int line_lens[200];
             int total_lines = 0;
             const char *p = msg_text;
+            {
+                int all = 0;
+                for (const char *q = msg_text; *q; q++)
+                    if (*q == '\n') all++;
+                if (*msg_text && msg_text[strlen(msg_text) - 1] != '\n') all++;   // a last line without '\n'
+                for (int skip = all - 200; skip > 0 && *p; skip--) {        // past the oldest
+                    while (*p && *p != '\n') p++;
+                    if (*p) p++;
+                }
+            }
             while (*p && total_lines < 200) {
                 line_starts[total_lines] = p;
                 const char *eol = p;
