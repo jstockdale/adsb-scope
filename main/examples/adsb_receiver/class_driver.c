@@ -162,6 +162,7 @@ static TaskHandle_t s_log_task_hdl = NULL;
 static volatile uint32_t s_log_lines_total = 0, s_log_bytes_total = 0, s_log_dropped_total = 0;
 static uint32_t s_win_log_lines0 = 0, s_win_log_bytes0 = 0, s_win_log_dropped0 = 0;
 static volatile uint32_t s_log_lines_s = 0, s_log_bytes_s = 0, s_log_dropped_win = 0;
+static volatile uint32_t s_sd_rows_dropped;   // defined with the SD log below; read by adsb_get_stats()
 
 static void adsb_logq_push(const char *line, int len);
 static bool adsb_logq_has_room(uint32_t len);
@@ -692,6 +693,7 @@ adsb_stats_t adsb_get_stats(void) {
     stats.ring_dropped_mark = (s_ring_mem ? s_ring.dropped : 0) - s_mark_ring_dropped;
     stats.usb_starved_mark  = s_usb_starved - s_mark_usb_starved;
     stats.log_dropped_mark  = s_log_dropped_total - s_mark_log_dropped;
+    stats.sd_rows_dropped   = s_sd_rows_dropped;
     s_max_range_nm = stats.farthest_dist_nm;
 
     /* Build human-readable dongle model string for UI/MQTT */
