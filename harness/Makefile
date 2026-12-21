@@ -112,12 +112,18 @@ MESHCORE_SRC := ../components/meshy/src/meshcore_impl.cpp ../components/meshy/sr
 	mkdir -p .cache/meshcore
 	for f in $(MESHCORE_SRC); do $(CXX) -std=gnu++17 -O2 -DMESHY_MESHCORE_CRYPTO_USE_MBEDTLS -I$(MESHY_INC) -I$(MBEDTLS_SRC)/include -c $$f -o .cache/meshcore/$$(basename $$f .cpp).o || exit 1; done
 	ar rcs $@ .cache/meshcore/*.o
-test_meshcore: meshy/test_meshcore.cpp $(APP)/meshcore_node.h $(APP)/meshcore_public_channel.inc .cache/meshcore/libmeshcore.a .cache/mbedtls/libmbedcrypto.a
+test_meshcore: meshy/test_meshcore.cpp meshy/mc_vectors.h $(APP)/meshcore_node.h $(APP)/meshcore_public_channel.inc .cache/meshcore/libmeshcore.a .cache/mbedtls/libmbedcrypto.a
 	$(CXX) -std=gnu++17 -O2 -Wall -Wextra -I$(APP) -I$(MESHY_INC) -I$(MBEDTLS_SRC)/include -o $@ meshy/test_meshcore.cpp .cache/meshcore/libmeshcore.a .cache/mbedtls/libmbedcrypto.a
 # check runs them when they can be built
 run-test-meshy:
 	@if test -f "$(MBEDTLS_SRC)/library/aes.c"; then $(MAKE) --no-print-directory test_meshy test_meshcore && ./test_meshy && ./test_meshcore; \
 	else echo "SKIPPED: test_meshy and test_meshcore (meshy) - no mbedTLS source at $(MBEDTLS_SRC); set IDF_PATH"; fi
+
+# Regenerate meshy/mc_vectors.h from the specification author's pack
+# (meshy/vectors/, kept as received; the script checks its sha256).
+mc-vectors:
+	$(PYTHON) meshy/gen_mc_vectors.py > meshy/mc_vectors.h.new
+	mv meshy/mc_vectors.h.new meshy/mc_vectors.h
 
 # Regenerate meshy/pkc_vectors.h (needs the Python 'cryptography' package;
 # the output is reproducible, so this should change nothing).
@@ -207,4 +213,4 @@ page-profile:
 clean:
 	rm -f $(BINS) test_meshy test_meshcore old_batch_size *.so
 
-.PHONY: all check check-quick bench clean esptool-js page-deps page-profile pkc-vectors run-test-meshy
+.PHONY: all check check-quick bench clean esptool-js page-deps page-profile pkc-vectors mc-vectors run-test-meshy

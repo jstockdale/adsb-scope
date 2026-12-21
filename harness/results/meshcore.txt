@@ -1,1 +1,1 @@
-test_meshcore: 43 checks, 0 failed
+test_meshcore: 47 checks, 0 failed
