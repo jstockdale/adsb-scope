@@ -127,6 +127,13 @@ void meshy_stop(void);
  */
 void meshy_restart(void);
 
+// MeshCore mode (g_settings.meshy_protocol == 1)
+int         meshy_mc_preset_count(void);                 // MeshCore networks this device knows
+const char *meshy_mc_preset_name(int i);                 // "us-ca", ...
+void        meshy_mc_preset_info(int i, uint32_t *freq_hz, uint32_t *bw_hz, uint8_t *sf);
+bool        meshy_mc_active(void);                       // the radio is speaking MeshCore now
+uint32_t    meshy_mc_node_num(void);                     // this node, by the first four bytes of its key
+
 /**
  * Queue a broadcast text message on channel 0 (default).
  * Non-blocking — TX task handles CSMA/CA and transmission.

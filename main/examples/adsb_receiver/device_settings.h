@@ -125,10 +125,20 @@ typedef struct {
     // Zero default, so no version bump - see wifi_extra above.
     uint8_t  meshy_rebroadcast;
 
+    // ── MeshCore mode ──
+    // meshy_protocol: 0 (the default, and what the padding held) speaks
+    // Meshtastic; 1 speaks MeshCore instead (meshcore_node.h). The radio does
+    // one or the other: the two use different sync words and settings.
+    // meshcore_preset: the MeshCore network's frequency, bandwidth and
+    // spreading factor, an index into mcnode::kPresets (0 = us-ca).
+    // Zero defaults, so no version bump - see wifi_extra above.
+    uint8_t  meshy_protocol;
+    uint8_t  meshcore_preset;
+
     // ── ADD NEW FIELDS HERE — consume _pad bytes, bump SETTINGS_VERSION ──
 
     // ── Reserved for future fields ──
-    uint8_t  _pad[217];
+    uint8_t  _pad[215];
 } device_settings_t;
 
 // Struct must be exactly 1024 bytes — adjust _pad if this fires
@@ -233,6 +243,8 @@ static inline void settings_validate(device_settings_t *s) {
     if (s->meshy_preset > 5) s->meshy_preset = 2;
     if (s->meshy_freq_slot > 200) s->meshy_freq_slot = 0;  // 0=auto, 1+=slot
     if (s->meshy_role > 2) s->meshy_role = 0;
+    if (s->meshy_protocol > 1) s->meshy_protocol = 0;
+    if (s->meshcore_preset > 6) s->meshcore_preset = 0;     // mcnode::kPresetCount - 1
     if (s->meshy_nodeinfo_period_m < 15 || s->meshy_nodeinfo_period_m > 1440)
         s->meshy_nodeinfo_period_m = 30;
     if (s->meshy_tx_power > 30) s->meshy_tx_power = 30;

@@ -34,6 +34,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>   // strcasecmp
 #include <stdarg.h>
 #include <dirent.h>
 #include <sys/stat.h>
@@ -560,6 +561,8 @@ static void cmd_help(void) {
         "  \033[32mmeshy nodes\033[0m       nodes heard; [key] marks those that can be sent a direct message\n"
         "  \033[32mmeshy dm\033[0m <node> <text>  encrypted direct message to one node (!1a2b3c4d or short name)\n"
         "  \033[32mmeshy key\033[0m         this device's public key, and the encryption self-test\n"
+        "  \033[32mmeshy protocol\033[0m [meshtastic|meshcore]  which mesh the radio speaks (MeshCore: adverts, public channel, direct messages)\n"
+        "  \033[32mmeshy mcnet\033[0m [<network>]  MeshCore network settings (us-ca, au-narrow, eu-uk-narrow, ...); no argument: list\n"
         "  \033[32musb\033[0m [status]          USB host status\n"
         "  \033[32mwifi\033[0m [on|off|status|list|scan|add <name> [pw]|remove <n>|prio <n> <pos>|use <n>|cycle]  WiFi and its saved networks\n"
         "  \033[32mmqtt\033[0m [on|off|status|server <h>|port <n>|user <u>|pass <p>|id <id>]\n"
@@ -1020,6 +1023,16 @@ static void cmd_meshy(const char *subcmd, const char *arg) {
         printf("  Meshy:     %s\n", st.running ? "running" : "stopped");
         if (st.running) {
             printf("  Frequency: %.3f MHz\n", st.freq_mhz);
+            {
+                extern bool meshy_mc_active(void);
+                extern uint32_t meshy_mc_node_num(void);
+                extern const char *meshy_mc_preset_name(int i);
+                if (meshy_mc_active())
+                    printf("  Protocol:  MeshCore, network %s, this node !%08lx\n",
+                           meshy_mc_preset_name(g_settings.meshcore_preset), (unsigned long)meshy_mc_node_num());
+                else
+                    printf("  Protocol:  Meshtastic\n");
+            }
             printf("  Nodes:     %lu known\n", (unsigned long)st.known_nodes);
             printf("  RX:        %lu packets (%lu decoded, %lu more heard again), %lu refused for a bad CRC\n",
                    (unsigned long)st.rx_packets, (unsigned long)st.rx_decoded, (unsigned long)st.rx_duplicates,
@@ -1093,6 +1106,39 @@ static void cmd_meshy(const char *subcmd, const char *arg) {
         }
         printf("  Relay (rebroadcast of received packets): %s\n", g_settings.meshy_rebroadcast ? "on" : "off");
         if (g_settings.meshy_rebroadcast && g_settings.meshy_role == 1) printf("  The role is ClientMute, which never relays.\n");
+    } else if (strcmp(subcmd, "protocol") == 0) {
+        // Which mesh the radio speaks. Takes effect at once (the radio restarts).
+        int want = -1;
+        if (arg && strcasecmp(arg, "meshtastic") == 0) want = 0;
+        else if (arg && strcasecmp(arg, "meshcore") == 0) want = 1;
+        else if (arg) printf("  usage: meshy protocol [meshtastic|meshcore]\n");
+        if (want >= 0 && want != g_settings.meshy_protocol) {
+            g_settings.meshy_protocol = (uint8_t)want;
+            g_settings_save_pending = true;
+            if (st.running) { extern void meshy_restart(void); meshy_restart(); }
+        }
+        printf("  Protocol: %s\n", g_settings.meshy_protocol == 1 ? "MeshCore" : "Meshtastic");
+    } else if (strcmp(subcmd, "mcnet") == 0) {
+        // The MeshCore network's frequency, bandwidth and spreading factor.
+        extern int meshy_mc_preset_count(void);
+        extern const char *meshy_mc_preset_name(int i);
+        extern void meshy_mc_preset_info(int i, uint32_t *freq_hz, uint32_t *bw_hz, uint8_t *sf);
+        int want = -1;
+        for (int i = 0; arg && i < meshy_mc_preset_count(); i++)
+            if (strcasecmp(arg, meshy_mc_preset_name(i)) == 0) want = i;
+        if (arg && want < 0) printf("  No MeshCore network called \"%s\"\n", arg);
+        if (want >= 0 && want != g_settings.meshcore_preset) {
+            g_settings.meshcore_preset = (uint8_t)want;
+            g_settings_save_pending = true;
+            extern bool meshy_mc_active(void);
+            if (st.running && meshy_mc_active()) { extern void meshy_restart(void); meshy_restart(); }
+        }
+        for (int i = 0; i < meshy_mc_preset_count(); i++) {
+            uint32_t f = 0, bw = 0; uint8_t sf = 0;
+            meshy_mc_preset_info(i, &f, &bw, &sf);
+            printf("  %s %-13s %8.3f MHz  %6.1f kHz  SF%u\n", i == g_settings.meshcore_preset ? "*" : " ",
+                   meshy_mc_preset_name(i), f / 1e6, bw / 1e3, sf);
+        }
     } else if (strcmp(subcmd, "undecoded") == 0) {
         extern void meshy_set_log_undecoded(bool on);
         extern bool meshy_get_log_undecoded(void);
@@ -1120,7 +1166,8 @@ static void cmd_meshy(const char *subcmd, const char *arg) {
             printf("  Meshy stopped\n");
         }
     } else {
-        printf("  usage: meshy [on|off|status|nodes|key|dm <node> <text>|relay [on|off]|undecoded [on|off]]\n");
+        printf("  usage: meshy [on|off|status|nodes|key|dm <node> <text>|relay [on|off]|undecoded [on|off]|\n"
+               "               protocol [meshtastic|meshcore]|mcnet [<network>]]\n");
     }
 }
 
