@@ -32,8 +32,10 @@
  *             sends it 200 ms after the message arrived (Author Q2)
  *   sends     a signed ADVERT (name, no position), zero-hop or by flood;
  *             group text on the public channel; text messages to a
- *             contact by flood, repeated with the next `attempt` when no
+ *             contact, direct along its route when one is known (Follow-up
+ *             2), else by flood, repeated with the next `attempt` when no
  *             ACK comes, until attempt 7 (Author Q5)
+ *   remembers 160 packet hashes, every type, ACKs included (Author Q6)
  *   does not  relay anything (should_forward_flood is never asked)
  *
  * The receive sequence follows meshy's pipeline.h (specification section
@@ -124,7 +126,34 @@ struct OutMsg {
     uint8_t  attempt;             // the last one sent
     uint8_t  crc[kMaxAttempt + 1][4];   // the ACK checksum of each attempt sent
     uint32_t next_ms;             // when the next attempt is due
+    bool     direct;              // sent along the contact's route, not by flood
     char     text[kTextMax + 1];
+};
+
+// The one history of packets seen (Author Q6, R7.Q4; specification section
+// 7.1): 160 packet hashes of 8 bytes, every packet type, ACKs included,
+// replaced oldest first, a hit not reordering anything. meshy at our pin
+// keeps two (packet hashes, and ACK checksums apart); its maintainers will
+// change that when the ruling lands there. This one follows the author.
+inline constexpr int kSeenSlots = 160;
+struct SeenRing {
+    uint8_t  hash[kSeenSlots][8];
+    uint16_t count;               // slots filled, up to kSeenSlots
+    uint16_t next;                // the slot the next hash goes into
+    void clear() { std::memset(this, 0, sizeof *this); }
+    bool contains(const uint8_t h[8]) const {
+        for (int i = 0; i < count; i++)
+            if (std::memcmp(hash[i], h, 8) == 0) return true;
+        return false;
+    }
+    // Returns true if it was there already (and then adds nothing).
+    bool check_and_add(const uint8_t h[8]) {
+        if (contains(h)) return true;
+        std::memcpy(hash[next], h, 8);
+        next = (uint16_t)((next + 1) % kSeenSlots);
+        if (count < kSeenSlots) count++;
+        return false;
+    }
 };
 
 struct Held {
@@ -139,8 +168,7 @@ struct Node {
     mc::Identity                     id;
     uint8_t                          chan_secret[32];
     uint8_t                          chan_hash;
-    mc::PacketHashDedup              seen;
-    mc::AckCrcDedup                  acks;
+    SeenRing                         seen;
     mc::AdvertMonotonicityTable<64>  adverts;
     Contact                          contacts[kMaxContacts];
     OutMsg                           out[kOutMsgs];
@@ -164,7 +192,6 @@ inline mc::Status node_init(Node &n, const uint8_t seed[32], const uint8_t *psk,
     // stack and assign, and its tables are not plain bytes.
     n.ready = false;
     n.seen.clear();
-    n.acks.clear();
     n.adverts.clear();
     std::memset(n.contacts, 0, sizeof n.contacts);
     std::memset(n.out, 0, sizeof n.out);
@@ -298,7 +325,7 @@ inline void mark_own(Node &n, const uint8_t *frame, size_t len) {
     uint8_t h[8];
     if (mc::decode_frame(mc::const_byte_span{ frame, len }, g) == mc::Status::Ok &&
         mc::packet_hash(g, h) == mc::Status::Ok)
-        mc::mark_seen(g, h, n.seen, n.acks);
+        n.seen.check_and_add(h);
 }
 
 inline size_t finish(Node &n, mc::RouteType route, mc::PayloadType type, uint8_t path_len_byte,
@@ -578,9 +605,7 @@ inline void handle_frame(Node &n, const uint8_t *buf, size_t len, uint32_t now_m
     }
     // A scoped flood is processed like a flood: the transport code decides
     // forwarding, not reception (Author Q13). This node forwards nothing.
-    const bool dup = mc::already_seen(f, h, n.seen, n.acks);
-    mc::mark_seen(f, h, n.seen, n.acks);
-    if (dup) { ev.kind = Kind::Duplicate; return; }
+    if (n.seen.check_and_add(h)) { ev.kind = Kind::Duplicate; return; }
 
     switch ((mc::PayloadType)f.payload_type) {
         case mc::PayloadType::Advert: detail::on_advert(n, f, ev);                          break;
@@ -671,9 +696,10 @@ inline size_t build_channel_text(Node &n, uint32_t timestamp, const char *name, 
 }
 
 namespace detail {
-// One attempt of a text message to contact c, by flood; its ACK checksum in crc.
+// One attempt of a text message to contact c: direct along its route when
+// `direct` (the route must be known), else by flood. Its ACK checksum in crc.
 inline size_t build_txt(Node &n, int c, uint32_t timestamp, uint8_t txt_type, uint8_t attempt, const char *text,
-                        uint8_t crc[4], uint8_t *out) {
+                        bool direct, uint8_t crc[4], uint8_t *out) {
     const uint8_t *peer = n.contacts[c].pubkey;
     mc::TxtMsgPlaintext msg{};
     msg.timestamp = timestamp;
@@ -691,24 +717,35 @@ inline size_t build_txt(Node &n, int c, uint32_t timestamp, uint8_t txt_type, ui
     // The ACK names the message by a checksum over it as sent, with our key.
     if (mc::compute_ack_crc_txt_plain(timestamp, mc::txt_wire_flags(txt_type, attempt), msg.body,
                                       n.id.pubkey, crc) != mc::Status::Ok) return 0;
+    const Contact &k = n.contacts[c];
+    if (direct && k.has_route) {
+        // The route's first entry is our next hop (Follow-up 2).
+        const uint8_t hs = mc::hash_size_for_code(mc::size_code_from_path_byte(k.route_len_byte));
+        return finish(n, mc::RouteType::Direct, mc::PayloadType::TxtMsg, k.route_len_byte, k.route,
+                      (size_t)mc::hop_count_from_path_byte(k.route_len_byte) * hs, payload, plen, out);
+    }
     return finish(n, mc::RouteType::Flood, mc::PayloadType::TxtMsg, mc::pack_path_length_byte(0, 0),
                   nullptr, 0, payload, plen, out);
 }
 
-// The wait for an ACK after attempt a: 12 s, 3 s longer each time (Author
-// Q5: "roughly 10-15 seconds for flood", growing modestly; policy, not spec).
-inline uint32_t ack_wait_ms(uint8_t a) { return 12000u + 3000u * a; }
+// The wait for an ACK after attempt a: by flood 12 s, 3 s longer each time;
+// direct 6 s, 2 s longer each time (Author Q5: "roughly 10-15 seconds for
+// flood, shorter for direct", growing modestly; policy, not specification).
+inline uint32_t ack_wait_ms(uint8_t a, bool direct) { return direct ? 6000u + 2000u * a : 12000u + 3000u * a; }
 } // namespace detail
 
-// A text message to contact `c` (attempt 0). It is repeated by next_retry
-// until its ACK comes (handle_frame: Kind::Ack, ack_matched) or attempt
-// kMaxAttempt has had its wait. txt_type: Plain normally (CliData is never
-// acknowledged, so it is not repeated).
+// A text message to contact `c` (attempt 0): direct along the contact's
+// route when one is known (from its PATH return, or the path of its last
+// flood), else by flood. It is repeated the same way by next_retry until its
+// ACK comes (handle_frame: Kind::Ack, ack_matched) or attempt kMaxAttempt has
+// had its wait. txt_type: Plain normally (CliData is never acknowledged, so
+// it is not repeated).
 inline size_t build_direct_text(Node &n, int c, uint32_t timestamp, const char *text, uint32_t now_ms, uint8_t *out,
                                 uint8_t txt_type = (uint8_t)mc::TxtType::Plain) {
     if (!n.ready || !text || c < 0 || c >= kMaxContacts || !n.contacts[c].used || std::strlen(text) > kTextMax) return 0;
     uint8_t crc[4];
-    size_t len = detail::build_txt(n, c, timestamp, txt_type, 0, text, crc, out);
+    const bool direct = n.contacts[c].has_route;
+    size_t len = detail::build_txt(n, c, timestamp, txt_type, 0, text, direct, crc, out);
     if (len == 0 || txt_type != (uint8_t)mc::TxtType::Plain) return len;
     int slot = 0;                                      // a free slot, else the oldest
     for (int i = 0; i < kOutMsgs; i++) {
@@ -722,28 +759,39 @@ inline size_t build_direct_text(Node &n, int c, uint32_t timestamp, const char *
     m.timestamp = timestamp;
     m.attempt = 0;
     std::memcpy(m.crc[0], crc, 4);
-    m.next_ms = now_ms + detail::ack_wait_ms(0);
+    m.direct = direct;
+    m.next_ms = now_ms + detail::ack_wait_ms(0, direct);
     std::snprintf(m.text, sizeof m.text, "%s", text);
     return len;
 }
 
 // The next attempt of one of our messages whose wait is over: its frame in
-// out (length returned), the contact and attempt in *contact, *attempt.
-// When the last attempt's wait is over the message is given up: 0 is
-// returned with *gave_up set and *contact naming it. 0 with nothing set:
-// nothing due.
-inline size_t next_retry(Node &n, uint32_t now_ms, uint8_t *out, int *contact, uint8_t *attempt, bool *gave_up) {
-    *gave_up = false; *contact = -1; *attempt = 0;
+// out (length returned), the contact and attempt in *contact, *attempt, and
+// whether it goes direct in *direct. When the last attempt's wait is over
+// the message is given up: 0 is returned with *gave_up set and *contact
+// naming it. A message given up that went direct also drops the contact's
+// route, which may be stale, so the next message to it goes by flood; the
+// message itself is not sent again by flood (meshy notes R4.Q5: no
+// automatic flood fallback). 0 with nothing set: nothing due.
+inline size_t next_retry(Node &n, uint32_t now_ms, uint8_t *out, int *contact, uint8_t *attempt, bool *gave_up,
+                         bool *direct) {
+    *gave_up = false; *contact = -1; *attempt = 0; *direct = false;
     for (int i = 0; i < kOutMsgs; i++) {
         OutMsg &m = n.out[i];
         if (!m.used || (int32_t)(now_ms - m.next_ms) < 0) continue;
         *contact = m.contact;
-        if (m.attempt >= kMaxAttempt) { m.used = false; *gave_up = true; *attempt = m.attempt; return 0; }
-        const uint8_t a = (uint8_t)(m.attempt + 1);
-        size_t len = detail::build_txt(n, m.contact, m.timestamp, (uint8_t)mc::TxtType::Plain, a, m.text, m.crc[a], out);
-        if (len == 0) { m.used = false; *gave_up = true; *attempt = m.attempt; return 0; }
+        *direct = m.direct;
+        const bool can_go_on = m.attempt < kMaxAttempt && (!m.direct || n.contacts[m.contact].has_route);
+        uint8_t a = (uint8_t)(m.attempt + 1);
+        size_t len = can_go_on ? detail::build_txt(n, m.contact, m.timestamp, (uint8_t)mc::TxtType::Plain, a, m.text,
+                                                   m.direct, m.crc[a], out) : 0;
+        if (len == 0) {
+            m.used = false; *gave_up = true; *attempt = m.attempt;
+            if (m.direct) n.contacts[m.contact].has_route = false;
+            return 0;
+        }
         m.attempt = a;
-        m.next_ms = now_ms + detail::ack_wait_ms(a);
+        m.next_ms = now_ms + detail::ack_wait_ms(a, m.direct);
         *attempt = a;
         return len;
     }
