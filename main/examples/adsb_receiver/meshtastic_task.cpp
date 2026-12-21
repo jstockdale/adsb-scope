@@ -1420,6 +1420,79 @@ static uint32_t s_nodeinfo_next_ms = 0;
  * Handles the full send_data → set_tx → poll → return-to-RX sequence.
  * Returns true on success (TX_DONE received within 5s).
  */
+// ─── Channel activity detection (MeshCore mode) ─────────────────────────────
+//
+// Before a MeshCore frame goes out, the radio looks for a LoRa preamble on
+// the channel (SX126x CAD, datasheet 13.1.8): busy, it goes back to
+// receiving (the frame on the air is wanted) and tries again 120 to 360 ms
+// later; clear, the frame is sent at once (specification author, Q15).
+// Parameters by spreading factor as Semtech's CAD application note for the
+// SX126x (AN1200.48) recommends for 125 kHz, from memory of its table:
+// 2 symbols up to SF8, 4 above; detection peak 22, 22, 23, 24, 25, 28 for
+// SF7 to SF12; minimum 10. `meshy cad` measures what they detect.
+static void radio_cad_params(uint8_t sf, Cpp_Bus_Driver::Sx126x::Cad_Symbol_Num *num, uint8_t *peak) {
+    using N = Cpp_Bus_Driver::Sx126x::Cad_Symbol_Num;
+    *num = sf <= 8 ? N::ON_2_SYMB : N::ON_4_SYMB;
+    *peak = sf <= 8 ? 22 : sf == 9 ? 23 : sf == 10 ? 24 : sf == 11 ? 25 : 28;
+}
+
+// One detection, with s_spi_mutex held. Returns 1 for activity, 0 for a
+// clear channel, -1 if the radio did not report (no CadDone within 100 ms).
+// Leaves the radio in standby: the caller transmits, or calls radio_rx().
+static int radio_cad_once(void) {
+    using S = Cpp_Bus_Driver::Sx126x;
+    Cpp_Bus_Driver::Sx126x::Cad_Symbol_Num num;
+    uint8_t peak;
+    radio_cad_params(mcnode::preset(g_settings.meshcore_preset).sf, &num, &peak);
+    s_sx1262->set_standby(S::Stdby_Config::STDBY_RC);
+    s_sx1262->set_cad_params(num, peak, 10, S::Cad_Exit_Mode::ONLY, 0);
+    // CadDone and CadDetected must be enabled as IRQs to be reported at all;
+    // set_irq_pin_mode's fixed mask leaves them out.
+    const uint16_t cad_irqs = (uint16_t)S::Irq_Mask_Flag::CAD_DONE | (uint16_t)S::Irq_Mask_Flag::CAD_DETECTED;
+    s_sx1262->set_dio_irq_params(cad_irqs, (uint16_t)S::Irq_Mask_Flag::CAD_DONE, 0, 0);
+    s_sx1262->clear_irq_flag(S::Irq_Mask_Flag::ALL);
+    if (!s_sx1262->set_cad()) return -1;
+    int result = -1;
+    for (int i = 0; i < 100; i++) {                       // a few symbols: under 20 ms at the settings in use
+        const uint16_t f = s_sx1262->get_irq_flag();
+        if (f & (uint16_t)S::Irq_Mask_Flag::CAD_DONE) {
+            result = (f & (uint16_t)S::Irq_Mask_Flag::CAD_DETECTED) ? 1 : 0;
+            break;
+        }
+        vTaskDelay(pdMS_TO_TICKS(1));
+    }
+    s_sx1262->clear_irq_flag(S::Irq_Mask_Flag::ALL);
+    return result;
+}
+
+// Back to continuous receive, as configure_radio leaves it. s_spi_mutex held.
+static void radio_rx(void) {
+    s_sx1262->start_lora_transmit(Cpp_Bus_Driver::Sx126x::Chip_Mode::RX, 0xFFFFFF,
+                                  Cpp_Bus_Driver::Sx126x::Fallback_Mode::STDBY_XOSC, MESH_PREAMBLE_LENGTH);
+    s_sx1262->set_irq_pin_mode(Cpp_Bus_Driver::Sx126x::Irq_Mask_Flag::RX_DONE);
+    s_sx1262->clear_irq_flag(Cpp_Bus_Driver::Sx126x::Irq_Mask_Flag::RX_DONE);
+}
+
+// `meshy cad <seconds>` (MeshCore mode): detections back to back, about
+// one every 20 ms, between which the radio receives as usual. Counts in
+// *runs, *busy, *failed. Returns false if MeshCore mode is not running.
+extern "C" bool meshy_mc_cad_probe(uint32_t seconds, uint32_t *runs, uint32_t *busy, uint32_t *failed) {
+    *runs = *busy = *failed = 0;
+    if (!s_running || !s_mc_mode || !s_sx1262) return false;
+    const uint32_t end = esp_log_timestamp() + seconds * 1000u;
+    while ((int32_t)(esp_log_timestamp() - end) < 0) {
+        xSemaphoreTake(s_spi_mutex, portMAX_DELAY);
+        const int r = radio_cad_once();
+        radio_rx();
+        xSemaphoreGive(s_spi_mutex);
+        (*runs)++;
+        if (r > 0) (*busy)++;
+        else if (r < 0) (*failed)++;
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+    return true;
+}
+
 static bool transmit_frame(const uint8_t *frame, size_t frame_len, bool no_backoff = false) {
     // A LoRa payload is 1..255 bytes. Up to coh8 a 256-byte frame (a
     // 233-byte text with ok_to_mqtt on) went to the radio as length 0.
@@ -1443,6 +1516,34 @@ static bool transmit_frame(const uint8_t *frame, size_t frame_len, bool no_backo
 
     // ── SPI critical section: FIFO write → TX → poll → return to RX ──
     xSemaphoreTake(s_spi_mutex, portMAX_DELAY);
+
+    // MeshCore: listen before talking (channel activity detection)
+    if (s_mc_mode) {
+        const uint32_t cad_start = esp_log_timestamp();
+        uint32_t busy = 0;
+        for (;;) {
+            const int r = radio_cad_once();
+            s_stats.tx_cad_checks++;
+            if (r == 0) break;                            // clear: send now
+            if (r < 0) {                                  // no answer: send anyway, as before CAD
+                s_stats.tx_cad_failed++;
+                ESP_LOGW(TAG, "CAD: no CadDone from the radio - sending without it");
+                break;
+            }
+            busy++;
+            s_stats.tx_cad_busy++;
+            radio_rx();                                   // receive what is on the air
+            xSemaphoreGive(s_spi_mutex);
+            if ((int32_t)(esp_log_timestamp() - cad_start) > 15000) {
+                MESHY_LOGI("frame of %u bytes not sent: the channel stayed busy for 15 s (%lu checks)",
+                           (unsigned)frame_len, (unsigned long)busy);
+                return false;
+            }
+            vTaskDelay(pdMS_TO_TICKS(120u * (1u + esp_random() % 3u)));
+            xSemaphoreTake(s_spi_mutex, portMAX_DELAY);
+        }
+        if (busy) ESP_LOGI(TAG, "CAD: channel busy %lu time(s), then clear", (unsigned long)busy);
+    }
 
     // Step 1: Write frame to SX1262 FIFO
     // send_data takes non-const uint8_t* (bus driver API), but does not modify
@@ -1622,20 +1723,21 @@ static void meshy_tx_task(void *arg) {
         // attempt when their wait is over, until attempt 7 (Q5)
         if (s_mc_mode && s_mc) {
             static uint8_t retry_frame[meshy::meshcore::kMaxFrameSize];
-            int c = -1; uint8_t att = 0; bool gave_up = false;
+            int c = -1; uint8_t att = 0; bool gave_up = false, direct = false;
             uint32_t to = 0;
             xSemaphoreTake(s_session_mutex, portMAX_DELAY);
-            const size_t rl = mcnode::next_retry(*s_mc, esp_log_timestamp(), retry_frame, &c, &att, &gave_up);
+            const size_t rl = mcnode::next_retry(*s_mc, esp_log_timestamp(), retry_frame, &c, &att, &gave_up, &direct);
             if (c >= 0) to = mcnode::node_num_of(s_mc->contacts[c].pubkey);
             xSemaphoreGive(s_session_mutex);
             if (gave_up) {
-                MESHY_LOGI("[DM] to !%08lx NOT delivered: no ACK after attempt %u - given up", (unsigned long)to, att);
+                MESHY_LOGI("[DM] to !%08lx NOT delivered: no ACK after attempt %u - given up%s", (unsigned long)to, att,
+                           direct ? "; its route is dropped, the next message goes by flood" : "");
             } else if (rl && transmit_frame(retry_frame, rl)) {
                 s_stats.tx_packets++;
                 const uint32_t rid = meshy_mc_frame_id(retry_frame, rl);
                 meshy_mc_note_sent(rid);
-                MESHY_LOGI("[TX:DM] to !%08lx id:%08lx repeated, attempt %u (no ACK yet)", (unsigned long)to,
-                           (unsigned long)rid, att);
+                MESHY_LOGI("[TX:DM] to !%08lx id:%08lx repeated, attempt %u, %s (no ACK yet)", (unsigned long)to,
+                           (unsigned long)rid, att, direct ? "direct" : "by flood");
             }
         }
 

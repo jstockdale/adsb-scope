@@ -1039,6 +1039,12 @@ static void cmd_meshy(const char *subcmd, const char *arg) {
                    (unsigned long)st.rx_crc_errors);
             printf("  TX:        %lu packets (%lu acknowledgements)\n", (unsigned long)st.tx_packets, (unsigned long)st.tx_acks);
             {
+                extern bool meshy_mc_active(void);
+                if (meshy_mc_active())
+                    printf("  CAD:       %lu check(s) before sending: %lu found the channel busy, %lu unanswered\n",
+                           (unsigned long)st.tx_cad_checks, (unsigned long)st.tx_cad_busy, (unsigned long)st.tx_cad_failed);
+            }
+            {
                 extern void meshy_relay_stats(uint32_t *sent, uint32_t *yielded, uint32_t *dropped);
                 extern bool meshy_get_log_undecoded(void);
                 uint32_t rs = 0, ry = 0, rd = 0;
@@ -1139,6 +1145,18 @@ static void cmd_meshy(const char *subcmd, const char *arg) {
             printf("  %s %-13s %8.3f MHz  %6.1f kHz  SF%u\n", i == g_settings.meshcore_preset ? "*" : " ",
                    meshy_mc_preset_name(i), f / 1e6, bw / 1e3, sf);
         }
+    } else if (strcmp(subcmd, "cad") == 0) {
+        // Channel activity detection back to back, to see what it detects.
+        unsigned long secs = arg ? strtoul(arg, NULL, 10) : 10;
+        if (secs < 1 || secs > 600) secs = 10;
+        uint32_t runs = 0, busy = 0, failed = 0;
+        printf("  CAD for %lu s...\n", secs);
+        fflush(stdout);
+        if (!meshy_mc_cad_probe((uint32_t)secs, &runs, &busy, &failed))
+            printf("  Only in MeshCore mode, with the radio running (meshy protocol meshcore)\n");
+        else
+            printf("  CAD: %lu checks, %lu found activity (%.1f%%), %lu unanswered\n", (unsigned long)runs,
+                   (unsigned long)busy, runs ? 100.0 * busy / runs : 0.0, (unsigned long)failed);
     } else if (strcmp(subcmd, "undecoded") == 0) {
         extern void meshy_set_log_undecoded(bool on);
         extern bool meshy_get_log_undecoded(void);
@@ -1167,7 +1185,7 @@ static void cmd_meshy(const char *subcmd, const char *arg) {
         }
     } else {
         printf("  usage: meshy [on|off|status|nodes|key|dm <node> <text>|relay [on|off]|undecoded [on|off]|\n"
-               "               protocol [meshtastic|meshcore]|mcnet [<network>]]\n");
+               "               protocol [meshtastic|meshcore]|mcnet [<network>]|cad [<seconds>]]\n");
     }
 }
 
