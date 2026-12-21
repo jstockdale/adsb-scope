@@ -1118,3 +1118,119 @@ recipient picker in the UI and the web app.
 `meshtastic_crypto.h`, and `meshtastic_pki.h` (an earlier AES-CCM
 version that was never included anywhere; its header says it was
 extracted from Meshtastic's sources, which are GPL-3.0).
+
+**coh9:** that section is gone from the tree, and so is the rest of the
+pre-release library: see 9.14.
+
+### 9.12 The boot loop of coh4 to coh8, and an SD log that cannot stall the decoder (coh9)
+
+**What was wrong.** coh4 to coh8 restarted about 14 s into every boot on
+a device: `assert esp_task_stack_is_sane_cache_disabled`. The console task
+ran on a PSRAM stack and created an NVS namespace (`nvs_open` in read-write
+mode writes when the namespace is missing); a flash write disables the
+cache, and a task whose stack is in PSRAM must not run then. Separately,
+the decoder task wrote the SD log itself, so a busy card (a long `cat`, an
+upload) held up decoding: in a `cat` test on coh8, 28,990 transfers
+(about 34 s of signal) were lost and capture fell to 12.8 %.
+
+**What there is now.** The console task has an internal-RAM stack, and
+`link_next_take()` opens NVS read-only first. Meshy's NVS writes go
+through `nvs_safe.h` (`nvs_safe_run`): run in place from an internal
+stack, else in a short-lived task that has one. The SD log is written by
+its own task (`adsb_sdlog`, priority 2) from a 128 kB PSRAM ring of CSV
+rows. The decoder only appends; a row that does not fit is dropped and
+counted ("SD rows dropped" on the LOAD line and in `adsb status`).
+
+**Measured on the board.** No restarts. The `cat` test lost 0 transfers,
+capture was 97.1 % at worst while USB delivered 97.8 %, and 2,687 rows were
+dropped and counted. In a 10-minute soak capture was 99.9-100 %, and the
+SD log took 0.5-1.1 % of decode time (5 % before).
+
+### 9.13 Round two of the review (coh9)
+
+Each fix has a commit that says what was wrong and how it was checked.
+They are listed in PR #3.
+- **Decoder fields.** Ground speed and heading were one step off (the
+  encoding counts from 1), supersonic and heading subtypes were scaled
+  wrongly, and a missing component was taken as 0. CPR moved to
+  `adsb_cpr.c`, with the NL table computed from the formula. DF18 enters
+  the known-address cache only with CF=0, and the cache was 4x too large
+  (24 kB back). Aircraft are removed after 180 s. New harness program
+  `test_fields`: 26 checks, 10 of which fail on coh8.
+- **Meshtastic radio task.** A CRC error now clears RX_DONE too (the
+  damaged frame used to be read and could be relayed). Only RX_DONE starts
+  a read. The 16-symbol preamble is used on TX (8 went out). NodeInfo goes
+  out 60 s after start, not after the first text. Frames over 255 bytes are
+  refused. The TX timeout follows airtime. rand() is seeded.
+- **Web app.** Positions near 0 deg are kept. Boot-relative CSV logs
+  replay. The SD "lost" indicator matches what the firmware prints. `recv`
+  retries on a busy card.
+- **UI.** The Meshy page leaked a ~1.8 MB canvas buffer per visit and
+  showed the oldest 200 lines. A failed rotated flush left LVGL waiting
+  with its lock held. Sorting or rotating the ADS-B list, and entering it
+  with a saved rotation, left the previous screen behind (now deleted
+  asynchronously). The status bar's registry no longer points into a
+  deleted screen, and its updaters return when there is none.
+- **Timezone.** A position that is not a number gives UTC.
+- **GPS time.** A fix that agreed with the RTC-set clock to the second
+  never reached the time manager, so the time stayed untrusted for the
+  whole boot. Logs kept boot-relative stamps and _boot file names.
+  The first fix is now passed on while the time is not trusted.
+- **A queue nothing read.** Received Meshtastic messages were also copied
+  into a 16-slot queue with no reader. It is gone, with `meshy_recv`.
+
+**Measured on the board.** A 10-minute soak with no restarts, 0 ring drops
+and capture 99.7-100 %. A 512 kB `recv` upload had every chunk's CRC good
+(6.8 kB/s), and capture and the SD log were unaffected. Startup ring drops
+(75 transfers) appeared on one boot in six and are not explained yet; a
+`RING:` line now reports any loss.
+
+### 9.14 Meshy from its repository, and MeshCore mode (coh9)
+
+**The library.** The Meshtastic code now builds against
+[meshy](https://github.com/jstockdale/meshy) `main`, vendored in
+`components/meshy` (pin in `VENDOR.md`). It replaces the pre-release copy
+(`meshtastic_*.h`) and `meshtastic_pkc.c`. The port followed meshy's
+`docs/MIGRATION.md` part 3. What changed with it:
+- **ACKs.** Messages addressed to this node are acknowledged; until now
+  senders retried and reported failure.
+- **Duplicates.** A copy heard again is counted, not logged and shown
+  again.
+- **Keys.** The first key heard for a node is kept. A NODEINFO announcing
+  another is reported and not taken.
+- **Locks.** The RX and TX tasks use the session under a lock. meshy's
+  shared random generator has its own lock (`MESHY_RNG_LOCK`).
+
+`meshtastic_dm.h` builds direct-message frames from meshy's primitives,
+because `MeshSession::buildDmTx` always clears `ok_to_mqtt`. Harness:
+`test_meshy` (844 checks) replaces `test_pkc` and `test_dm`, with the same
+vectors from another implementation. mbedTLS is built for the host from
+ESP-IDF's own copy.
+
+**MeshCore mode.** Switch with Settings > Meshy > Protocol and
+"MeshCore Net", or on the console with `meshy protocol meshcore` and
+`meshy mcnet <network>`. The radio speaks one protocol or the other, not
+both. `meshcore_node.h`, on meshy's MeshCore side, does the protocol work:
+- **Hears:** ADVERTs (signature checked, replays refused), group text on
+  the public channel (key generated from the specification author's pack),
+  text messages to this node from a known contact, and ACKs to its own.
+- **Sends:** a signed ADVERT (once GPS, NTP or PPS has set the clock),
+  group text, and text messages.
+- **Does not:** relay, or acknowledge a text message it receives. How an
+  ACK is routed back is not in what meshy exposes yet; a question for the
+  specification's author.
+
+Harness: `test_meshcore`, 43 checks.
+
+**On the board** (us-ca: 910.525 MHz, 62.5 kHz, SF7):
+- ADVERTs from 8 real nodes, every signature verified. Public-channel
+  group text from real devices decrypted.
+- Our ADVERT sent (twice, on two boots), then three group texts on the
+  public channel ("hello world!", "hi, from adsb-scope's meshy library",
+  "thx all! 73"). No relayed copy of any of them was heard back in the
+  minutes after (the `[ECHO]` line was added after the texts and was
+  watched for the second ADVERT only), so whether any node received them
+  is not known from this side.
+
+**Not tested:** sending or receiving a MeshCore text message, a MeshCore
+ACK, and a Meshtastic direct message on the air.

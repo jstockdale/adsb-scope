@@ -1,4 +1,5 @@
 build/
+build-plain/
 managed_components/
 sdkconfig
 sdkconfig.old
