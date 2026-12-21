@@ -68,6 +68,7 @@ namespace Cpp_Bus_Driver
 
             WO_SET_DIO2_AS_RF_SWITCH_CTRL = 0x9D,
             RO_GET_STATUS = 0xC0,
+            WO_SET_CAD = 0xC5, // adsb-scope: SetCAD (datasheet 13.1.8)
             WO_SET_TX_CONTINUOUS_WAVE = 0xD1,
 
         };
@@ -720,6 +721,15 @@ namespace Cpp_Bus_Driver
          * @Date 2025-02-07 11:31:43
          */
         bool set_rx(uint32_t time_out_us);
+
+        /**
+         * @brief Start channel activity detection (SetCAD, opcode 0xC5; SX1261/2
+         * datasheet section 13.1.8), with the parameters of set_cad_params.
+         * CadDone, and CadDetected when a LoRa preamble was found, are raised
+         * as IRQs. Added by adsb-scope (patches/cpp_bus_driver_adsb_scope.patch).
+         * @return true if the command was written
+         */
+        bool set_cad(void);
 
         /**
          * @brief 开始LORA模式传输

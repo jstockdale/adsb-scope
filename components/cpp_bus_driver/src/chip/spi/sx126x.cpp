@@ -1022,6 +1022,18 @@ namespace Cpp_Bus_Driver
         return true;
     }
 
+    bool Sx126x::set_cad(void)
+    {
+        check_busy();
+        if (_bus->write(static_cast<uint8_t>(Cmd::WO_SET_CAD)) == false)
+        {
+            assert_log(Log_Level::CHIP, __FILE__, __LINE__, "write fail\n");
+            return false;
+        }
+
+        return true;
+    }
+
     bool Sx126x::start_lora_transmit(Chip_Mode chip_mode, uint32_t time_out_us,
                                      Fallback_Mode fallback_mode, uint16_t preamble_length)
     {
