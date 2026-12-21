@@ -31,7 +31,7 @@ CC     ?= gcc
 PYTHON ?= python3
 CFLAGS := -std=gnu17 -O2 -Wall
 LDLIBS := -lm
-BINS   := host_mode_s host_mode_s_plain host_mode_s_df18off host_mode_s_baseline test_fix_c test_batch test_ring sim_gain test_fmt test_link test_wifi_sup test_pkc test_dm sim_device
+BINS   := test_fields host_mode_s host_mode_s_plain host_mode_s_df18off host_mode_s_baseline test_fix_c test_batch test_ring sim_gain test_fmt test_link test_wifi_sup test_pkc test_dm sim_device
 
 all: $(BINS)
 
@@ -56,6 +56,12 @@ host_mode_s_df18off: host_mode_s.c $(APP)/mode-s.c $(APP)/mode-s.h $(APP)/mode_s
 
 host_mode_s_baseline: host_mode_s.c baseline/mode-s.c baseline/mode-s.h
 	$(CC) $(CFLAGS) -include time.h -Ibaseline -DBASELINE -o $@ host_mode_s.c baseline/mode-s.c $(LDLIBS)
+
+# The decoder's fields (speed, track, heading, altitude, callsign, CPR
+# position, the known-address cache) against published examples and built
+# frames: mode_s_decode() and adsb_cpr.c as the firmware has them.
+test_fields: fields/test_fields.c $(APP)/mode-s.c $(APP)/mode-s.h $(APP)/mode_s_syndromes.h $(APP)/adsb_cpr.c $(APP)/adsb_cpr.h
+	$(CC) $(CFLAGS) -Wextra -I$(APP) -o $@ fields/test_fields.c $(APP)/mode-s.c $(APP)/mode_s_2400.c $(APP)/mode_s_coh.c $(APP)/adsb_cpr.c $(LDLIBS)
 
 test_fix_c: test_fix_c.c $(APP)/mode-s.c $(APP)/mode-s.h $(APP)/mode_s_syndromes.h
 	$(CC) $(CFLAGS) -I$(APP) -o $@ test_fix_c.c $(APP)/mode-s.c $(APP)/mode_s_2400.c $(APP)/mode_s_coh.c $(LDLIBS)
@@ -121,6 +127,7 @@ check: all
 	$(PYTHON) gen_syndrome_tables.py /tmp/mode_s_syndromes.check.h
 	cmp /tmp/mode_s_syndromes.check.h $(APP)/mode_s_syndromes.h
 	./test_fix_c
+	./test_fields
 	$(PYTHON) check_stream.py
 	$(PYTHON) feeder/check_feeder.py ./test_batch
 	./test_ring
@@ -141,6 +148,7 @@ check-quick: all
 	$(PYTHON) gen_syndrome_tables.py /tmp/mode_s_syndromes.check.h
 	cmp /tmp/mode_s_syndromes.check.h $(APP)/mode_s_syndromes.h
 	./test_fix_c
+	./test_fields
 	$(PYTHON) check_stream.py
 	$(PYTHON) feeder/check_feeder.py ./test_batch
 	./test_ring
