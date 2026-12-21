@@ -103,10 +103,21 @@ MESHY_INC := ../components/meshy/include
 	ar rcs $@ .cache/mbedtls/obj/*.o
 test_meshy: meshy/test_meshy.cpp meshy/pkc_vectors.h $(APP)/meshtastic_dm.h .cache/mbedtls/libmbedcrypto.a $(wildcard $(MESHY_INC)/meshy/*.h)
 	$(CXX) -std=gnu++17 -O2 -Wall -Wextra -I$(APP) -I$(MESHY_INC) -I$(MBEDTLS_SRC)/include -Imeshy -o $@ meshy/test_meshy.cpp .cache/mbedtls/libmbedcrypto.a
-# check runs it when it can be built
+# This device as a MeshCore node (meshcore_node.h, MeshCore mode): two nodes
+# exchanging ADVERTs, public-channel text, a text message and its ACK, and
+# what each refuses. meshy's MeshCore side is compiled with its mbedTLS
+# backend and Monocypher's Ed25519, as on the device.
+MESHCORE_SRC := ../components/meshy/src/meshcore_impl.cpp ../components/meshy/src/meshcore_monocypher.cpp ../components/meshy/src/meshcore_ed25519_monocypher.cpp
+.cache/meshcore/libmeshcore.a: $(MESHCORE_SRC) $(wildcard $(MESHY_INC)/meshy/meshcore/*.h $(MESHY_INC)/meshy/meshcore/detail/*.h)
+	mkdir -p .cache/meshcore
+	for f in $(MESHCORE_SRC); do $(CXX) -std=gnu++17 -O2 -DMESHY_MESHCORE_CRYPTO_USE_MBEDTLS -I$(MESHY_INC) -I$(MBEDTLS_SRC)/include -c $$f -o .cache/meshcore/$$(basename $$f .cpp).o || exit 1; done
+	ar rcs $@ .cache/meshcore/*.o
+test_meshcore: meshy/test_meshcore.cpp $(APP)/meshcore_node.h $(APP)/meshcore_public_channel.inc .cache/meshcore/libmeshcore.a .cache/mbedtls/libmbedcrypto.a
+	$(CXX) -std=gnu++17 -O2 -Wall -Wextra -I$(APP) -I$(MESHY_INC) -I$(MBEDTLS_SRC)/include -o $@ meshy/test_meshcore.cpp .cache/meshcore/libmeshcore.a .cache/mbedtls/libmbedcrypto.a
+# check runs them when they can be built
 run-test-meshy:
-	@if test -f "$(MBEDTLS_SRC)/library/aes.c"; then $(MAKE) --no-print-directory test_meshy && ./test_meshy; \
-	else echo "SKIPPED: test_meshy (meshy's direct-message encryption) - no mbedTLS source at $(MBEDTLS_SRC); set IDF_PATH"; fi
+	@if test -f "$(MBEDTLS_SRC)/library/aes.c"; then $(MAKE) --no-print-directory test_meshy test_meshcore && ./test_meshy && ./test_meshcore; \
+	else echo "SKIPPED: test_meshy and test_meshcore (meshy) - no mbedTLS source at $(MBEDTLS_SRC); set IDF_PATH"; fi
 
 # Regenerate meshy/pkc_vectors.h (needs the Python 'cryptography' package;
 # the output is reproducible, so this should change nothing).
@@ -194,6 +205,6 @@ page-profile:
 	node page/browser_profile.js
 
 clean:
-	rm -f $(BINS) test_meshy old_batch_size *.so
+	rm -f $(BINS) test_meshy test_meshcore old_batch_size *.so
 
 .PHONY: all check check-quick bench clean esptool-js page-deps page-profile pkc-vectors run-test-meshy
