@@ -18,6 +18,7 @@
 
 #include <stdio.h>
 #include <string.h>
+#include <stdlib.h>
 #include <strings.h>
 #include <math.h>
 #include <time.h>
@@ -731,7 +732,11 @@ static bool configure_radio(void) {
 
     // Put radio into continuous RX
     s_sx1262->clear_buffer();
-    s_sx1262->start_lora_transmit(Cpp_Bus_Driver::Sx126x::Chip_Mode::RX);
+    // The preamble length is passed every time: the driver's default (8) is
+    // written into the packet parameters and every later TX used it (coh8 and
+    // earlier sent 8-symbol preambles; Meshtastic uses MESH_PREAMBLE_LENGTH, 16).
+    s_sx1262->start_lora_transmit(Cpp_Bus_Driver::Sx126x::Chip_Mode::RX, 0xFFFFFF,
+                                   Cpp_Bus_Driver::Sx126x::Fallback_Mode::STDBY_XOSC, MESH_PREAMBLE_LENGTH);
     s_sx1262->set_irq_pin_mode(Cpp_Bus_Driver::Sx126x::Irq_Mask_Flag::RX_DONE);
     s_sx1262->clear_irq_flag(Cpp_Bus_Driver::Sx126x::Irq_Mask_Flag::RX_DONE);
 
@@ -957,7 +962,12 @@ static void meshy_rx_task(void *arg) {
             }
 
             if (irq.all_flag.crc_error) {
+                // The SX126x raises RX_DONE with CRC_ERROR. Up to coh8 only
+                // CRC_ERROR was cleared: DIO1 stayed high, and the next poll
+                // read the damaged frame as a good one (and could relay it).
                 s_sx1262->clear_irq_flag(Cpp_Bus_Driver::Sx126x::Irq_Mask_Flag::CRC_ERROR);
+                s_sx1262->clear_irq_flag(Cpp_Bus_Driver::Sx126x::Irq_Mask_Flag::RX_DONE);
+                s_stats.rx_crc_errors++;
                 xSemaphoreGive(s_spi_mutex);
                 vTaskDelay(pdMS_TO_TICKS(10));
                 continue;
@@ -966,7 +976,8 @@ static void meshy_rx_task(void *arg) {
             if (irq.all_flag.tx_rx_timeout) {
                 s_sx1262->clear_irq_flag(Cpp_Bus_Driver::Sx126x::Irq_Mask_Flag::TIMEOUT);
                 // Re-enter RX
-                s_sx1262->start_lora_transmit(Cpp_Bus_Driver::Sx126x::Chip_Mode::RX);
+                s_sx1262->start_lora_transmit(Cpp_Bus_Driver::Sx126x::Chip_Mode::RX, 0xFFFFFF,
+                                   Cpp_Bus_Driver::Sx126x::Fallback_Mode::STDBY_XOSC, MESH_PREAMBLE_LENGTH);
                 s_sx1262->set_irq_pin_mode(Cpp_Bus_Driver::Sx126x::Irq_Mask_Flag::RX_DONE);
                 s_sx1262->clear_irq_flag(Cpp_Bus_Driver::Sx126x::Irq_Mask_Flag::RX_DONE);
                 xSemaphoreGive(s_spi_mutex);
@@ -976,6 +987,15 @@ static void meshy_rx_task(void *arg) {
 
             if (irq.lora_reg_flag.header_error) {
                 s_sx1262->clear_irq_flag(Cpp_Bus_Driver::Sx126x::Irq_Mask_Flag::HEADER_ERROR);
+                xSemaphoreGive(s_spi_mutex);
+                vTaskDelay(pdMS_TO_TICKS(10));
+                continue;
+            }
+
+            // Only a completed reception is read. DIO1 can also read high
+            // for no reason of the radio's: pin_read() turns an I2C error
+            // into "high" (it returns -1 as a bool).
+            if (!irq.all_flag.rx_done) {
                 xSemaphoreGive(s_spi_mutex);
                 vTaskDelay(pdMS_TO_TICKS(10));
                 continue;
@@ -1124,6 +1144,13 @@ static uint32_t s_nodeinfo_next_ms = 0;
  * Returns true on success (TX_DONE received within 5s).
  */
 static bool transmit_frame(const uint8_t *frame, size_t frame_len) {
+    // A LoRa payload is 1..255 bytes. Up to coh8 a 256-byte frame (a
+    // 233-byte text with ok_to_mqtt on) went to the radio as length 0.
+    if (frame_len == 0 || frame_len > 255) {
+        ESP_LOGE(TAG, "frame of %u bytes not sent: a LoRa frame holds 1 to 255 bytes", (unsigned)frame_len);
+        return false;
+    }
+
     // CSMA/CA random backoff (before taking mutex — don't block RX during backoff)
     uint32_t delay = meshTxDelayMs(s_session.preset);
     if (delay > 0) {
@@ -1152,10 +1179,15 @@ static bool transmit_frame(const uint8_t *frame, size_t frame_len) {
     // Step 4: Issue SetTx — radio starts transmitting from buffer NOW
     s_sx1262->set_tx(0);
 
-    // Step 5: Wait for TX_DONE (poll DIO1)
-    uint16_t timeout = 0;
+    // Step 5: Wait for TX_DONE (poll DIO1), as long as the frame takes on
+    // air at this preset, with margin. Up to coh8 a fixed 5 s: a 255-byte
+    // frame on LongSlow takes ~14 s, and the radio was taken back to RX
+    // in the middle of it.
+    const uint32_t airtime_ms = meshPacketAirtimeMs(s_session.preset, frame_len);
+    const uint32_t polls = (airtime_ms + airtime_ms / 2 + 1000) / 10;   // 1.5 x airtime + 1 s
+    uint32_t timeout = 0;
     bool tx_ok = false;
-    while (timeout < 500) {  // 5 second max
+    while (timeout < polls) {
         if (s_xl9535->pin_read(XL9535_SX1262_DIO1) == 1) {
             Cpp_Bus_Driver::Sx126x::Irq_Status irq;
             if (s_sx1262->parse_irq_status(s_sx1262->get_irq_flag(), irq)) {
@@ -1172,12 +1204,13 @@ static bool transmit_frame(const uint8_t *frame, size_t frame_len) {
     s_sx1262->clear_irq_flag(Cpp_Bus_Driver::Sx126x::Irq_Mask_Flag::TX_DONE);
 
     if (!tx_ok) {
-        ESP_LOGE(TAG, "TX timeout after %d ms", timeout * 10);
+        ESP_LOGE(TAG, "TX timeout after %lu ms (airtime %lu ms)", (unsigned long)(timeout * 10), (unsigned long)airtime_ms);
     }
 
     // Step 6: Return to RX
     s_xl9535->pin_write(XL9535_SKY13453_VCTL, Cpp_Bus_Driver::Xl95x5::Value::LOW);
-    s_sx1262->start_lora_transmit(Cpp_Bus_Driver::Sx126x::Chip_Mode::RX);
+    s_sx1262->start_lora_transmit(Cpp_Bus_Driver::Sx126x::Chip_Mode::RX, 0xFFFFFF,
+                                   Cpp_Bus_Driver::Sx126x::Fallback_Mode::STDBY_XOSC, MESH_PREAMBLE_LENGTH);
     s_sx1262->set_irq_pin_mode(Cpp_Bus_Driver::Sx126x::Irq_Mask_Flag::RX_DONE);
     s_sx1262->clear_irq_flag(Cpp_Bus_Driver::Sx126x::Irq_Mask_Flag::RX_DONE);
 
@@ -1230,6 +1263,8 @@ static bool transmit_nodeinfo(void) {
 
 static void meshy_tx_task(void *arg) {
     ESP_LOGI(TAG, "TX task started");
+    s_nodeinfo_sent = false;
+    s_nodeinfo_next_ms = esp_log_timestamp() + 60000u;   // first NODEINFO a minute after start
 
     while (s_running) {
         // Relays whose wait is over (meshy_relay_consider files them)
@@ -1365,12 +1400,18 @@ static void meshy_tx_task(void *arg) {
                 }
             }
         } else {
-            // ── Queue timeout (200ms) — check periodic NODEINFO ──
-            if (s_nodeinfo_sent && esp_log_timestamp() >= s_nodeinfo_next_ms) {
-                if (transmit_nodeinfo()) {
-                    uint32_t period_ms = (uint32_t)g_settings.meshy_nodeinfo_period_m * 60 * 1000;
-                    s_nodeinfo_next_ms = esp_log_timestamp() + period_ms;
-                }
+            // ── Queue timeout (200ms) — NODEINFO when due ──
+            // Due 60 s after the radio starts (meshy_tx_task sets that), then
+            // every meshy_nodeinfo_period_m; a failed send is retried after a
+            // minute. Up to coh8 the first NODEINFO waited for the first text
+            // sent, so a device that only listened never announced its public
+            // key and could not be sent a direct message; the comparison was
+            // not wrap-safe (49.7 days) and a failed send retried every 200 ms.
+            if ((int32_t)(esp_log_timestamp() - s_nodeinfo_next_ms) >= 0) {
+                const bool sent = transmit_nodeinfo();
+                if (sent) s_nodeinfo_sent = true;
+                const uint32_t period_ms = (uint32_t)g_settings.meshy_nodeinfo_period_m * 60 * 1000;
+                s_nodeinfo_next_ms = esp_log_timestamp() + (sent ? period_ms : 60000u);
             }
         }
     }
@@ -1456,6 +1497,15 @@ extern "C" bool meshy_start(void) {
     // Node number: use lower 4 bytes of base MAC
     uint8_t mac[8];
     esp_read_mac(mac, ESP_MAC_EFUSE_FACTORY);
+
+    // rand() picks the packet ids (meshtastic_radio.h), the CSMA back-off
+    // and the relay waits. Nothing seeded it: every boot of every board
+    // started the same sequence - repeated packet ids after a reboot (dropped
+    // by neighbours as duplicates; AES-CTR keystream reused on private
+    // channels) and boards backing off in step. Seeded from the hardware RNG,
+    // the time since boot and this board's MAC.
+    srand(esp_random() ^ (uint32_t)esp_timer_get_time() ^
+          ((uint32_t)mac[2] << 24 | (uint32_t)mac[3] << 16 | (uint32_t)mac[4] << 8 | mac[5]));
     uint32_t node_num = ((uint32_t)mac[2] << 24) | ((uint32_t)mac[3] << 16) |
                         ((uint32_t)mac[4] << 8) | mac[5];
 
