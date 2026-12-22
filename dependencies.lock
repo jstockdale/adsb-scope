@@ -40,7 +40,7 @@ dependencies:
       require: private
       version: '>=5.2'
     source:
-      registry_url: https://components.espressif.com
+      registry_url: https://components.espressif.com/
       type: service
     version: 1.1.6
   espressif/esp-dl:
@@ -58,7 +58,7 @@ dependencies:
       require: private
       version: '*'
     source:
-      registry_url: https://components.espressif.com
+      registry_url: https://components.espressif.com/
       type: service
     targets:
     - esp32
@@ -130,14 +130,12 @@ dependencies:
       type: service
     version: 1.0.4
   espressif/esp_hosted:
-    component_hash: e23eb702781c804a62909e5394da0641a2bff9adccec6673a7bff60ce8c8b756
     dependencies:
     - name: idf
-      require: private
       version: '>=5.3'
     source:
-      registry_url: https://components.espressif.com/
-      type: service
+      path: /home/jstockdale/projects/adsb-scope/components/esp_hosted
+      type: local
     version: 2.12.3
   espressif/esp_ipa:
     component_hash: 854ba797f5cd5a49b739e2126287683605ed68f474a3a931b32d56dee2353d59
@@ -181,7 +179,7 @@ dependencies:
       require: private
       version: '>=5.3'
     source:
-      registry_url: https://components.espressif.com
+      registry_url: https://components.espressif.com/
       type: service
     version: 1.0.0
   espressif/esp_serial_slave_link:
@@ -235,7 +233,7 @@ dependencies:
       require: private
       version: '>=5.0'
     source:
-      registry_url: https://components.espressif.com
+      registry_url: https://components.espressif.com/
       type: service
     targets:
     - esp32s2
@@ -271,15 +269,19 @@ dependencies:
     version: 9.3.0
 direct_dependencies:
 - espressif/cmake_utilities
+- espressif/eppp_link
+- espressif/esp-dl
 - espressif/esp-sr
 - espressif/esp_cam_sensor
 - espressif/esp_h264
 - espressif/esp_hosted
 - espressif/esp_ipa
+- espressif/esp_sccb_intf
 - espressif/esp_tinyusb
 - espressif/esp_wifi_remote
+- espressif/tinyusb
 - idf
 - lvgl/lvgl
-manifest_hash: 797d2c57bf961a794cc9f4c486883194958396c4cee5f7aa729eeb261866cf78
+manifest_hash: b5bd2eb60eeacf485d565d50e85008fdc0e65aa49a8c828c4ef2c54409b39708
 target: esp32p4
 version: 2.0.0

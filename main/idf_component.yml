@@ -18,11 +18,29 @@ dependencies:
   # ESP-Hosted host pinned to match the C6 slave firmware exactly
   # (firmware/c6/*network_adapter_v2.12.3*.bin).  See VENDOR.md for the
   # version-selection rationale and the first-build handshake check.
+  # Vendored at components/esp_hosted (host part only) since after coh9, so
+  # that our changes to it are tracked (PATCHES.md).
   espressif/esp_hosted:
     version: "2.12.3"
+    override_path: "../components/esp_hosted"
 
   espressif/esp_wifi_remote:
     version: "~1.1.6"
+
+  # Transitive dependencies pinned to the versions in dependencies.lock.
+  # Any change to the set of components (as when esp_hosted moved into
+  # components/ after coh9) makes the component manager solve everything
+  # again, and it then takes the newest version each constraint allows: on
+  # 2026-12-21 that moved esp-dl 3.3.15 -> 3.3.17, whose CMake esp-sr 2.x
+  # cannot include. Exact pins keep a re-solve where the lock already is.
+  espressif/esp-dl:
+    version: "3.3.15"
+  espressif/eppp_link:
+    version: "1.1.6"
+  espressif/esp_sccb_intf:
+    version: "1.0.0"
+  espressif/tinyusb:
+    version: "0.21.0~4"
 
   # Only needed with CONFIG_ENABLE_USB_DISPLAY=y (off by default). Was
   # gated on $CONFIG{ENABLE_USB_DISPLAY}, which ESP-IDF 5.4.1 cannot
