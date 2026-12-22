@@ -173,6 +173,7 @@ extern "C" void meshy_mc_preset_info(int i, uint32_t *freq_hz, uint32_t *bw_hz, 
 }
 extern "C" bool meshy_mc_active(void) { return s_mc_mode; }
 extern "C" uint32_t meshy_mc_node_num(void) { return s_mc_node_num; }
+extern "C" uint32_t meshy_own_node_num(void) { return meshy_our_node(); }
 
 // This node's MeshCore identity: a 32-byte Ed25519 seed, made once and kept
 // in NVS (namespace of the Meshtastic channels, key "mc_seed"). The public key
@@ -2359,8 +2360,32 @@ extern "C" int meshy_format_messages(char *buf, int bufsize) {
 
         switch (m->portnum) {
             case PORT_TEXT_MESSAGE:
-                pos += snprintf(buf + pos, bufsize - pos,
-                    "%s[%s] %s%s\n", ts, name, m->text, rx_suffix);
+                if (m->is_pki) {
+                    if (m->from == meshy_our_node()) {
+                        char dst_name[24];
+                        snprintf(dst_name, sizeof(dst_name), "!%08lx", (unsigned long)m->to);
+                        if (s_node_mutex) {
+                            xSemaphoreTake(s_node_mutex, portMAX_DELAY);
+                            for (int j = 0; j < s_node_count; j++) {
+                                if (s_nodes[j].node_num == m->to) {
+                                    const char *dn = (s_mc_mode && s_nodes[j].long_name[0]) ? s_nodes[j].long_name
+                                                   : (s_nodes[j].short_name[0] ? s_nodes[j].short_name : s_nodes[j].long_name);
+                                    if (dn && dn[0]) snprintf(dst_name, sizeof(dst_name), "%.20s", dn);
+                                    break;
+                                }
+                            }
+                            xSemaphoreGive(s_node_mutex);
+                        }
+                        pos += snprintf(buf + pos, bufsize - pos,
+                            "%s[DM You->%s] %s%s\n", ts, dst_name, m->text, rx_suffix);
+                    } else {
+                        pos += snprintf(buf + pos, bufsize - pos,
+                            "%s[DM %s] %s%s\n", ts, name, m->text, rx_suffix);
+                    }
+                } else {
+                    pos += snprintf(buf + pos, bufsize - pos,
+                        "%s[%s] %s%s\n", ts, name, m->text, rx_suffix);
+                }
                 count++;
                 break;
             case PORT_POSITION:

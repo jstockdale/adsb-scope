@@ -136,6 +136,7 @@ const char *meshy_mc_preset_name(int i);                 // "us-ca", ...
 void        meshy_mc_preset_info(int i, uint32_t *freq_hz, uint32_t *bw_hz, uint8_t *sf);
 bool        meshy_mc_active(void);                       // the radio is speaking MeshCore now
 uint32_t    meshy_mc_node_num(void);                     // this node, by the first four bytes of its key
+uint32_t    meshy_own_node_num(void);                    // this node's active id (MeshCore or Meshtastic)
 bool        meshy_mc_cad_probe(uint32_t seconds, uint32_t *runs, uint32_t *busy, uint32_t *failed);  // `meshy cad`
 
 /**
