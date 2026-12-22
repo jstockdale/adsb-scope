@@ -188,6 +188,7 @@ gps [basic|strict]               show/set GPS time integrity mode
 ── Meshtastic ──
 meshy_tx <text>   send Meshy text message (broadcast)
 meshy nodes       nodes heard; [key] marks those that can be sent a direct message   (coh8)
+meshy contacts    MeshCore contacts: type, route, last heard, position, name   (after coh9)
 meshy dm <node> <text>   encrypted direct message to one node: !1a2b3c4d or its short name   (coh8)
 meshy key         this device's public key, and the result of the encryption self-test   (coh8)
 meshy relay [on|off]      relay received packets (default off)   (coh7)

@@ -1183,7 +1183,7 @@ They are listed in PR #3.
 and capture 99.7-100 %. A 512 kB `recv` upload had every chunk's CRC good
 (6.8 kB/s), and capture and the SD log were unaffected. Startup ring drops
 (75 transfers) appeared on one boot in six and are not explained yet; a
-`RING:` line now reports any loss.
+`RING:` line now reports any loss. (Found and fixed after coh9: 9.15.)
 
 ### 9.14 Meshy from its repository, and MeshCore mode (coh9)
 
@@ -1291,3 +1291,46 @@ Harness: `test_meshcore`, 43 checks.
 
 **Not tested:** sending or receiving a MeshCore text message, a MeshCore
 ACK, and a Meshtastic direct message on the air.
+
+### 9.15 The startup sample loss, found; `meshy contacts` (after coh9)
+
+**What it was.** On many boots the first seconds of the stream lost
+30-340 USB transfers (`RING: … transfers dropped`). A trace of who ran on
+which core, taken when the sample ring was half full and again at the first
+drop, found nothing competing with the decoder on its core: `adsb_decode`
+itself ran for the whole window and still fell behind. Timing each step
+of the decoder then found the aircraft database lookup: every new
+aircraft's first message looked up its registration on the SD card, inside
+the decoder, at 65-90 ms a lookup. At start-up every aircraft in range is
+new at once, so five to eight lookups in the first second held the decoder
+for 400-700 ms against a ring that holds 225 ms. Later in a session new
+aircraft come one at a time, which is why it showed at start-up only, and
+why it came and went with how many aircraft were in range. (The lookup
+never waited for a busy card; it did wait for a card that was simply slow.)
+
+**The fix.** The decoder now only queues the address (32 deep, never
+waiting); a task of its own, `adsb_acdb`, at priority 1, looks it up and
+prints the same `ICAO:` line. That task waits for the card when it is busy,
+so an aircraft whose lookup used to be skipped for good is now looked up.
+
+**Measured on the board.** Before: drops on 9 of 10 boots and 2 of 3 on the
+same evening (and 3 of 9, 4 of 15 earlier). After: 0 transfers dropped on
+12 of 12 boots (with 9-20 `ICAO:` lines each in the first minute), and on
+the 2 boots after them. Two things ruled out on the way: the decoder's priority (raised to
+4: still 4 boots in 15 dropped) and the gain (49.6 dB at start on every boot,
+dropped or not).
+
+**`meshy contacts`.** The MeshCore contacts, one a line, the name last so
+that the rest splits on spaces (asked for by the web app's contacts view):
+
+    !1a2b3c4d [chat] route:2h 12s ago pos:37.80440,-122.27110 Alice
+    !5e6f7a8b [repeater] route:flood 45s ago - Mount Diablo
+      2 contacts (1 with a direct route).
+
+Type: none, chat, repeater, room server or sensor. Route: `direct`
+(0 hops), `<N>h`, or `flood` (none known). The age is `?s ago` if the node
+table no longer holds the node. With Meshtastic on it says MeshCore mode is
+off. Checked on the board: the two answers without contacts (Meshtastic
+mode; MeshCore mode with none heard in 5 minutes). A listing with contacts
+is not yet seen on the air. Also: in MeshCore mode `meshy dm` refuses more
+than 160 bytes, and now says 160 (it said 220).
