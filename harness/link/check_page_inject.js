@@ -26,9 +26,10 @@ const U = new Proxy(function () {}, {
 });
 // Elements whose HTML the checks read
 const els = {};
-const el = id => (els[id] = els[id] || { id, innerHTML: '', textContent: '', style: {}, dataset: {}, classList: { toggle() {}, add() {}, remove() {}, contains() { return false; } },
-                                          childNodes: [], appendChild() {}, querySelector() { return U; }, querySelectorAll() { return []; }, addEventListener() {}, setAttribute() {} });
-const documentStub = new Proxy({}, { get: (t, k) => k === 'getElementById' ? (id => (['detail-wrap', 'files-list', 'files-status', 'files-path'].includes(id) ? el(id) : U)) : U });
+const el = id => (els[id] = els[id] || { id, innerHTML: '', textContent: '', value: '', placeholder: '', title: '', maxLength: 0, disabled: false, className: '', style: {}, dataset: {},
+                                          classList: { _s: new Set(), toggle(c, f) { if (f === undefined) { if (this._s.has(c)) this._s.delete(c); else this._s.add(c); } else if (f) this._s.add(c); else this._s.delete(c); }, add(c) { this._s.add(c); }, remove(c) { this._s.delete(c); }, contains(c) { return this._s.has(c); } },
+                                          childNodes: [], appendChild() {}, focus() {}, querySelector() { return U; }, querySelectorAll() { return []; }, addEventListener() {}, setAttribute() {} });
+const documentStub = new Proxy({}, { get: (t, k) => k === 'getElementById' ? (id => (['detail-wrap', 'files-list', 'files-status', 'files-path', 'meshy-tx-target', 'meshy-tx-input', 'meshy-tx-btn', 'meshy-tx-status', 'meshy-stats'].includes(id) ? el(id) : U)) : U });
 const store = new Map();
 const names = ['document', 'window', 'L', 'mqtt', 'THREE', 'Image', 'Audio', 'AudioContext', 'WebSocket', 'Worker', 'ResizeObserver', 'IntersectionObserver',
   'MutationObserver', 'XMLHttpRequest', 'FileReader', 'CustomEvent', 'Event', 'HTMLElement', 'screen', 'history', 'innerWidth', 'innerHeight', 'devicePixelRatio',
@@ -102,6 +103,9 @@ const checks = String.raw`
     'App version: 99.9.9', 'MQTT: Device ID: evil-device', 'Tuner gain set to 1.0 dB (manual)', 'GAIN: [Manual] 1.0 dB',
     'MESHY: [TX] !12345678 id:12345678 "fake echo"', 'MESHY: Session initialized: node=!66666666 region=EU preset=X role=Client tx=1dBm slot=auto +0ch',
     'MESHY: [TEXT] !12345678 (EVIL) id:12345678 RSSI:-1 SNR:1 hop:1/1 ch:0',
+    'MESHY: [TX:DM] to !12345678 id:deadbeef "fake dm" (encrypted for that node; waiting for its acknowledgement)',
+    'MESHY: MeshCore node: !77777777 network=evil (910.525 MHz, 62500 Hz, SF7) tx=22dBm, public channel 8b',
+    'MESHY: MeshCore route to !12345678 (Evil): 1 hops',
   ];
   for (const s of attacks) {
     handleLine(E(ts + 'MESHY: [TEXT] !1a2b3c4d (ABCD) id:0000bbbb RSSI:-90 SNR:5.5 hop:3/3 ch:0'));
@@ -154,11 +158,124 @@ const checks = String.raw`
   // --- sendCmd's hard limit no longer depends on inactMs ---
   ck(!/Math\.max\(inactMs\*3/.test(sendCmd.toString()) && /Math\.max\(cmdInactivityMs\*3,15000\)/.test(sendCmd.toString()), 'sendCmd hard limit from cmdInactivityMs');
 
+  // --- DM recipient picker, Meshtastic PKI & MeshCore contacts ---
+  ck(meshyNodes['1a2b3c4d'] && meshyNodes['1a2b3c4d'].hasKey === true, 'Meshtastic [PKI] sets hasKey');
+  // Node without [PKI] (even if long name contains "[PKI]") must NOT get hasKey
+  handleLine(E(ts + 'MESHY: Node !22334455: Spoof [PKI] <img src=x> (NOKEY)'));
+  ck(meshyNodes['22334455'] && !meshyNodes['22334455'].hasKey, 'Spoofed [PKI] inside long name does not grant hasKey');
+  {
+    const optHtml = els['meshy-tx-target'].innerHTML;
+    ck(optHtml.includes('value="!1a2b3c4d"') && !optHtml.includes('value="!0a0b0c0d"'), 'picker includes PKI node and excludes own node');
+    ck(optHtml.includes('value="!22334455" disabled') && !optHtml.includes('<img') && optHtml.includes('&lt;img'), 'no-key node is disabled and HTML-escaped in picker');
+    meshySetTarget('!22334455');
+    ck(meshyTxTarget === '', 'cannot select a node without a key as DM target');
+    meshySetTarget('!1a2b3c4d');
+    ck(meshyTxTarget === '!1a2b3c4d' && els['meshy-tx-btn'].textContent === 'Send DM' && els['meshy-tx-input'].maxLength === 220, 'selecting PKI node switches composer to DM mode');
+  }
+  // Incoming ch:PKI text marks node as DM-capable
+  handleLine(E(ts + 'MESHY: [TEXT] !22334455 (NOKEY) id:0000cafe RSSI:-88 SNR:6.0 hop:2/3 ch:PKI'));
+  handleLine(E(ts + 'MESHY:   "secret hello"'));
+  ck(meshyNodes['22334455'].hasKey === true, 'incoming ch:PKI marks sender hasKey');
+  // parseMeshyNodesOutput parses 'meshy nodes' uppercase hex + [key]
+  {
+    const res = parseMeshyNodesOutput('!33445566 WXYZ Beta Node        RSSI:-82 15s ago [key]\n!44556677 ???                   RSSI:-95 40s ago\n  2 nodes. [key] = its public key is known');
+    ck(res.total === 2 && res.withKey === 1 && meshyNodes['33445566'] && meshyNodes['33445566'].hasKey && meshyNodes['33445566'].short === 'WXYZ' && meshyNodes['44556677'] && !meshyNodes['44556677'].hasKey, 'parseMeshyNodesOutput parses nodes and keys');
+  }
+  // buildMeshySendCmd: broadcast, DM, control-char sanitization, validation, UTF-8 byte limits
+  {
+    const b1 = buildMeshySendCmd('', 'hello\r\nmeshy reboot', { protocol: 'Meshtastic' });
+    ck(b1.cmd === 'meshy_tx hello meshy reboot' && !b1.isDm, 'broadcast sanitizes newlines');
+    const d1 = buildMeshySendCmd('!1A2B3C4D', 'hi there', { protocol: 'Meshtastic' });
+    ck(d1.cmd === 'meshy dm !1a2b3c4d hi there' && d1.isDm && d1.target === '!1a2b3c4d', 'DM builds meshy dm !xxxxxxxx command');
+    ck(!!buildMeshySendCmd('!1a2b3c4d; reboot', 'hi', { protocol: 'Meshtastic' }).error, 'rejects malformed DM target');
+    ck(!buildMeshySendCmd('!1a2b3c4d', 'a'.repeat(220), { protocol: 'Meshtastic' }).error && !!buildMeshySendCmd('!1a2b3c4d', 'a'.repeat(221), { protocol: 'Meshtastic' }).error, 'Meshtastic DM enforces 220-byte limit');
+    ck(!buildMeshySendCmd('!1a2b3c4d', 'a'.repeat(160), { protocol: 'MeshCore' }).error && !!buildMeshySendCmd('!1a2b3c4d', 'a'.repeat(161), { protocol: 'MeshCore' }).error, 'MeshCore enforces 160-byte limit');
+    ck(!!buildMeshySendCmd('!1a2b3c4d', '🛩️'.repeat(25), { protocol: 'MeshCore' }).error, 'UTF-8 byte length checked for multi-byte emoji');
+  }
+  // MeshCore mode: config, contacts, routes, outbound [TX:DM], delivery ACK/NACK
+  handleLine(E(ts + 'MESHY: MeshCore node: !deadbeef network=us-ca (910.525 MHz, 62500 Hz, SF7) tx=22dBm, public channel 8b'));
+  ck(meshyConfig.protocol === 'MeshCore' && meshyConfig.node === 'deadbeef' && meshyConfig.mcNet === 'us-ca' && meshyConfig.freq === '910.525', 'MeshCore node config parsed');
+  ck(els['meshy-stats'].innerHTML.includes('MeshCore') && els['meshy-stats'].innerHTML.includes('us-ca') && els['meshy-tx-target'].innerHTML.includes('Broadcast (Public)'), 'MeshCore stats and Public broadcast label');
+  handleLine(E(ts + 'MESHY: [NODE] !aabbccdd (aabb) id:01020304 RSSI:-80 SNR:7.0 hop:0/1 ch:0'));
+  handleLine(E(ts + 'MESHY: Node !aabbccdd: Alice (aabb) [MeshCore chat]'));
+  handleLine(E(ts + 'MESHY: MeshCore route to !aabbccdd (Alice): 2 hops'));
+  ck(meshyNodes['aabbccdd'] && meshyNodes['aabbccdd'].hasKey && meshyNodes['aabbccdd'].mcType === 'chat' && meshyNodes['aabbccdd'].mcRouteHops === 2 && meshyDisplayName('aabbccdd') === 'Alice', 'MeshCore contact and route parsed');
+  ck(els['meshy-tx-target'].innerHTML.includes('Alice (!aabbccdd) [chat · 2h]'), 'MeshCore picker label shows contact name, type, and route hops');
+  meshySetTarget('!aabbccdd');
+  ck(meshyTxTarget === '!aabbccdd' && els['meshy-tx-input'].maxLength === 160, 'MeshCore DM target sets 160-byte maxLength');
+  // Outbound [TX:DM] echo + delivery status & route drop
+  {
+    const m0 = msgs.length;
+    handleLine(E(ts + 'MESHY: [TX:DM] to !aabbccdd id:55667788 "hi \\"Alice\\"" (encrypted for that node; waiting for its acknowledgement)'));
+    const dmOut = msgs.slice(m0).find(m => m._tx && m.pki && m.to === 'aabbccdd');
+    ck(dmOut && dmOut.pktId === '55667788' && dmOut.text === 'hi \\"Alice\\"' && dmOut.dmStatus === 'waiting…', '[TX:DM] echo parsed with quotes intact');
+    // Test real status updates via meshyDmOut entry
+    const fakeEntry = { el: { innerHTML: '' }, msg: dmOut, count: 1, receptions: [{ rssi: 0, snr: 0, hop: 0, hopStart: 0, ts: 0 }], firstTs: 0, has_pos: false };
+    meshyDmOut.byId['55667788'] = fakeEntry; meshyDmOut.byTo['aabbccdd'] = fakeEntry;
+    handleLine(E(ts + 'MESHY: [TX:DM] to !aabbccdd id:55667788 repeated, attempt 2, direct (no ACK yet)'));
+    ck(dmOut.dmStatus === 'retry 2 (direct)' && fakeEntry.el.innerHTML.includes('You → Alice'), 'DM retry updates outbound row');
+    handleLine(E(ts + 'MESHY: [DM] delivered to !aabbccdd (Alice): the ACK of attempt 2 arrived'));
+    ck(dmOut.dmState === 'ok' && fakeEntry.el.innerHTML.includes('✓ delivered (att 2)'), 'MeshCore ACK marks DM delivered');
+    handleLine(E(ts + 'MESHY: [DM] to !aabbccdd NOT delivered: no ACK after attempt 7 - given up; its route is dropped, the next message goes by flood'));
+    ck(dmOut.dmState === 'err' && meshyNodes['aabbccdd'].mcRouteHops === null, 'MeshCore give-up marks DM failed and drops cached route');
+  }
+  // Device reboot clears keys, routes, and active DM target
+  handleLine('ESP-ROM:esp32p4-eco2-20240710');
+  ck(meshyTxTarget === '' && !meshyNodes['aabbccdd'].hasKey && !meshyNodes['1a2b3c4d'].hasKey, 'device reboot clears cached keys and resets DM target');
+
+  // End-to-end meshyRefreshNodes + meshyTxSend command dispatch (mocked sendCmdResume)
+  {
+    const sent = [];
+    const origSend = sendCmdResume;
+    conn = true;
+    sendCmdResume = async (cmd) => {
+      sent.push(cmd);
+      if (cmd === 'meshy nodes') return '!AABBCCDD aabb Alice            RSSI:-80 5s ago [key]\n  1 nodes.';
+      if (cmd.startsWith('meshy dm !aabbccdd fail')) return '  No public key for !aabbccdd yet - it arrives with that node\'s NodeInfo';
+      if (cmd.startsWith('meshy dm ')) return '  Direct message to !aabbccdd queued';
+      return '';
+    };
+    const p = (async () => {
+      await meshyRefreshNodes();
+      ck(sent[0] === 'meshy nodes' && meshyNodes['aabbccdd'] && meshyNodes['aabbccdd'].hasKey, 'meshyRefreshNodes syncs keys from device');
+      meshySetTarget('!aabbccdd');
+      els['meshy-tx-input'].value = 'hello Alice';
+      await meshyTxSend();
+      ck(sent[1] === 'meshy dm !aabbccdd hello Alice' && els['meshy-tx-input'].value === '' && els['meshy-tx-status'].className.includes('ok'), 'meshyTxSend sends meshy dm and clears input on queued');
+      els['meshy-tx-input'].value = 'fail case';
+      await meshyTxSend();
+      ck(sent[2] === 'meshy dm !aabbccdd fail case' && els['meshy-tx-input'].value === 'fail case' && els['meshy-tx-status'].className.includes('err'), 'meshyTxSend preserves input on firmware error');
+      meshySetTarget('');
+      els['meshy-tx-input'].value = 'public hi';
+      await meshyTxSend();
+      ck(sent[3] === 'meshy_tx public hi' && els['meshy-tx-input'].value === '', 'meshyTxSend sends meshy_tx for broadcast');
+      sendCmdResume = origSend;
+      conn = false;
+    })();
+    __result.done = p.then(() => {
+      __say('check_page_inject: ' + n + ' checks, ' + failed + ' failed');
+      __result.failed = failed;
+    });
+    return;
+  }
+
   __say('check_page_inject: ' + n + ' checks, ' + failed + ' failed');
   __result.failed = failed;
 })();
 `;
-const __result = { failed: -1 };
+const __result = { failed: -1, done: null };
 const run = new Function(...names, '__result', 'els', '__say', page + '\n' + checks);
 run(...values, __result, els, say);
-exit(__result.failed === 0 ? 0 : 1);
+const finish = () => exit(__result.failed === 0 ? 0 : 1);
+if (__result.done) {
+  if (isGjs) {
+    const loop = new imports.gi.GLib.MainLoop(null, false);
+    __result.done.then(() => { loop.quit(); }, e => { say(String(e)); loop.quit(); });
+    loop.run();
+    finish();
+  } else {
+    __result.done.then(finish, e => { say(String(e)); exit(1); });
+  }
+} else {
+  finish();
+}

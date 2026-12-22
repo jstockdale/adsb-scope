@@ -211,15 +211,35 @@
   .meshy-msg .ml{color:var(--blue);font-size:9px;opacity:0.6;margin-right:2px}
   .meshy-msg .md{display:none;padding:2px 0 2px 12px;font-size:9px;color:var(--text-dim);line-height:1.3;border-left:1px solid var(--panel-border);margin:1px 0 1px 4px}
   .meshy-msg.expanded .md{display:block}
-  .meshy-msg.tx-out{opacity:0.8}.meshy-msg.tx-out .mn{color:var(--accent)}
-  .meshy-msg .mk{color:#e5c07b;font-size:9px;font-weight:600;margin-right:2px}
-  #meshy-tx-bar{display:flex;gap:6px;padding:6px 10px;border-top:1px solid var(--panel-border);flex-shrink:0}
+  .meshy-msg.tx-out{opacity:0.85}.meshy-msg.tx-out .mn{color:var(--accent)}
+  .meshy-msg .mk{color:#e5c07b;font-size:9px;font-weight:600;margin-right:3px}
+  .meshy-msg .mdm-st{font-size:9px;margin-left:4px;color:var(--text-dim)}
+  .meshy-msg .mdm-st.ok{color:var(--accent)}.meshy-msg .mdm-st.err{color:var(--warning)}
+  .meshy-msg .mr-dm{display:inline-block;margin-left:4px;padding:0 4px;border:1px solid rgba(229,192,123,0.35);border-radius:3px;color:#e5c07b;font-size:8px;font-weight:600;cursor:pointer;opacity:0.55;vertical-align:middle}
+  .meshy-msg:hover .mr-dm,.meshy-msg .mr-dm:hover{opacity:1;background:rgba(229,192,123,0.14)}
+  #meshy-tx-target-bar{display:flex;align-items:center;gap:6px;padding:5px 10px 0;border-top:1px solid var(--panel-border);flex-shrink:0}
+  .meshy-tx-lbl{font-size:10px;color:var(--text-dim);font-weight:600;white-space:nowrap}
+  #meshy-tx-target{flex:1;min-width:0;background:rgba(20,30,40,0.9);border:1px solid var(--panel-border);border-radius:4px;padding:4px 6px;color:var(--text);font-family:inherit;font-size:10px;outline:none;min-height:26px}
+  #meshy-tx-target:focus{border-color:var(--accent)}
+  #meshy-tx-target.dm-active{border-color:#e5c07b;color:#e5c07b}
+  #meshy-tx-target option,#meshy-tx-target optgroup{background:#0d131a;color:var(--text)}
+  #meshy-tx-target option:disabled{color:var(--text-dim)}
+  #meshy-nodes-btn{background:transparent;border:1px solid var(--panel-border);border-radius:4px;color:var(--text-dim);font-size:12px;cursor:pointer;padding:2px 7px;min-height:26px;touch-action:manipulation}
+  #meshy-nodes-btn:hover{border-color:var(--text-dim);color:var(--text)}
+  #meshy-nodes-btn:disabled{opacity:0.4;cursor:default}
+  #meshy-tx-bar{display:flex;gap:6px;padding:5px 10px 6px;flex-shrink:0}
   #meshy-tx-input{flex:1;background:rgba(20,30,40,0.9);border:1px solid var(--panel-border);border-radius:4px;padding:6px 8px;color:var(--text);font-family:inherit;font-size:11px;outline:none;min-height:28px}
   #meshy-tx-input:focus{border-color:var(--accent)}
+  #meshy-tx-input.dm-active:focus{border-color:#e5c07b}
   #meshy-tx-input::placeholder{color:var(--text-dim);opacity:0.5}
   #meshy-tx-btn{background:var(--accent);color:#0a0e14;border:none;border-radius:4px;padding:6px 14px;font-family:inherit;font-size:11px;font-weight:700;cursor:pointer;white-space:nowrap;min-height:28px;touch-action:manipulation}
+  #meshy-tx-btn.dm-mode{background:#e5c07b;color:#0a0e14}
   #meshy-tx-btn:hover{filter:brightness(1.15)}
   #meshy-tx-btn:disabled{opacity:0.4;cursor:default}
+  #meshy-tx-status{display:none;padding:0 10px 5px;font-size:9px;color:var(--text-dim);flex-shrink:0}
+  #meshy-tx-status.visible{display:block}
+  #meshy-tx-status.err{color:var(--warning)}
+  #meshy-tx-status.ok{color:var(--accent)}
   .ac-label{display:inline-block;background:rgba(10,14,20,0.8);border:1px solid rgba(255,255,255,0.08);border-radius:3px;padding:2px 5px;font-family:'JetBrains Mono',monospace;font-size:10px;white-space:nowrap;cursor:pointer;pointer-events:auto;text-shadow:0 0 3px rgba(0,0,0,0.9),0 0 6px rgba(0,0,0,0.7)}
   .ac-label.sel{outline:1.5px solid currentColor;outline-offset:1px;background:rgba(10,14,20,0.85);text-shadow:0 0 6px currentColor,0 0 2px rgba(0,0,0,0.9)}
   .mesh-label{display:inline-block;font-family:'JetBrains Mono',monospace;font-size:9px;color:#4dabf7;white-space:nowrap;text-shadow:0 0 3px rgba(0,0,0,0.9),0 0 6px rgba(0,0,0,0.7);pointer-events:none}
@@ -402,10 +422,18 @@
     <label><input type="checkbox" id="mf-telem" checked onchange="refilterMeshy()"> Telemetry</label>
   </div>
   <div id="meshy-output"></div>
-  <div id="meshy-tx-bar">
-    <input type="text" id="meshy-tx-input" placeholder="Send message..." maxlength="230" autocomplete="off" onkeydown="if(event.key==='Enter')meshyTxSend()">
-    <button id="meshy-tx-btn" onclick="meshyTxSend()" title="Send Meshtastic broadcast message">Send</button>
+  <div id="meshy-tx-target-bar">
+    <label for="meshy-tx-target" class="meshy-tx-lbl">To:</label>
+    <select id="meshy-tx-target" onchange="meshySetTarget(this.value)" title="Choose broadcast channel or encrypted direct-message recipient">
+      <option value="">Broadcast (Channel 0)</option>
+    </select>
+    <button id="meshy-nodes-btn" onclick="meshyRefreshNodes()" title="Sync heard nodes and public keys from device (meshy nodes)">↻</button>
   </div>
+  <div id="meshy-tx-bar">
+    <input type="text" id="meshy-tx-input" placeholder="Send broadcast..." maxlength="230" autocomplete="off" onkeydown="if(event.key==='Enter')meshyTxSend()">
+    <button id="meshy-tx-btn" onclick="meshyTxSend()" title="Send broadcast message">Send</button>
+  </div>
+  <div id="meshy-tx-status"></div>
 </div>
 <div id="legend">
   <div class="ltitle" id="leg-title">Altitude</div>
@@ -1063,6 +1091,9 @@ function parse(l){
     deviceVersion='';updFlashVer();
     consoleReady=false;
     meshyConfig={};
+    for(const id in meshyNodes){meshyNodes[id].hasKey=false;meshyNodes[id].mcRouteHops=null}
+    meshyTxTarget='';
+    updateMeshyTargetPicker();
     gainDb=null;gainAuto=true;gainPhase=0;gainErrEma=null;gainPosRate=null;gainRange=null;gainCeiling=false;gainFloor=false;
     gainBandLow=40;gainBandHigh=50;
     updGainBadge();
@@ -1862,31 +1893,227 @@ async function gainBandSend(){
 }
 
 // --- Meshy panel ---
-const meshyNodes={};  // nodeId -> {short:'', long:''}
+const meshyNodes={};  // nodeId (lowercase 8-hex) -> {short:'', long:'', hasKey:false, mcType:'', mcRouteHops:null, lastSeen:0}
 let meshyCount=0;
 const MESHY_MAX=5000;
 const meshyDedup={};  // dedupKey -> {el, receptions:[], count}
 const MESHY_DEDUP_WINDOW=120000; // 2min – same message within this window merges
-let meshyConfig={};   // parsed from MESHY boot log: region, preset, role, freq, node, txPwr, channel
+let meshyConfig={};   // parsed from MESHY boot log: protocol, region, preset, role, freq, node, txPwr, channel, mcNet, mcBw, mcSf
+let meshyTxTarget=''; // '' = broadcast, '!xxxxxxxx' = encrypted DM recipient
+const meshyDmOut={byId:{},byTo:{}}; // outbound DM tracking for ACK/error status updates
+let meshyTxStatusTO=null;
+function utf8ByteLen(s){return new TextEncoder().encode(String(s??'')).length}
+function meshyDisplayName(nodeId){
+  const id=String(nodeId||'').toLowerCase();
+  const n=meshyNodes[id];
+  if(!n)return id?('!'+id):'?';
+  if(n.mcType&&n.long)return n.long;
+  return n.short||n.long||('!'+id);
+}
+function meshyMaxTextBytes(target,cfg){
+  if(cfg&&cfg.protocol==='MeshCore')return 160;
+  return target?220:230;
+}
+function buildMeshySendCmd(target,rawText,cfg){
+  const clean=String(rawText??'').replace(/[\r\n\t]+/g,' ').replace(/[\x00-\x1f\x7f]/g,'').trim();
+  if(!clean)return{error:'Empty message'};
+  const t=String(target||'').trim();
+  const limit=meshyMaxTextBytes(t,cfg);
+  const bytes=utf8ByteLen(clean);
+  if(bytes>limit)return{error:'Too long ('+bytes+'/'+limit+' bytes)'};
+  if(t){
+    if(!/^![0-9a-fA-F]{8}$/.test(t))return{error:'Invalid DM recipient'};
+    const norm=t.toLowerCase();
+    const cmd='meshy dm '+norm+' '+clean;
+    if(utf8ByteLen(cmd)>254)return{error:'Command exceeds console buffer'};
+    return{cmd,isDm:true,target:norm,text:clean,bytes,limit};
+  }
+  const cmd='meshy_tx '+clean;
+  if(utf8ByteLen(cmd)>254)return{error:'Command exceeds console buffer'};
+  return{cmd,isDm:false,target:'',text:clean,bytes,limit};
+}
+function meshyNodeOptionLabel(id,n){
+  const parts=[];
+  if(n.mcType){
+    parts.push(n.long||n.short||('!'+id));
+    parts.push('(!'+id+')');
+    const meta=[n.mcType];
+    if(n.mcRouteHops!=null)meta.push(n.mcRouteHops===0?'direct':n.mcRouteHops+'h');
+    parts.push('['+meta.join(' · ')+']');
+  }else{
+    if(n.short&&n.long&&n.long!==n.short)parts.push(n.short+' — '+n.long);
+    else if(n.short||n.long)parts.push(n.short||n.long);
+    parts.push('(!'+id+')');
+  }
+  return parts.join(' ');
+}
+function meshySetTxStatus(msg,kind){
+  const el=document.getElementById('meshy-tx-status');
+  if(!el)return;
+  if(meshyTxStatusTO){clearTimeout(meshyTxStatusTO);meshyTxStatusTO=null}
+  if(!msg){el.textContent='';el.className='';return}
+  el.textContent=msg;
+  el.className='visible'+(kind?' '+kind:'');
+  if(kind!=='err')meshyTxStatusTO=setTimeout(()=>{el.textContent='';el.className='';meshyTxStatusTO=null},5000);
+}
+function updateMeshyTargetPicker(){
+  const sel=document.getElementById('meshy-tx-target');
+  const inp=document.getElementById('meshy-tx-input');
+  const btn=document.getElementById('meshy-tx-btn');
+  const own=(meshyConfig.node||'').toLowerCase();
+  const isMc=meshyConfig.protocol==='MeshCore';
+  const dmNodes=[],noKeyNodes=[];
+  for(const id in meshyNodes){
+    if(id===own)continue;
+    const n=meshyNodes[id];
+    if(n.hasKey)dmNodes.push([id,n]);
+    else noKeyNodes.push([id,n]);
+  }
+  const byName=(a,b)=>meshyDisplayName(a[0]).localeCompare(meshyDisplayName(b[0]),undefined,{sensitivity:'base'});
+  dmNodes.sort(byName);
+  noKeyNodes.sort(byName);
+  // If current target no longer has a key, fall back to broadcast
+  if(meshyTxTarget){
+    const tid=meshyTxTarget.slice(1).toLowerCase();
+    if(!meshyNodes[tid]||!meshyNodes[tid].hasKey||tid===own)meshyTxTarget='';
+  }
+  if(sel){
+    let html='<option value="">'+(isMc?'Broadcast (Public)':'Broadcast (Channel 0)')+'</option>';
+    if(dmNodes.length){
+      html+='<optgroup label="'+(isMc?'Direct message (contacts)':'Direct message (key known)')+'">';
+      for(const[id,n]of dmNodes){
+        const val='!'+id;
+        html+='<option value="'+val+'"'+(meshyTxTarget===val?' selected':'')+'>'+esc(meshyNodeOptionLabel(id,n))+'</option>';
+      }
+      html+='</optgroup>';
+    }
+    if(noKeyNodes.length){
+      html+='<optgroup label="No public key yet">';
+      for(const[id,n]of noKeyNodes){
+        html+='<option value="!'+id+'" disabled>'+esc(meshyNodeOptionLabel(id,n)+' — no key')+'</option>';
+      }
+      html+='</optgroup>';
+    }
+    sel.innerHTML=html;
+    sel.value=meshyTxTarget;
+    sel.classList.toggle('dm-active',!!meshyTxTarget);
+  }
+  const lim=meshyMaxTextBytes(meshyTxTarget,meshyConfig);
+  if(inp){
+    inp.maxLength=lim;
+    inp.classList.toggle('dm-active',!!meshyTxTarget);
+    if(meshyTxTarget){
+      const tid=meshyTxTarget.slice(1);
+      inp.placeholder='DM '+meshyDisplayName(tid)+' ('+meshyTxTarget+')...';
+    }else{
+      inp.placeholder=isMc?'Send to Public channel...':'Send broadcast...';
+    }
+  }
+  if(btn){
+    btn.classList.toggle('dm-mode',!!meshyTxTarget);
+    btn.textContent=meshyTxTarget?'Send DM':'Send';
+    if(meshyTxTarget){
+      const tid=meshyTxTarget.slice(1);
+      btn.title='Send encrypted direct message to '+meshyDisplayName(tid)+' ('+meshyTxTarget+')';
+    }else{
+      btn.title=isMc?'Send MeshCore public channel message':'Send Meshtastic broadcast message';
+    }
+  }
+}
+function meshySetTarget(val,focusInput){
+  const v=String(val||'').trim().toLowerCase();
+  if(!v){meshyTxTarget='';}
+  else if(/^![0-9a-f]{8}$/.test(v)){
+    const id=v.slice(1);
+    if(meshyNodes[id]&&meshyNodes[id].hasKey&&id!==(meshyConfig.node||'').toLowerCase())meshyTxTarget=v;
+    else meshyTxTarget='';
+  }else{meshyTxTarget='';}
+  updateMeshyTargetPicker();
+  if(focusInput){const inp=document.getElementById('meshy-tx-input');if(inp)inp.focus()}
+}
+function parseMeshyNodesOutput(raw){
+  let total=0,withKey=0;
+  for(const line of String(raw||'').split('\n')){
+    const clean=line.replace(/\x1b\[[0-9;]*m/g,'').trim();
+    const m=/^!([0-9a-fA-F]{8})\s+(\S+)\s+(.*?)\s+RSSI:([-\d.]+)\s+(\d+)s ago(?:\s+(\[key\]))?\s*$/.exec(clean);
+    if(!m)continue;
+    total++;
+    const id=m[1].toLowerCase();
+    const short=m[2]==='???'?'':meshyUnesc(m[2]);
+    const long=meshyUnesc(m[3].trim());
+    const hasKey=Boolean(m[6]);
+    if(hasKey)withKey++;
+    const n=meshyNodes[id]||{};
+    if(short)n.short=short;
+    if(long)n.long=long;
+    if(hasKey)n.hasKey=true;
+    n.lastSeen=Date.now();
+    meshyNodes[id]=n;
+  }
+  updateMeshyTargetPicker();
+  updateMeshyStats();
+  return{total,withKey};
+}
+async function meshyRefreshNodes(){
+  if(!conn){meshySetTxStatus('Connect serial first','err');return}
+  const btn=document.getElementById('meshy-nodes-btn');
+  if(btn)btn.disabled=true;
+  meshySetTxStatus('Syncing nodes...','');
+  try{
+    const raw=await sendCmdResume('meshy nodes',3000);
+    const res=parseMeshyNodesOutput(raw);
+    meshySetTxStatus('Synced '+res.total+' node'+(res.total===1?'':'s')+' ('+res.withKey+' with key)','ok');
+  }catch(e){
+    meshySetTxStatus('Node sync failed: '+e.message,'err');
+  }finally{
+    if(btn)btn.disabled=false;
+  }
+}
 function toggleMeshy(){
   if(csvRows.length&&!hasMeshyCSV){alert('Load a meshy CSV alongside the ADS-B CSV to see Meshtastic messages in replay.');return}
   const p=document.getElementById('meshy-panel');
   p.classList.toggle('visible');
   document.getElementById('meshy-btn').classList.toggle('active');
 }
-function clearMeshy(){document.getElementById('meshy-output').innerHTML='';meshyCount=0;Object.keys(meshyDedup).forEach(k=>delete meshyDedup[k])}
+function clearMeshy(){document.getElementById('meshy-output').innerHTML='';meshyCount=0;Object.keys(meshyDedup).forEach(k=>delete meshyDedup[k]);meshyDmOut.byId={};meshyDmOut.byTo={}}
 async function meshyTxSend(){
   const input=document.getElementById('meshy-tx-input');
-  const text=input.value.trim();
-  if(!text)return;
+  const built=buildMeshySendCmd(meshyTxTarget,input.value,meshyConfig);
+  if(built.error){
+    if(built.error!=='Empty message')meshySetTxStatus(built.error,'err');
+    return;
+  }
   if(!conn){alert('Connect serial first');return}
   const btn=document.getElementById('meshy-tx-btn');
   btn.disabled=true;
+  let clearInput=true;
   try{
-    await sendCmdResume('meshy_tx '+text,3000);
-  }catch(e){addLog('[scope] TX error: '+e.message)}
+    const out=await sendCmdResume(built.cmd,3000);
+    const reply=(out||'').split('\n').map(s=>s.trim()).filter(Boolean).join(' ');
+    if(built.isDm){
+      if(/Direct message to ![0-9a-fA-F]{8} queued/i.test(reply)){
+        meshySetTxStatus('DM queued to '+meshyDisplayName(built.target.slice(1))+' ('+built.target+')','ok');
+      }else if(/No node|No public key|not running|no key pair|Too long|queue is full|More than one node|usage:/i.test(reply)){
+        meshySetTxStatus(reply,'err');
+        clearInput=false;
+      }else{
+        meshySetTxStatus('DM sent to '+built.target,'ok');
+      }
+    }else{
+      if(/not running|queue is full|usage:/i.test(reply)){
+        meshySetTxStatus(reply,'err');
+        clearInput=false;
+      }else{
+        meshySetTxStatus('','');
+      }
+    }
+  }catch(e){
+    addLog('[scope] TX error: '+e.message);
+    meshySetTxStatus('TX error: '+e.message,'err');
+    clearInput=false;
+  }
   btn.disabled=false;
-  input.value='';
+  if(clearInput)input.value='';
   input.focus();
 }
 async function meshyDlWebapp(){
@@ -1980,20 +2207,90 @@ function parseMeshySd(b){
 function handleMeshyTx(b,l){
   // Parse: [TX] !NODEID id:PACKETID "text"
   const m=/^\[TX\]\s+!([0-9a-fA-F]{8})\s+id:([0-9a-fA-F]{8})\s+"(.+)"/.exec(b);
-  if(!m)return;
-  const nodeId=m[1];
-  const pktId=m[2];
-  const text=meshyUnesc(m[3]);
-  const displayName=(meshyNodes[nodeId]?.short)||'You';
-  const dts=parseDeviceTs(l);
-  // Associate our receiver position with our node (backfills older messages too)
-  if(rxP&&rxP.fix)updateNodePosition(nodeId,rxP.lat,rxP.lon,0);
-  addMeshyMsg({from:displayName,node:nodeId,pktId:pktId,rssi:0,snr:0,hop:0,hopStart:0,kind:'text',text:text,_tx:true,_deviceTs:dts});
+  if(m){
+    const nodeId=m[1].toLowerCase();
+    const pktId=m[2].toLowerCase();
+    const text=meshyUnesc(m[3]);
+    const displayName=(meshyNodes[nodeId]?.short)||'You';
+    const dts=parseDeviceTs(l);
+    // Associate our receiver position with our node (backfills older messages too)
+    if(rxP&&rxP.fix)updateNodePosition(nodeId,rxP.lat,rxP.lon,0);
+    addMeshyMsg({from:displayName,node:nodeId,pktId:pktId,rssi:0,snr:0,hop:0,hopStart:0,kind:'text',text:text,_tx:true,_deviceTs:dts});
+    return;
+  }
+  // Parse: [TX:DM] to !NODEID id:PACKETID "text" (encrypted for that node; waiting for its acknowledgement)
+  const dm=/^\[TX:DM\]\s+to\s+!([0-9a-fA-F]{8})\s+id:([0-9a-fA-F]{8})\s+"(.*)"\s+\(encrypted for that node; waiting for its acknowledgement\)$/.exec(b);
+  if(dm){
+    const toId=dm[1].toLowerCase();
+    const pktId=dm[2].toLowerCase();
+    const text=meshyUnesc(dm[3]);
+    const ownId=(meshyConfig.node||'00000000').toLowerCase();
+    const dts=parseDeviceTs(l);
+    if(rxP&&rxP.fix&&meshyConfig.node)updateNodePosition(ownId,rxP.lat,rxP.lon,0);
+    const msg={from:'You',node:ownId,to:toId,pktId:pktId,rssi:0,snr:0,hop:0,hopStart:0,kind:'text',text:text,pki:true,_tx:true,dmStatus:'waiting…',dmState:'wait',_deviceTs:dts};
+    addMeshyMsg(msg);
+    const entry=meshyDedup[meshyDedupKey(msg)];
+    if(entry){meshyDmOut.byId[pktId]=entry;meshyDmOut.byTo[toId]=entry}
+    return;
+  }
+  // Parse: [TX:DM] to !NODEID id:PACKETID repeated, attempt N, direct|by flood (no ACK yet)
+  const rep=/^\[TX:DM\]\s+to\s+!([0-9a-fA-F]{8})\s+id:([0-9a-fA-F]{8})\s+repeated,\s+attempt\s+(\d+),\s+(direct|by flood)\s+\(no ACK yet\)$/.exec(b);
+  if(rep){
+    const toId=rep[1].toLowerCase(),pktId=rep[2].toLowerCase();
+    const entry=meshyDmOut.byId[pktId]||meshyDmOut.byTo[toId];
+    if(entry){
+      entry.msg.dmStatus='retry '+rep[3]+' ('+(rep[4]==='direct'?'direct':'flood')+')';
+      entry.msg.dmState='wait';
+      renderMeshyLine(entry);
+    }
+  }
+}
+function handleMeshyDmStatus(b){
+  let m;
+  // Meshtastic ACK: [DM] id:XXXXXXXX delivered to !XXXXXXXX (acknowledged after N ms)
+  if(m=/^\[DM\]\s+id:([0-9a-fA-F]{8})\s+delivered to\s+!([0-9a-fA-F]{8})\s+\(acknowledged after (\d+) ms\)$/.exec(b)){
+    const pktId=m[1].toLowerCase(),toId=m[2].toLowerCase();
+    const entry=meshyDmOut.byId[pktId]||meshyDmOut.byTo[toId];
+    if(entry){entry.msg.dmStatus='✓ delivered ('+m[3]+' ms)';entry.msg.dmState='ok';renderMeshyLine(entry)}
+    return;
+  }
+  // MeshCore ACK: [DM] delivered to !XXXXXXXX (Name): the ACK of attempt N arrived
+  if(m=/^\[DM\]\s+delivered to\s+!([0-9a-fA-F]{8})\s+\(.*\):\s+the ACK of attempt (\d+) arrived$/.exec(b)){
+    const toId=m[1].toLowerCase();
+    const entry=meshyDmOut.byTo[toId];
+    if(entry){entry.msg.dmStatus='✓ delivered (att '+m[2]+')';entry.msg.dmState='ok';renderMeshyLine(entry)}
+    return;
+  }
+  // Meshtastic NACK: [DM] id:XXXXXXXX to !XXXXXXXX NOT delivered - !XXXXXXXX answered error N: REASON
+  if(m=/^\[DM\]\s+id:([0-9a-fA-F]{8})\s+to\s+!([0-9a-fA-F]{8})\s+NOT delivered\s*-\s*!([0-9a-fA-F]{8})\s+answered error (\d+):\s*(.+)$/.exec(b)){
+    const pktId=m[1].toLowerCase(),toId=m[2].toLowerCase();
+    const entry=meshyDmOut.byId[pktId]||meshyDmOut.byTo[toId];
+    if(entry){entry.msg.dmStatus='✗ '+m[5];entry.msg.dmState='err';renderMeshyLine(entry)}
+    return;
+  }
+  // MeshCore gave up: [DM] to !XXXXXXXX NOT delivered: no ACK after attempt N - given up[; its route is dropped...]
+  if(m=/^\[DM\]\s+to\s+!([0-9a-fA-F]{8})\s+NOT delivered:\s*(.+)$/.exec(b)){
+    const toId=m[1].toLowerCase();
+    const entry=meshyDmOut.byTo[toId];
+    if(entry){entry.msg.dmStatus='✗ no ACK';entry.msg.dmState='err';renderMeshyLine(entry)}
+    if(/route is dropped/.test(m[2])&&meshyNodes[toId]){
+      meshyNodes[toId].mcRouteHops=null;
+      updateMeshyTargetPicker();
+    }
+    return;
+  }
+  // DM not sent: [DM] not sent: ...
+  if(m=/^\[DM\]\s+not sent:\s*(.+)$/.exec(b)){
+    meshySetTxStatus('DM not sent: '+m[1],'err');
+  }
 }
 function handleMeshyConfig(b){
   // Parse: Session initialized: node=!XXXXXXXX region=XX preset=XX role=XX tx=XXdBm hop=N slot=auto/manual +Nch
   const sm=/^Session initialized:\s+node=!(\w+)\s+region=(\w+)\s+preset=(\w+)\s+role=([\w ]+)\s+tx=(\d+)dBm(?:\s+hop=(\d+))?\s+slot=(\w+)\s+\+(\d+)ch/.exec(b);
-  if(sm){meshyConfig={node:sm[1],region:sm[2],preset:sm[3],role:sm[4],txPwr:sm[5],hop:sm[6]||'3',slot:sm[7],extraCh:parseInt(sm[8]),freq:meshyConfig.freq||null};learnNodeName(sm[1],'You','ADS-B Scope');if(rxP&&rxP.fix)updateNodePosition(sm[1],rxP.lat,rxP.lon,0);updateMeshyStats();return}
+  if(sm){meshyConfig={protocol:'Meshtastic',node:sm[1].toLowerCase(),region:sm[2],preset:sm[3],role:sm[4],txPwr:sm[5],hop:sm[6]||'3',slot:sm[7],extraCh:parseInt(sm[8]),freq:meshyConfig.freq||null};learnNodeName(sm[1].toLowerCase(),'You','ADS-B Scope');if(rxP&&rxP.fix)updateNodePosition(sm[1].toLowerCase(),rxP.lat,rxP.lon,0);updateMeshyStats();updateMeshyTargetPicker();return}
+  // Parse: MeshCore node: !XXXXXXXX network=us-ca (910.525 MHz, 62500 Hz, SF7) tx=22dBm, public channel 8b
+  const mc=/^MeshCore node:\s+!([0-9a-fA-F]{8})\s+network=(\S+)\s+\(([\d.]+)\s+MHz,\s+(\d+)\s+Hz,\s+SF(\d+)\)\s+tx=(\d+)dBm/.exec(b);
+  if(mc){meshyConfig={...meshyConfig,protocol:'MeshCore',node:mc[1].toLowerCase(),mcNet:mc[2],freq:mc[3],mcBw:mc[4],mcSf:mc[5],txPwr:mc[6]};learnNodeName(mc[1].toLowerCase(),'You','ADS-B Scope');if(rxP&&rxP.fix)updateNodePosition(mc[1].toLowerCase(),rxP.lat,rxP.lon,0);updateMeshyStats();updateMeshyTargetPicker();return}
   // Parse: Radio configured, listening on 913.125 MHz
   const fm=/^Radio configured.*?([\d.]+)\s+MHz/.exec(b);
   if(fm){meshyConfig.freq=fm[1];updateMeshyStats();return}
@@ -2005,7 +2302,7 @@ function handleMeshyConfig(b){
 function parseMeshyLine(b){
   const m=/^\[(\w+)\]\s+!([0-9a-fA-F]{8})\s+\(([^)]*)\)\s+id:([0-9a-fA-F]{8})\s+RSSI:([\-\d.]+)\s+SNR:([\-\d.]+)\s+hop:(\d+)\/(\d+)(?:\s+ch:(\w+))?/.exec(b);
   if(!m)return null;
-  return{type:m[1],node:m[2],name:m[3]!=='?'?meshyUnesc(m[3]):'',pktId:m[4],rssi:parseFloat(m[5]),snr:parseFloat(m[6]),hop:parseInt(m[7]),hopStart:parseInt(m[8]),pki:m[9]==='PKI'};
+  return{type:m[1],node:m[2].toLowerCase(),name:m[3]!=='?'?meshyUnesc(m[3]):'',pktId:m[4].toLowerCase(),rssi:parseFloat(m[5]),snr:parseFloat(m[6]),hop:parseInt(m[7]),hopStart:parseInt(m[8]),pki:m[9]==='PKI'};
 }
 let meshyPendingText=null;
 let meshyPendingNode=null;
@@ -2038,8 +2335,24 @@ function handleMeshyLine(b,l){
   meshyPendingTelem=null;
   const p=parseMeshyLine(b);
   if(!p)return;
-  if(p.name)learnNodeName(p.node,p.name);
-  const displayName=p.name||(meshyNodes[p.node]?.short)||p.node;
+  const existingNode=meshyNodes[p.node];
+  if(p.name){
+    if(existingNode&&existingNode.mcType){
+      // MeshCore [NODE]/[POS] carries 4-hex short prefix; keep human long name intact
+      if(p.type==='TEXT')learnNodeName(p.node,existingNode.short,p.name);
+      else learnNodeName(p.node,p.name,existingNode.long);
+    }else{
+      learnNodeName(p.node,p.name);
+    }
+  }else if(!existingNode){
+    meshyNodes[p.node]={short:'',long:'',lastSeen:Date.now()};
+    updateMeshyTargetPicker();
+  }
+  if(p.pki){
+    const n=meshyNodes[p.node]||{};
+    if(!n.hasKey){n.hasKey=true;meshyNodes[p.node]=n;updateMeshyTargetPicker()}
+  }
+  const displayName=(existingNode&&existingNode.mcType&&existingNode.long)?existingNode.long:(p.name||(meshyNodes[p.node]?.short)||p.node);
   const dts=parseDeviceTs(l);
   const base={from:displayName,node:p.node,pktId:p.pktId,rssi:p.rssi,snr:p.snr,hop:p.hop,hopStart:p.hopStart,pki:p.pki,_deviceTs:dts};
   if(p.type==='TEXT'){meshyPendingText={...base,kind:'text',text:''};return;}
@@ -2048,21 +2361,54 @@ function handleMeshyLine(b,l){
   if(p.type==='TELEM'){meshyPendingTelem={...base,kind:'telem',bat:0,volt:0,chUtil:0,airTx:0};return;}
 }
 function handleMeshyNodeInfo(b){
-  const m=/^Node\s+!([0-9a-fA-F]{8}):\s+(.+?)\s+\((\w+)\)/.exec(b);
-  if(m)learnNodeName(m[1],m[3],meshyUnesc(m[2]));
+  const m=/^Node\s+!([0-9a-fA-F]{8}):\s+(.*?)\s+\(([^)\[\]]+)\)(?:\s+\[(PKI|MeshCore(?:\s+[^\]]+)?)\])?\s*$/.exec(b);
+  if(m){
+    const id=m[1].toLowerCase(),longName=meshyUnesc(m[2]),shortName=meshyUnesc(m[3]),tag=m[4]||'';
+    const opts={};
+    if(tag==='PKI')opts.hasKey=true;
+    else if(tag.startsWith('MeshCore')){
+      opts.hasKey=true;
+      opts.mcType=tag.slice(8).trim()||'node';
+    }
+    learnNodeName(id,shortName,longName,opts);
+    return;
+  }
+  const rt=/^MeshCore route to\s+!([0-9a-fA-F]{8})\s+\((.+)\):\s+(\d+)\s+hops$/.exec(b);
+  if(rt){
+    const id=rt[1].toLowerCase();
+    const n=meshyNodes[id]||{};
+    n.mcRouteHops=parseInt(rt[3],10);
+    if(!n.long&&rt[2])n.long=meshyUnesc(rt[2]);
+    n.hasKey=true;
+    n.lastSeen=Date.now();
+    meshyNodes[id]=n;
+    updateMeshyTargetPicker();
+  }
 }
-function learnNodeName(nodeId,short,long){
-  const prev=meshyNodes[nodeId];
-  const n=meshyNodes[nodeId]||{};
-  n.short=short;
+function learnNodeName(nodeId,short,long,opts){
+  const id=String(nodeId||'').toLowerCase();
+  const prev=meshyNodes[id];
+  const prevLabel=prev?(prev.mcType&&prev.long?prev.long:prev.short):undefined;
+  const prevKey=Boolean(prev&&prev.hasKey);
+  const prevMcType=prev&&prev.mcType;
+  const n=meshyNodes[id]||{};
+  if(short)n.short=short;
   if(long)n.long=long;
-  meshyNodes[nodeId]=n;
-  if(prev?.short===short)return;
+  if(opts&&opts.hasKey)n.hasKey=true;
+  if(opts&&opts.mcType)n.mcType=opts.mcType;
+  n.lastSeen=Date.now();
+  meshyNodes[id]=n;
+  const newLabel=(n.mcType&&n.long)?n.long:(n.short||n.long||id);
+  if(!prev||prevLabel!==newLabel||prevKey!==Boolean(n.hasKey)||prevMcType!==n.mcType){
+    updateMeshyTargetPicker();
+  }
+  if(prevLabel===newLabel&&prevKey===Boolean(n.hasKey))return;
   for(const key in meshyDedup){
     const entry=meshyDedup[key];
-    if(entry.msg.node===nodeId){entry.msg.from=short;renderMeshyLine(entry)}
+    if(entry.msg.node===id&&!entry.msg._tx){entry.msg.from=newLabel;renderMeshyLine(entry)}
+    else if(entry.msg.to===id&&entry.msg._tx){renderMeshyLine(entry)}
   }
-  if(n.lat!=null)updateMeshyMapNode(nodeId); // re-render label with new name
+  if(prevLabel!==newLabel&&n.lat!=null)updateMeshyMapNode(id); // re-render label with new name
 }
 function updateNodePosition(nodeId,lat,lon,alt){
   const n=meshyNodes[nodeId]||{};
@@ -2380,13 +2726,18 @@ function renderMeshyLine(entry){
   const ts=entry.firstTs?`<span class="mts">${fmtMeshyTime(entry.firstTs)}</span>`:'';
   let html='';
   const dm=m.pki?'<span class="mk">DM</span>':'';
+  const own=(meshyConfig.node||'').toLowerCase();
+  const canDm=!m._tx&&m.node&&m.node!==own&&meshyNodes[m.node]&&meshyNodes[m.node].hasKey;
+  const dmBtn=canDm?` <span class="mr-dm" data-dm-node="${esc(m.node)}" title="Direct message ${esc(m.from)}">DM</span>`:'';
+  const senderLabel=(m._tx&&m.pki&&m.to)?('You → '+meshyDisplayName(m.to)):m.from;
+  const dmSt=(m._tx&&m.dmStatus)?` <span class="mdm-st${m.dmState==='ok'?' ok':m.dmState==='err'?' err':''}">${esc(m.dmStatus)}</span>`:'';
   switch(m.kind){
-    case'text':html=`${ts}${pin}${dm}<span class="mn">${esc(m.from)}</span> <span class="mt">${esc(m.text)}</span>${cx} <span class="mr">${meta}</span>`;break;
-    case'join':html=`${ts}${pin}<span class="mj">${esc(m.from)} joined</span>${cx} <span class="mr">${meta}</span>`;break;
-    case'pos':html=`${ts}${pin}<span class="mp">${esc(m.from)} position</span>${cx} <span class="mr">${meta}</span>`;break;
+    case'text':html=`${ts}${pin}${dm}<span class="mn">${esc(senderLabel)}</span> <span class="mt">${esc(m.text)}</span>${dmSt}${dmBtn}${cx} <span class="mr">${meta}</span>`;break;
+    case'join':html=`${ts}${pin}<span class="mj">${esc(m.from)} joined</span>${dmBtn}${cx} <span class="mr">${meta}</span>`;break;
+    case'pos':html=`${ts}${pin}<span class="mp">${esc(m.from)} position</span>${dmBtn}${cx} <span class="mr">${meta}</span>`;break;
     case'telem':{
       const tv=m.bat?` ${m.bat}% ${m.volt.toFixed(1)}V ch:${m.chUtil.toFixed(0)}% air:${m.airTx.toFixed(0)}%`:'';
-      html=`${ts}${pin}<span class="mp">${esc(m.from)}${tv}</span>${cx} <span class="mr">${meta}</span>`;break;
+      html=`${ts}${pin}<span class="mp">${esc(m.from)}${tv}</span>${dmBtn}${cx} <span class="mr">${meta}</span>`;break;
     }
   }
   if(c>1){
@@ -2426,6 +2777,12 @@ function addMeshyMsg(m){
   const entry={el:d,msg:m,count:1,receptions:[rx],ts:now,firstTs:devTs,has_pos:m.kind==='pos'||nodeHasPosition(m.node)};
   meshyDedup[key]=entry;
   d.addEventListener('click',(ev)=>{
+    // Quick-DM button on a message row
+    if(ev.target.dataset&&ev.target.dataset.dmNode){
+      meshySetTarget('!'+ev.target.dataset.dmNode,true);
+      ev.stopPropagation();
+      return;
+    }
     // If clicking the count badge (x3, x4...), toggle expand
     if(ev.target.dataset.expand){
       d.classList.toggle('expanded');
@@ -2451,10 +2808,23 @@ function addMeshyMsg(m){
 }
 function updateMeshyStats(){
   const st=document.getElementById('meshy-stats');
-  const nodeCount=Object.keys(meshyNodes).length;
+  const nodeIds=Object.keys(meshyNodes);
+  const nodeCount=nodeIds.length;
+  const own=(meshyConfig.node||'').toLowerCase();
+  let keyCount=0;
+  for(const id of nodeIds){if(id!==own&&meshyNodes[id].hasKey)keyCount++}
   let parts=[];
   const c=meshyConfig;
-  if(c.region||c.preset){
+  if(c.protocol==='MeshCore'){
+    let cfg=['MeshCore'];
+    if(c.mcNet)cfg.push(c.mcNet);
+    if(c.freq)cfg.push(c.freq+' MHz');
+    if(c.mcBw)cfg.push((parseInt(c.mcBw,10)/1000).toFixed(1)+'kHz');
+    if(c.mcSf)cfg.push('SF'+c.mcSf);
+    if(c.txPwr)cfg.push(c.txPwr+'dBm');
+    if(c.stopped)cfg.push('STOPPED');
+    parts.push(cfg.join(' · '));
+  }else if(c.region||c.preset){
     let cfg=[];
     if(c.region)cfg.push(c.region);
     if(c.preset)cfg.push(c.preset);
@@ -2467,8 +2837,8 @@ function updateMeshyStats(){
     if(c.stopped)cfg.push('STOPPED');
     parts.push(cfg.join(' · '));
   }
-  parts.push('Nodes: '+nodeCount+'  Messages: '+meshyCount);
-  st.innerHTML=parts.join('<br>');
+  parts.push('Nodes: '+nodeCount+(keyCount?' ('+keyCount+' DM)':'')+'  Messages: '+meshyCount);
+  st.innerHTML=parts.map(esc).join('<br>');
 }
 // Text for HTML, as element content or inside a quoted attribute. Every
 // string that came from the device, the radio or a file goes through it.
@@ -3254,7 +3624,7 @@ function handleLine(l){
   }
   parse(l);addLog(l);
   const mb=meshyBody(l);
-  if(mb!==null){handleMeshyConfig(mb);handleMeshyTx(mb,l);handleMeshyLine(mb,l);handleMeshyNodeInfo(mb);}
+  if(mb!==null){handleMeshyConfig(mb);handleMeshyTx(mb,l);handleMeshyDmStatus(mb);handleMeshyLine(mb,l);handleMeshyNodeInfo(mb);}
   // Signal file transfer code that log backlog has been flushed
   if(_logReplayResolve&&/buffered lines replayed/.test(l)){
     const r=_logReplayResolve;_logReplayResolve=null;r();
@@ -3634,6 +4004,10 @@ function clearMeshyState(){
   meshyLastClickedEl=null;
   Object.keys(meshyMsgBubbles).forEach(k=>delete meshyMsgBubbles[k]);
   meshyConfig={};
+  meshyTxTarget='';
+  meshyDmOut.byId={};meshyDmOut.byTo={};
+  updateMeshyTargetPicker();
+  meshySetTxStatus('','');
 }
 
 function startReplay(files){
