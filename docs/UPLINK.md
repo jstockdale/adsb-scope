@@ -1399,3 +1399,38 @@ another task's I/O.
 **Checked on the board:** screenshot (saved, 0.9 s with the lock),
 screenshot send (byte-exact), a replay (whole file read), `sdtest` after
 them (clean), and `reboot` ("Filesystem unmounted cleanly").
+
+**With WiFi on (a second unit, whose C6 runs ESP-Hosted 2.12.3).** Same
+firmware, so still no DMA fence:
+
+| WiFi | sdtest | written and read back | retries / failures | SDHOST interrupts |
+|---|---|---|---|---|
+| connected, idle | 120 s | 10.7 MB, every byte the same | 0 / 0 | 83 a second |
+| loaded: 1.4 kB pings every 5 ms (both ways) and 300 UDP datagrams a second in | 120 s | 11.0 MB, every byte the same | 0 / 0 | 3,024 a second |
+| the same load | 600 s planned | no mismatch in the 548 s it ran (sdtest reports the first one at once) | - | - |
+
+So far, with the patch's polling SPI transfers, heavy SDIO traffic has not
+changed a byte on the card nor cost a single retry: no sign of the AXI
+interference the fence was meant to stop, in this configuration.
+
+**Two other ways to cut a write short, both seen here:**
+- **Power.** On its first USB hub this unit lost power (`rst:0x1 POWERON`,
+  and the PC saw its USB serial bridge and the USB Ethernet adapter on the
+  same hub drop) every 10-25 s: about 11 s after boot with WiFi on, when the
+  C6 radio started, and about 28 s after boot with WiFi off, when the
+  RTL-SDR started. It did so under its old firmware too. On a powered hub
+  next to it: no loss in any of the runs above. WiFi transmit bursts are
+  this board's largest current spikes, so "corrupts only with WiFi on" fits
+  a marginal supply as well as it fits bus contention.
+- **An ESP-Hosted assert.** 548 s into the loaded soak the board rebooted
+  (`rst:0xc SW_CPU_RESET`): `assert failed: sdio_rx_get_buffer
+  sdio_drv.c:896 (*buf)`. In streaming receive mode ESP-Hosted grows one
+  buffer to hold whatever the C6 has queued, from internal DMA-capable RAM,
+  and asserts when that allocation fails instead of dropping the data. A
+  heavy enough inbound stream (here a UDP flood; possibly a large download)
+  reboots the device, whatever it is writing at the time.
+
+Next: what an inbound stream needs to trigger the assert, and whether the
+receive mode without streaming (or a capped read) avoids it; a long soak
+with WiFi load but without the flood; and whether the corruption reports
+came from units on marginal power.
