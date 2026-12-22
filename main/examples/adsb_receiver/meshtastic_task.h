@@ -159,6 +159,7 @@ typedef enum {
     MESHY_DM_QUEUE_FULL,
 } meshy_dm_result_t;
 #define MESHY_DM_MAX_TEXT 220
+#define MESHY_MC_MAX_TEXT 160   // a MeshCore message (mcnode::kTextMax)
 meshy_dm_result_t meshy_send_dm(uint32_t dest_node, const char *text);
 
 /**
@@ -191,6 +192,9 @@ meshy_stats_t meshy_get_stats(void);
  * Returns number of nodes written.
  */
 int meshy_format_nodes(char *buf, int bufsize);
+// MeshCore contacts, one a line (see meshtastic_task.cpp); returns how many,
+// -1 when MeshCore mode is off, -2 if there was no memory for it. *with_route: how many have a direct route.
+int meshy_format_contacts(char *buf, int bufsize, int *with_route);
 
 /**
  * Format recent messages into text buffer for display.
