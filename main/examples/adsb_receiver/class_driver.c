@@ -163,6 +163,7 @@ static volatile uint32_t s_log_lines_total = 0, s_log_bytes_total = 0, s_log_dro
 static uint32_t s_win_log_lines0 = 0, s_win_log_bytes0 = 0, s_win_log_dropped0 = 0;
 static volatile uint32_t s_log_lines_s = 0, s_log_bytes_s = 0, s_log_dropped_win = 0;
 static volatile uint32_t s_sd_rows_dropped;   // defined with the SD log below; read by adsb_get_stats()
+static QueueHandle_t     s_acdb_q;           // aircraft DB lookups, to adsb_acdb_task
 
 static void adsb_logq_push(const char *line, int len);
 static bool adsb_logq_has_room(uint32_t len);
@@ -2105,8 +2106,45 @@ static void sd_request(uint32_t req, bool wait) {
     xSemaphoreGive(s_sd_req_lock);
 }
 
-// The ring, the channel and the writer task: once, kept.
+// ---- Aircraft database lookups, off the decoder ----
+// The decoder queues each new aircraft's address (never waiting); this task
+// looks it up, waiting for the SD card if it must, and prints the ICAO: line
+// the web app and the log tools read. It prints with serial_console_print,
+// not through the log queue, which has one producer (the decoder). Priority
+// 1: a lookup is never urgent.
+#define ACDB_Q_LEN      32
+#define ACDB_TASK_STACK (6 * 1024)
+static void adsb_acdb_task(void *arg) {
+    (void)arg;
+    uint32_t icao;
+    for (;;) {
+        if (xQueueReceive(s_acdb_q, &icao, portMAX_DELAY) != pdTRUE) continue;
+        aircraft_db_entry_t db;
+        if (!aircraft_db_lookup(icao, &db)) continue;
+        char _ts[32]; log_format_timestamp(_ts, sizeof(_ts));
+        serial_console_print("%sICAO: %06lX|%s|%s|%s|%s|%s|%s|%c\n",
+            _ts, (unsigned long)icao,
+            db.reg, db.typecode, db.mfr, db.model, db.owner, db.op_icao,
+            db.ac_class ? db.ac_class : '?');
+    }
+}
+
+static void adsb_acdb_start(void) {
+    if (s_acdb_q) return;
+    QueueHandle_t q = xQueueCreate(ACDB_Q_LEN, sizeof(uint32_t));
+    if (!q) { ESP_LOGE(TAG, "aircraft DB: no queue - ICAO: lines are not printed"); return; }
+    if (xTaskCreateWithCaps(adsb_acdb_task, "adsb_acdb", ACDB_TASK_STACK, NULL, 1, NULL, MALLOC_CAP_SPIRAM) != pdPASS) {
+        ESP_LOGE(TAG, "aircraft DB: lookup task create failed - ICAO: lines are not printed");
+        vQueueDelete(q);
+        return;
+    }
+    s_acdb_q = q;
+}
+
+// The ring, the channel and the writer task: once, kept. (And the
+// aircraft database lookup task, which also needs the card.)
 static void adsb_sdlog_start(void) {
+    adsb_acdb_start();
     if (s_sd_writer) return;
     if (!s_sdq) {
         s_sdq = heap_caps_malloc(SDQ_BYTES, MALLOC_CAP_SPIRAM);
@@ -2558,17 +2596,13 @@ void on_msg(mode_s_t *self, struct mode_s_msg *mm)
     // Aircraft database info on the first message for a new ICAO.
     // Separate log line so we don't change the ADS-B data format.
     // Webapp and firmware scope cache this for detail display.
-    // (A lookup that is not in the cache reads the SD card.)
+    // The lookup is done by its own task (adsb_acdb_task): a lookup that is
+    // not in the cache reads the SD card, 65-90 ms each, and up to coh9 it
+    // was done here. At start-up every aircraft in range is new at once: five
+    // to eight lookups in the first second held the decoder for 400-700 ms,
+    // the ring (225 ms) filled, and 30-340 transfers were lost on most boots.
     if (first_msg && aircraft_db_ready()) {
-        aircraft_db_entry_t db;
-        // Never waits (aircraft_db.h): a busy card must not stall the decoder.
-        if (aircraft_db_lookup_nowait(icao, &db)) {
-            char _ts[32]; log_format_timestamp(_ts, sizeof(_ts));
-            adsb_logq_printf("%sICAO: %06lX|%s|%s|%s|%s|%s|%s|%c\n",
-                _ts, (unsigned long)icao,
-                db.reg, db.typecode, db.mfr, db.model, db.owner, db.op_icao,
-                db.ac_class ? db.ac_class : '?');
-        }
+        if (s_acdb_q) (void)xQueueSend(s_acdb_q, &icao, 0);   // never waits; a full queue (32) skips the line
     }
 
     // Range and bearing from the receiver: once, in single precision, for
