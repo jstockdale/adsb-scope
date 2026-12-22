@@ -2695,9 +2695,11 @@ static void sd_clear_dirty_flag_reset(void) {
 //   b) overlapping fopen attempts hammering DMA during error recovery
 //   c) AXI bus contention between GP-SPI DMA (SD card) and SDHOST IDMAC
 //      (ESP-Hosted WiFi SDIO) — see esp-idf issue #18235.
-//      The DMA fence is acquired after the SPI mutex so ALL SD file
-//      operations are automatically protected, including config writes,
-//      OTA, screenshots, etc.
+//      The DMA fence is acquired after the SPI mutex - but see PATCHES.md:
+//      esp_hosted_sdio_dma_lock() has no strong implementation in this
+//      build (the weak no-op in sd_logger.c is what links), so today this is
+//      the mutex alone. Every SD user must take it; screenshots and replay
+//      did not until after coh9.
 extern "C" bool esp_hosted_sdio_dma_lock(uint32_t timeout_ms);
 extern "C" void esp_hosted_sdio_dma_unlock(void);
 
@@ -2720,7 +2722,11 @@ extern "C" void sd_io_give(void) {
 extern "C" void sd_safe_shutdown(void) {
     // Serialize with sd_remount() — prevents race where one task is
     // unmounting while another is trying to remount simultaneously.
-    if (s_sd_mutex) xSemaphoreTake(s_sd_mutex, pdMS_TO_TICKS(5000));
+    // Each lock is given back only if it was taken: a FreeRTOS mutex given by
+    // a task that does not hold it trips an assert (debug) or corrupts the
+    // mutex (up to coh9 both gives here were unconditional).
+    const bool have_sd_mutex = s_sd_mutex && xSemaphoreTake(s_sd_mutex, pdMS_TO_TICKS(5000)) == pdTRUE;
+    if (s_sd_mutex && !have_sd_mutex) ESP_LOGW("SD", "Shutdown: a remount held the SD mutex for 5 s - going on");
 
     // If in MSC mode, stop TinyUSB first to avoid unmounting under active transfers
     if (sd_msc_is_active()) {
@@ -2735,8 +2741,11 @@ extern "C" void sd_safe_shutdown(void) {
 
     // Take I/O mutex AFTER closing log files (which flush internally
     // and take the mutex themselves).  This blocks any straggling flush
-    // attempts from other tasks during the actual unmount.
-    sd_io_take(10000);
+    // attempts from other tasks during the actual unmount. If another task
+    // still holds it after 10 s the card is unmounted anyway (the device is
+    // going down), but the lock is not given back.
+    const bool have_io = sd_io_take(10000);
+    if (!have_io) ESP_LOGW("SD", "Shutdown: SD I/O lock still held after 10 s - unmounting anyway");
 
     if (sd_card_handle) {
         esp_vfs_fat_sdcard_unmount("/sdcard", sd_card_handle);
@@ -2748,9 +2757,9 @@ extern "C" void sd_safe_shutdown(void) {
         printf("[SD] Filesystem unmounted cleanly\n");
     }
 
-    sd_io_give();
+    if (have_io) sd_io_give();
 
-    if (s_sd_mutex) xSemaphoreGive(s_sd_mutex);
+    if (have_sd_mutex) xSemaphoreGive(s_sd_mutex);
 }
 
 extern "C" bool sd_remount(void) {
@@ -2773,8 +2782,13 @@ extern "C" bool sd_remount(void) {
 
     // Hold I/O mutex for the entire mount operation.  Any flush attempt
     // from ADS-B or Meshy will block on sd_io_take() until the card is
-    // fully mounted and verified writable.
-    sd_io_take(10000);
+    // fully mounted and verified writable. Not had within 10 s: another
+    // task is in the middle of I/O, so do not power-cycle the card under it.
+    if (!sd_io_take(10000)) {
+        printf("[SD] Remount: the SD I/O lock stayed busy for 10 s - not remounting now\n");
+        if (s_sd_mutex) xSemaphoreGive(s_sd_mutex);
+        return false;
+    }
 
     // Power cycle via XL9535_SD_EN to reset the card from any previous mode
     // (e.g., native SDMMC) back to a clean state for SPI initialization.
@@ -2924,7 +2938,42 @@ extern "C" esp_err_t wifi_hosted_start_fn(void) {
     if (s_wifi_initialized && s_wifi_paused) { wifi_hosted_resume(); return ESP_OK; }
     return wifi_hosted_init();
 }
-extern "C" bool screenshot_save_fn(void) { return screenshot_to_sd(Screen_Mipi_Dpi_Panel, g_screen_width, g_screen_height); }
+// A screenshot runs in a task of its own with a large stack: the PNG writer
+// calls fwrite (FatFS, the SD driver) from inside the ROM deflate
+// compressor's frames, which overflowed the console's 8 kB stack (a stack
+// protection fault on every `screenshot` up to coh9). The PNG is compressed
+// straight into the file, so the SD lock is held for the whole capture (up
+// to coh9 it was not taken at all).
+#define SS_TASK_STACK (16 * 1024)   // 6.9 kB used, measured
+static SemaphoreHandle_t s_ss_done;
+static volatile bool     s_ss_ok;
+static void screenshot_task(void *arg) {
+    (void)arg;
+    bool ok = false;
+    if (sd_io_take(5000)) {
+        const int64_t t0 = esp_timer_get_time();
+        ok = screenshot_to_sd(Screen_Mipi_Dpi_Panel, g_screen_width, g_screen_height);
+        sd_io_give();
+        printf("  Screenshot held the SD card %lld ms; its task had %u bytes of stack left\n",
+                 (long long)((esp_timer_get_time() - t0) / 1000), (unsigned)uxTaskGetStackHighWaterMark(NULL));
+    } else {
+        ESP_LOGW("SS", "Screenshot: SD card busy");
+    }
+    s_ss_ok = ok;
+    xSemaphoreGive(s_ss_done);
+    vTaskDeleteWithCaps(NULL);
+}
+extern "C" bool screenshot_save_fn(void) {
+    if (!s_ss_done) s_ss_done = xSemaphoreCreateBinary();
+    if (!s_ss_done) return false;
+    s_ss_ok = false;
+    if (xTaskCreateWithCaps(screenshot_task, "screenshot", SS_TASK_STACK, NULL, 2, NULL, MALLOC_CAP_SPIRAM) != pdPASS) {
+        ESP_LOGE("SS", "Screenshot: no memory for its task");
+        return false;
+    }
+    xSemaphoreTake(s_ss_done, portMAX_DELAY);
+    return s_ss_ok;
+}
 extern "C" bool screenshot_send_fn(void) {
     if (!ss_last_filename[0]) return false;
     return screenshot_send_serial(ss_last_filename);

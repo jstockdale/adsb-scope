@@ -3163,13 +3163,17 @@ static void adsb_replay_task(void *arg)
 
     s_replay.ok = true;
     if (!buf) { replay_fail("out of memory"); goto out; }
+    // Every FatFS call under the SD lock (until coh9 none was); the file
+    // stays open between them.
+    if (!sd_io_take(5000)) { replay_fail("the SD card stayed busy"); goto out; }
     f = fopen(s_replay.path, "rb");
-    if (!f) { replay_fail("cannot open the file"); goto out; }
-    if (fseek(f, 0, SEEK_END) == 0) {
+    if (f && fseek(f, 0, SEEK_END) == 0) {
         long sz = ftell(f);
         if (sz > 0) s_replay.file_bytes = (uint64_t)sz;
     }
-    rewind(f);
+    if (f) rewind(f);
+    sd_io_give();
+    if (!f) { replay_fail("cannot open the file"); goto out; }
 
     // Take the ring's input over from the live stream: the USB callback
     // stops storing (it finishes within a millisecond), then the decoder
@@ -3190,7 +3194,9 @@ static void adsb_replay_task(void *arg)
     for (;;) {
         if (s_replay_stop) { replay_fail("stopped"); break; }
         if (s_decode_task_hdl == NULL || s_decode_stop) { replay_fail("the receiver stopped"); break; }
+        if (!sd_io_take(5000)) { replay_fail("the SD card stayed busy"); break; }
         size_t n = fread(buf, 1, ADSB_USB_XFER_BYTES, f);
+        sd_io_give();
         n &= ~(size_t)1;   // whole I/Q pairs
         if (n == 0) break;
         // Never overflow: wait for the decoder. This is what makes the
@@ -3242,7 +3248,12 @@ out:
         adsb_stats_mark();   // the extremes of the last minutes describe the replay, not the receiver
     }
     s_replay.wall_ms = (uint32_t)((esp_timer_get_time() - t_start) / 1000);
-    if (f) fclose(f);
+    if (f) {
+        // Closed even if the lock cannot be had: a read-only close writes nothing.
+        const bool have_io = sd_io_take(5000);
+        fclose(f);
+        if (have_io) sd_io_give();
+    }
     heap_caps_free(buf);
 
     {
