@@ -468,8 +468,8 @@
   <div id="meshy-output"></div>
   <div id="meshy-contacts-view">
     <div id="meshy-contacts-bar">
-      <input type="text" id="meshy-contacts-q" placeholder="Filter name or !id..." autocomplete="off" oninput="meshyContactsQuery=this.value;renderMeshyContacts()">
-      <select id="meshy-contacts-filter" onchange="meshyContactsFilter=this.value;renderMeshyContacts()" title="Filter contacts by type or route">
+      <input type="text" id="meshy-contacts-q" placeholder="Filter name or !id..." autocomplete="off" oninput="meshyContactsQuery=this.value;renderMeshyContacts(true)">
+      <select id="meshy-contacts-filter" onchange="meshyContactsFilter=this.value;renderMeshyContacts(true)" title="Filter contacts by type or route">
         <option value="all">All</option>
         <option value="routed">Routed</option>
         <option value="dm">DM ready</option>
@@ -478,7 +478,7 @@
         <option value="room server">Room</option>
         <option value="sensor">Sensor</option>
       </select>
-      <select id="meshy-contacts-sort" onchange="meshyContactsSort=this.value;renderMeshyContacts()" title="Sort contacts">
+      <select id="meshy-contacts-sort" onchange="meshyContactsSort=this.value;renderMeshyContacts(true)" title="Sort contacts">
         <option value="recent">Recent</option>
         <option value="route">Route</option>
         <option value="name">Name</option>
@@ -1973,6 +1973,7 @@ let meshyTab='msgs';  // 'msgs' | 'contacts'
 let meshyContactsFilter='all';
 let meshyContactsSort='recent';
 let meshyContactsQuery='';
+let meshyContactsRaf=0;
 function setMeshyTab(tab){
   meshyTab=tab==='contacts'?'contacts':'msgs';
   const isC=meshyTab==='contacts';
@@ -1986,7 +1987,7 @@ function setMeshyTab(tab){
   if(ctrl)ctrl.style.display=isC?'none':'';
   if(out)out.style.display=isC?'none':'';
   if(cv)cv.classList.toggle('visible',isC);
-  if(isC)renderMeshyContacts();
+  if(isC)renderMeshyContacts(true);
 }
 function fmtAgeShort(ts,now){
   if(!ts)return '—';
@@ -2049,7 +2050,7 @@ function getMeshyContactsList(opts){
   });
   return rows;
 }
-function renderMeshyContacts(){
+function renderMeshyContacts(immediate){
   const own=(meshyConfig.node||'').toLowerCase();
   let total=0,routed=0,withKey=0,mcCount=0;
   for(const id in meshyNodes){
@@ -2066,6 +2067,13 @@ function renderMeshyContacts(){
     if(tabBtn.textContent!==label)tabBtn.textContent=label;
   }
   if(meshyTab!=='contacts')return;
+  if(!immediate){
+    if(!meshyContactsRaf){
+      meshyContactsRaf=requestAnimationFrame(()=>{meshyContactsRaf=0;renderMeshyContacts(true)});
+    }
+    return;
+  }
+  if(meshyContactsRaf&&typeof cancelAnimationFrame==='function'){cancelAnimationFrame(meshyContactsRaf);meshyContactsRaf=0}
   const sumEl=document.getElementById('meshy-contacts-summary');
   const listEl=document.getElementById('meshy-contacts-list');
   const isMc=meshyConfig.protocol==='MeshCore'||mcCount>0;
@@ -2092,15 +2100,15 @@ function renderMeshyContacts(){
     const showRoute=isMc||n.mcRouteHops!=null||n.mcRouteState==='dropped';
     const meta=[];
     if(n.lastRssi!=null){
-      meta.push('RSSI:'+Math.round(n.lastRssi)+(n.lastSnr!=null?' SNR:'+Number(n.lastSnr).toFixed(1):''));
+      meta.push({text:'RSSI:'+Math.round(n.lastRssi)+(n.lastSnr!=null?' SNR:'+Number(n.lastSnr).toFixed(1):'')});
     }
-    if(n.lastSeen)meta.push(fmtAgeShort(n.lastSeen,now)+' ago');
+    if(n.lastSeen)meta.push({text:fmtAgeShort(n.lastSeen,now)+' ago'});
     if(n.lat!=null&&n.lon!=null){
-      if(rxP&&rxP.fix)meta.push(distNm(rxP.lat,rxP.lon,n.lat,n.lon).toFixed(1)+' nm');
-      else meta.push(n.lat.toFixed(3)+', '+n.lon.toFixed(3));
+      if(rxP&&rxP.fix)meta.push({text:distNm(rxP.lat,rxP.lon,n.lat,n.lon).toFixed(1)+' nm'});
+      else meta.push({text:n.lat.toFixed(3)+', '+n.lon.toFixed(3)});
     }
-    if(n.lastDmNote)meta.push('<span class="mc-note'+(n.lastDmState?' '+n.lastDmState:'')+'">DM '+esc(n.lastDmNote)+'</span>');
-    if(n.lastAckNote)meta.push('<span class="mc-note ok">'+esc(n.lastAckNote)+'</span>');
+    if(n.lastDmNote)meta.push({text:'DM '+n.lastDmNote,cls:'mc-note'+(n.lastDmState?' '+n.lastDmState:'')});
+    if(n.lastAckNote)meta.push({text:n.lastAckNote,cls:'mc-note ok'});
     const isTarget=activeId===id;
     const locBtn=(n.lat!=null&&n.lon!=null)?'<button class="mc-btn" data-mc-loc="'+esc(id)+'" title="Show on map">⌖</button>':'';
     const dmBtn=n.hasKey?'<button class="mc-btn dm'+(isTarget?' active':'')+'" data-mc-dm="'+esc(id)+'" title="Direct message '+esc(name)+'">DM</button>':'';
@@ -2110,7 +2118,7 @@ function renderMeshyContacts(){
       +'<span class="mc-pill'+(pill.cls?' '+pill.cls:'')+'">'+esc(pill.text)+'</span>'
       +(showRoute?'<span class="mc-route '+rt.cls+'">'+esc(rt.label)+'</span>':'')
       +'</div>'
-      +(meta.length?'<div class="mc-meta">'+meta.map(x=>x.startsWith('<span')?x:'<span>'+esc(x)+'</span>').join('')+'</div>':'')
+      +(meta.length?'<div class="mc-meta">'+meta.map(it=>'<span'+(it.cls?' class="'+it.cls+'"':'')+'>'+esc(it.text)+'</span>').join('')+'</div>':'')
       +'</div>'
       +'<div class="mc-acts">'+locBtn+dmBtn+'</div>'
       +'</div>';
@@ -2259,7 +2267,7 @@ function meshySetTarget(val,focusInput){
     else meshyTxTarget='';
   }else{meshyTxTarget='';}
   updateMeshyTargetPicker();
-  renderMeshyContacts();
+  renderMeshyContacts(true);
   if(focusInput){const inp=document.getElementById('meshy-tx-input');if(inp)inp.focus()}
 }
 function parseMeshyContactsOutput(raw){
@@ -2292,7 +2300,7 @@ function parseMeshyContactsOutput(raw){
   }
   updateMeshyTargetPicker();
   updateMeshyStats();
-  renderMeshyContacts();
+  renderMeshyContacts(true);
   return{total,routed};
 }
 function parseMeshyNodesOutput(raw){
@@ -2320,7 +2328,7 @@ function parseMeshyNodesOutput(raw){
   }
   updateMeshyTargetPicker();
   updateMeshyStats();
-  renderMeshyContacts();
+  renderMeshyContacts(true);
   return{total,withKey};
 }
 async function meshyRefreshNodes(){
@@ -4324,7 +4332,7 @@ function clearMeshyState(){
   const cq=document.getElementById('meshy-contacts-q');if(cq)cq.value='';
   const cf=document.getElementById('meshy-contacts-filter');if(cf)cf.value='all';
   updateMeshyTargetPicker();
-  renderMeshyContacts();
+  renderMeshyContacts(true);
   meshySetTxStatus('','');
 }
 
