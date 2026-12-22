@@ -14,6 +14,7 @@
  */
 
 #include "meshtastic_task.h"
+#include "meshy_dm_picker.h"
 #include "sd_logger.h"
 
 #include <stdio.h>
@@ -2370,7 +2371,7 @@ extern "C" int meshy_format_messages(char *buf, int bufsize) {
                                 if (s_nodes[j].node_num == m->to) {
                                     const char *dn = (s_mc_mode && s_nodes[j].long_name[0]) ? s_nodes[j].long_name
                                                    : (s_nodes[j].short_name[0] ? s_nodes[j].short_name : s_nodes[j].long_name);
-                                    if (dn && dn[0]) snprintf(dst_name, sizeof(dst_name), "%.20s", dn);
+                                    if (dn && dn[0]) meshy_dm_copy_sanitized(dst_name, 21, dn);
                                     break;
                                 }
                             }

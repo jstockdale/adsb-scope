@@ -30,20 +30,61 @@ typedef struct {
     char     badge[20];   // compact chip name (e.g. "Alice", "ABCD", "!1a2b")
 } meshy_dm_candidate_t;
 
-static inline void meshy_dm_copy_sanitized(char *dst, size_t dst_sz, const char *src) {
-    if (!dst || dst_sz == 0) return;
+/**
+ * Copy UTF-8 string into dst (max dst_sz - 1 bytes + NUL), stripping ASCII
+ * control characters (turning \n/\r/\t into spaces) and never cutting inside
+ * a multi-byte UTF-8 sequence or emitting truncated/stray UTF-8 bytes.
+ */
+static inline size_t meshy_dm_copy_sanitized(char *dst, size_t dst_sz, const char *src) {
+    if (!dst || dst_sz == 0) return 0;
     size_t o = 0;
     if (src) {
-        for (size_t i = 0; src[i] != '\0' && o + 1 < dst_sz; i++) {
-            unsigned char c = (unsigned char)src[i];
-            if (c < 0x20 || c == 0x7f) {
-                if (c == '\n' || c == '\r' || c == '\t') dst[o++] = ' ';
-            } else {
-                dst[o++] = (char)c;
+        size_t i = 0;
+        while (src[i] != '\0' && o + 1 < dst_sz) {
+            unsigned char b = (unsigned char)src[i];
+            if (b < 0x80) {
+                if (b < 0x20 || b == 0x7f) {
+                    if (b == '\n' || b == '\r' || b == '\t') dst[o++] = ' ';
+                } else {
+                    dst[o++] = (char)b;
+                }
+                i++;
+                continue;
             }
+            size_t seq = 0;
+            if (b >= 0xC2 && b <= 0xDF)      seq = 2;
+            else if (b >= 0xE0 && b <= 0xEF) seq = 3;
+            else if (b >= 0xF0 && b <= 0xF4) seq = 4;
+            else {
+                // Stray continuation byte or invalid UTF-8 lead byte
+                i++;
+                continue;
+            }
+            bool valid = true;
+            for (size_t k = 1; k < seq; k++) {
+                unsigned char cont = (unsigned char)src[i + k];
+                if (cont == '\0' || (cont & 0xC0) != 0x80) {
+                    valid = false;
+                    break;
+                }
+            }
+            if (!valid) {
+                // Skip invalid/truncated lead byte (don't emit broken sequence)
+                i++;
+                continue;
+            }
+            if (o + seq >= dst_sz) {
+                // Multi-byte codepoint does not fit cleanly before NUL; stop here
+                break;
+            }
+            for (size_t k = 0; k < seq; k++) {
+                dst[o++] = src[i + k];
+            }
+            i += seq;
         }
     }
     dst[o] = '\0';
+    return o;
 }
 
 static inline void meshy_dm_format_candidate_names(const meshy_node_t *n, bool mc_mode,
@@ -52,15 +93,13 @@ static inline void meshy_dm_format_candidate_names(const meshy_node_t *n, bool m
     char sn[5], ln[40];
     meshy_dm_copy_sanitized(sn, sizeof(sn), n->short_name);
     meshy_dm_copy_sanitized(ln, sizeof(ln), n->long_name);
-    int lmax = label_sz > 0 ? (int)(label_sz - 1) : 0;
-    int bmax = badge_sz > 0 ? (int)(badge_sz - 1) : 0;
 
     if (mc_mode) {
         // In MeshCore mode, long_name is the contact's human name and short_name is 4-hex prefix.
         const char *primary = ln[0] ? ln : (sn[0] ? sn : NULL);
         if (primary) {
-            if (label && label_sz) snprintf(label, label_sz, "%.*s", lmax, primary);
-            if (badge && badge_sz) snprintf(badge, badge_sz, "%.*s", bmax, primary);
+            meshy_dm_copy_sanitized(label, label_sz, primary);
+            meshy_dm_copy_sanitized(badge, badge_sz, primary);
         } else {
             if (label && label_sz) snprintf(label, label_sz, "!%08lx", (unsigned long)n->node_num);
             if (badge && badge_sz) snprintf(badge, badge_sz, "!%04lx", (unsigned long)(n->node_num >> 16));
@@ -70,14 +109,22 @@ static inline void meshy_dm_format_candidate_names(const meshy_node_t *n, bool m
 
     // Meshtastic mode: prefer short_name + long_name in the picker list, short_name in chip badge.
     if (sn[0] && ln[0] && strcmp(sn, ln) != 0) {
-        if (label && label_sz) snprintf(label, label_sz, "%s - %s", sn, ln);
-        if (badge && badge_sz) snprintf(badge, badge_sz, "%.*s", bmax, sn);
+        if (label && label_sz) {
+            size_t p = meshy_dm_copy_sanitized(label, label_sz, sn);
+            if (p + 3 < label_sz) {
+                memcpy(label + p, " - ", 3);
+                p += 3;
+                label[p] = '\0';
+                meshy_dm_copy_sanitized(label + p, label_sz - p, ln);
+            }
+        }
+        meshy_dm_copy_sanitized(badge, badge_sz, sn);
     } else if (sn[0]) {
-        if (label && label_sz) snprintf(label, label_sz, "%.*s", lmax, sn);
-        if (badge && badge_sz) snprintf(badge, badge_sz, "%.*s", bmax, sn);
+        meshy_dm_copy_sanitized(label, label_sz, sn);
+        meshy_dm_copy_sanitized(badge, badge_sz, sn);
     } else if (ln[0]) {
-        if (label && label_sz) snprintf(label, label_sz, "%.*s", lmax, ln);
-        if (badge && badge_sz) snprintf(badge, badge_sz, "%.*s", bmax, ln);
+        meshy_dm_copy_sanitized(label, label_sz, ln);
+        meshy_dm_copy_sanitized(badge, badge_sz, ln);
     } else {
         if (label && label_sz) snprintf(label, label_sz, "!%08lx", (unsigned long)n->node_num);
         if (badge && badge_sz) snprintf(badge, badge_sz, "!%04lx", (unsigned long)(n->node_num >> 16));
@@ -169,8 +216,10 @@ static inline void meshy_dm_picker_format_btn(uint32_t target_node, const char *
         snprintf(buf, buf_sz, "%s", mc_mode ? "Public" : "All");
         return;
     }
-    if (target_badge && target_badge[0]) {
-        snprintf(buf, buf_sz, "DM: %.10s", target_badge);
+    char chip[11];
+    meshy_dm_copy_sanitized(chip, sizeof(chip), target_badge);
+    if (chip[0]) {
+        snprintf(buf, buf_sz, "DM: %s", chip);
     } else {
         snprintf(buf, buf_sz, "DM: !%04lx", (unsigned long)(target_node >> 16));
     }
