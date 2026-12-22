@@ -1426,10 +1426,13 @@ static uint32_t s_nodeinfo_next_ms = 0;
 // the channel (SX126x CAD, datasheet 13.1.8): busy, it goes back to
 // receiving (the frame on the air is wanted) and tries again 120 to 360 ms
 // later; clear, the frame is sent at once (specification author, Q15).
-// Parameters by spreading factor as Semtech's CAD application note for the
-// SX126x (AN1200.48) recommends for 125 kHz, from memory of its table:
-// 2 symbols up to SF8, 4 above; detection peak 22, 22, 23, 24, 25, 28 for
-// SF7 to SF12; minimum 10. `meshy cad` measures what they detect.
+// Parameters by spreading factor: Semtech AN1200.48 "SX126x CAD Performance
+// Evaluation" (Rev 2.1, November 2019), Table 1 "CAD/PER Best Settings",
+// section 4.1.1.1, for 125 kHz: cadDetMin 10; cadDetPeak 22, 22, 23, 24, 25,
+// 28 and cadSymbolNum 2, 2, 4, 4, 4, 4 for SF7 to SF12. The note measures
+// 125 and 500 kHz only; at 62.5 kHz (us-ca) these are an extrapolation.
+// Measured with `meshy cad` on the board: about 1 % false detections at
+// SF7 / 62.5 kHz on a quiet frequency, 2-3 % on the live network.
 static void radio_cad_params(uint8_t sf, Cpp_Bus_Driver::Sx126x::Cad_Symbol_Num *num, uint8_t *peak) {
     using N = Cpp_Bus_Driver::Sx126x::Cad_Symbol_Num;
     *num = sf <= 8 ? N::ON_2_SYMB : N::ON_4_SYMB;
