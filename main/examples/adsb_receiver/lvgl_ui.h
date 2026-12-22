@@ -322,7 +322,16 @@ namespace Lvgl_Ui
                     lv_obj_t *root;
                     lv_obj_t *stats_label;
                     lv_obj_t *tx_textarea;
-                    lv_obj_t *msg_label;       // fallback if canvas fails
+                    lv_obj_t *kb;
+                    lv_obj_t *preview_bar;
+                    lv_obj_t *preview_label;
+                    lv_obj_t *dm_btn;
+                    lv_obj_t *dm_btn_label;
+                    lv_obj_t *dm_picker_overlay;
+                    uint32_t  dm_target;        // 0 = broadcast, else destination NodeNum
+                    char      dm_target_name[20];
+                    bool      dm_last_mc;       // last observed meshy_mc_active() state
+                    lv_obj_t *msg_label;        // fallback if canvas fails
                     lv_obj_t *msg_canvas;       // emoji-capable message display
                     void     *msg_canvas_buf;
                     int32_t   msg_canvas_w;
@@ -824,6 +833,10 @@ namespace Lvgl_Ui
         void win_adsb_update(const char *stats_text, const char *list_text);
         void init_win_meshy(void);
         void win_meshy_update(const char *stats_text, const char *msg_text);
+        void meshy_update_dm_ui(void);
+        void meshy_open_dm_picker(void);
+        void meshy_close_dm_picker(void);
+        void meshy_select_dm_target(uint32_t node_num, const char *badge_name);
         void init_win_scope(void);
         void init_win_settings(void);
         void win_scope_redraw(void);

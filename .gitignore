@@ -29,6 +29,7 @@ harness/results/work/
 harness/.cache/
 harness/test_meshy
 harness/test_meshcore
+harness/test_dm_picker
 harness/test_pkc
 harness/test_dm
 harness/test_fields
