@@ -4006,8 +4006,9 @@ namespace Lvgl_Ui
         _registry.win.meshy.dm_target = node_num;
         _registry.win.meshy.dm_target_name[0] = '\0';
         if (node_num != 0 && badge_name && badge_name[0]) {
-            snprintf(_registry.win.meshy.dm_target_name, sizeof(_registry.win.meshy.dm_target_name),
-                     "%s", badge_name);
+            meshy_dm_copy_sanitized(_registry.win.meshy.dm_target_name,
+                                    sizeof(_registry.win.meshy.dm_target_name),
+                                    badge_name);
         }
         meshy_update_dm_ui();
         meshy_close_dm_picker();
@@ -4276,7 +4277,7 @@ namespace Lvgl_Ui
                 lv_obj_add_event_cb(row, [](lv_event_t *e) {
                     if (lv_event_get_code(e) != LV_EVENT_CLICKED) return;
                     System *self = static_cast<System *>(lv_event_get_user_data(e));
-                    uint32_t chosen = (uint32_t)(uintptr_t)lv_obj_get_user_data(lv_event_get_target_obj(e));
+                    uint32_t chosen = (uint32_t)(uintptr_t)lv_obj_get_user_data(lv_event_get_current_target_obj(e));
                     haptic_tick();
                     // Resolve compact badge name from a locked node snapshot
                     char badge[20] = "";

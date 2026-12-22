@@ -222,6 +222,128 @@ static void test_find_badge_and_ui_helpers(void) {
     CHECK_STREQ(meshy_dm_picker_result_text(MESHY_DM_QUEUE_FULL, false),   "TX queue full");
 }
 
+static bool is_valid_utf8(const char *s) {
+    const unsigned char *p = (const unsigned char *)s;
+    while (*p) {
+        if (*p < 0x80) {
+            p += 1;
+        } else if (*p >= 0xC2 && *p <= 0xDF) {
+            if ((p[1] & 0xC0) != 0x80) return false;
+            p += 2;
+        } else if (*p >= 0xE0 && *p <= 0xEF) {
+            if ((p[1] & 0xC0) != 0x80 || (p[2] & 0xC0) != 0x80) return false;
+            p += 3;
+        } else if (*p >= 0xF0 && *p <= 0xF4) {
+            if ((p[1] & 0xC0) != 0x80 || (p[2] & 0xC0) != 0x80 || (p[3] & 0xC0) != 0x80) return false;
+            p += 4;
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+
+static void test_utf8_truncation_boundaries(void) {
+    // 4-byte emoji U+1F680 ROCKET: \xF0\x9F\x9A\x80
+    const char *rocket = "\xF0\x9F\x9A\x80";
+
+    // 1) long_name limit (39 bytes): 37 ASCII + 4-byte emoji = 41 bytes -> must cut at 37
+    char raw_ln[48];
+    memset(raw_ln, 'a', 37);
+    memcpy(raw_ln + 37, rocket, 4);
+    raw_ln[41] = '\0';
+    char out_ln[40];
+    meshy_dm_copy_sanitized(out_ln, sizeof(out_ln), raw_ln);
+    CHECK(strlen(out_ln) == 37);
+    CHECK(is_valid_utf8(out_ln));
+
+    // Exact fit at 39 bytes: 35 ASCII + 4-byte emoji = 39 bytes -> keeps emoji
+    memset(raw_ln, 'b', 35);
+    memcpy(raw_ln + 35, rocket, 4);
+    raw_ln[39] = '\0';
+    meshy_dm_copy_sanitized(out_ln, sizeof(out_ln), raw_ln);
+    CHECK(strlen(out_ln) == 39);
+    CHECK(is_valid_utf8(out_ln));
+    CHECK(memcmp(out_ln + 35, rocket, 4) == 0);
+
+    // 2) badge limit (19 bytes): 17 ASCII + 4-byte emoji = 21 bytes -> must cut at 17
+    meshy_node_t mc_node = make_node(0x12340001u, "1234", "", 5000, -70.0f, true);
+    memset(mc_node.long_name, 'c', 17);
+    memcpy(mc_node.long_name + 17, rocket, 4);
+    mc_node.long_name[21] = '\0';
+    meshy_dm_candidate_t cands[2];
+    CHECK(meshy_dm_picker_build(&mc_node, 1, 0, true, cands, 2, NULL) == 1);
+    CHECK(strlen(cands[0].badge) == 17);
+    CHECK(is_valid_utf8(cands[0].badge));
+    // Full label (47-byte limit) still keeps the emoji
+    CHECK(strlen(cands[0].label) == 21);
+    CHECK(is_valid_utf8(cands[0].label));
+
+    // Exact fit at badge 19 bytes: 15 ASCII + 4-byte emoji = 19 bytes -> keeps emoji
+    memset(mc_node.long_name, 'd', 15);
+    memcpy(mc_node.long_name + 15, rocket, 4);
+    mc_node.long_name[19] = '\0';
+    CHECK(meshy_dm_picker_build(&mc_node, 1, 0, true, cands, 2, NULL) == 1);
+    CHECK(strlen(cands[0].badge) == 19);
+    CHECK(is_valid_utf8(cands[0].badge));
+    CHECK(memcmp(cands[0].badge + 15, rocket, 4) == 0);
+
+    // 3) label limit (47 bytes) with Meshtastic "SHORT - Long":
+    // "ABCD - " (7 bytes) + 38 ASCII + 4-byte emoji (straddles 47; raw long_name fits 39?
+    // use 35 ASCII + 4-byte emoji = 39 in long_name -> 7 + 39 = 46 fits; test straddling
+    // with a 44-byte caller buffer or custom label_sz = 20: "ABCD - " (7) + 10 'e' + rocket (4) = 21 > 19)
+    meshy_node_t mt_node = make_node(0x12340002u, "ABCD", "", 5000, -70.0f, true);
+    memset(mt_node.long_name, 'e', 10);
+    memcpy(mt_node.long_name + 10, rocket, 4);
+    mt_node.long_name[14] = '\0';
+    char small_lbl[20];
+    char small_badge[20];
+    meshy_dm_format_candidate_names(&mt_node, false, small_lbl, sizeof(small_lbl),
+                                    small_badge, sizeof(small_badge));
+    // "ABCD - " (7) + 10 'e' = 17; adding 4-byte rocket would be 21 > 19 -> cut at 17
+    CHECK(strlen(small_lbl) == 17);
+    CHECK(is_valid_utf8(small_lbl));
+    CHECK_STREQ(small_lbl, "ABCD - eeeeeeeeee");
+
+    // And straddling the real 47-byte label limit via a 47-byte buffer with 2-byte/4-byte chars:
+    // "ABCD - " (7) + 38 ASCII = 45 bytes? long_name is max 39 bytes, so 7+39=46 <= 47;
+    // verify meshy_dm_copy_sanitized straddling 47 directly too:
+    char raw_47[52];
+    memset(raw_47, 'f', 45);
+    memcpy(raw_47 + 45, rocket, 4);
+    raw_47[49] = '\0';
+    char out_47[48];
+    meshy_dm_copy_sanitized(out_47, sizeof(out_47), raw_47);
+    CHECK(strlen(out_47) == 45);
+    CHECK(is_valid_utf8(out_47));
+
+    // 4) button pill 10-byte badge cap: 8 ASCII + 4-byte emoji = 12 -> must cut at 8
+    char badge_12[16];
+    memset(badge_12, 'g', 8);
+    memcpy(badge_12 + 8, rocket, 4);
+    badge_12[12] = '\0';
+    char btn[28];
+    meshy_dm_picker_format_btn(0x12340003u, badge_12, true, btn, sizeof(btn));
+    CHECK_STREQ(btn, "DM: gggggggg");
+    CHECK(is_valid_utf8(btn));
+
+    // 5) Pre-truncated / corrupted UTF-8 in source buffer (e.g. packet truncated mid-emoji)
+    char broken[12];
+    memcpy(broken, "Hi\xF0\x9F", 4);
+    broken[4] = '\0';
+    char cleaned[12];
+    meshy_dm_copy_sanitized(cleaned, sizeof(cleaned), broken);
+    CHECK_STREQ(cleaned, "Hi");
+    CHECK(is_valid_utf8(cleaned));
+
+    // 6) 4-byte emoji in short_name[5] (max 4 bytes): single emoji fits cleanly!
+    meshy_node_t emoji_sn = make_node(0x12340004u, rocket, "Rocket Node", 5000, -70.0f, true);
+    CHECK(meshy_dm_picker_build(&emoji_sn, 1, 0, false, cands, 2, NULL) == 1);
+    CHECK_STREQ(cands[0].badge, rocket);
+    CHECK(is_valid_utf8(cands[0].badge));
+    CHECK(is_valid_utf8(cands[0].label));
+}
+
 static void test_empty_and_null_inputs(void) {
     meshy_dm_candidate_t out[4];
     int with_key = 99;
@@ -239,6 +361,7 @@ int main(void) {
     test_meshtastic_formatting_and_sanitization();
     test_meshcore_formatting();
     test_find_badge_and_ui_helpers();
+    test_utf8_truncation_boundaries();
     test_empty_and_null_inputs();
     printf("test_dm_picker: %d checks, 0 failed\n", g_checks);
     return 0;
