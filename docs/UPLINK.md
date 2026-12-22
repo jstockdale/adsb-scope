@@ -1334,3 +1334,68 @@ off. Checked on the board: the two answers without contacts (Meshtastic
 mode; MeshCore mode with none heard in 5 minutes). A listing with contacts
 is not yet seen on the air. Also: in MeshCore mode `meshy dm` refuses more
 than 160 bytes, and now says 160 (it said 220).
+
+### 9.16 The SD card with WiFi on: first findings (after coh9)
+
+FAT corruption has been seen on the card, only with WiFi connected. The
+mutexes added around the SD and WiFi paths made it rarer but did not end
+it. This section records what was found so far; the cause is not yet known.
+
+**No fence in the build.** `sd_io_take()` calls
+`esp_hosted_sdio_dma_lock()`, meant to keep the WiFi link's SDIO DMA off
+the AXI bus while the card is used. The ELF links the weak no-op from
+`sd_logger.c` (`nm`: `W`); nothing in `managed_components/` defines a strong
+one. The strong version was a hand edit in an untracked copy of esp_hosted
+(commit `0c029f1`), so no build from a clean tree has had it. What protects
+the card today is the app's mutex and the ESP-IDF patch's passive part
+(polling SPI transfers, garbled-response classification, retries:
+`PATCHES.md`).
+
+**`sdtest [s]`.** Writes a pseudo-random pattern to `/sdcard/sdtest.bin` in
+4 kB chunks under the SD lock (the logs keep writing in between), reads it
+all back and compares every byte, and prints the patch's counters: sectors,
+retries and failures in the FAT layer, and SDHOST (WiFi link) interrupts.
+WiFi off, 30-60 s: every byte read back the same, 0 retries, 0 failures,
+0 SDHOST interrupts (two runs, 60 s and 30 s; the second with WiFi enabled
+but failed to start, below, so the link was as quiet as with it off).
+
+**WiFi does not start on this unit.** The C6 co-processor answers on SDIO
+("Card init success") but its first packet is text: the host reads a
+length of 0x6572 and an offset of 0x6461, the bytes `r e a d` - the start
+of the `ready` that ESP-AT firmware prints. The C6 still runs AT firmware,
+not the ESP-Hosted `network_adapter` 2.12.3 the build expects
+(`firmware/c6/`, VENDOR.md). Flashing it needs a 3.3 V USB-UART adapter on
+the C6's own UART connector, LilyGo's coprocessor download-mode program on
+the P4 first, and the C6's BOOT and RESET buttons (LilyGo's T-Display-P4
+README). Until then the measurements with WiFi on cannot be made here.
+
+**SD users that took no lock, fixed:**
+- `screenshot`: the PNG is written with the SD lock held (about 0.9 s);
+- `screenshot send`: each 3.6 kB read under the lock, released while the
+  lines go out on the serial port;
+- `adsb replay`: open, every read and close under the lock.
+
+**Shutdown and remount.** `sd_safe_shutdown()` and `sd_remount()` ignored
+whether `sd_io_take(10000)` (and, in shutdown, the SD mutex) succeeded and
+gave the locks back regardless; a FreeRTOS mutex given by a task that does
+not hold it asserts or is corrupted. Now: shutdown gives back only what it
+took (and unmounts anyway if the I/O lock stayed busy 10 s - the device is
+going down); remount gives up rather than power-cycle the card under
+another task's I/O.
+
+**Found on the way:**
+- `screenshot` crashed the console on every use (stack protection fault):
+  the PNG writer calls `fwrite` from inside the ROM deflate compressor, which
+  needs about 6.9 kB of stack (measured) on top of the console's own frames
+  in an 8 kB stack. It now runs in a task of its own (16 kB, PSRAM).
+- `screenshot send` never padded its last base64 group with `=`, so the file
+  decoded one or two zero bytes long. Fixed; the PNG sent now decodes to
+  exactly its size, every chunk CRC good.
+- The patched SD transfers poll. `sdtest` with one tick between 4 kB chunks
+  starved IDLE0 and tripped the task watchdog; it now leaves 10 ms.
+- Seeking is costly: checking 768 kB read 58,863 sectors (about 29 MB),
+  because a FatFS seek without fast-seek walks the cluster chain.
+
+**Checked on the board:** screenshot (saved, 0.9 s with the lock),
+screenshot send (byte-exact), a replay (whole file read), `sdtest` after
+them (clean), and `reboot` ("Filesystem unmounted cleanly").

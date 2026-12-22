@@ -321,15 +321,18 @@ static const char ss_b64_table[] =
 
 static size_t ss_base64_encode(const uint8_t *in, size_t in_len, char *out) {
     size_t pos = 0;
-    for (size_t i = 0; i < in_len; ) {
-        uint32_t a = i < in_len ? in[i++] : 0;
-        uint32_t b = i < in_len ? in[i++] : 0;
-        uint32_t c = i < in_len ? in[i++] : 0;
-        uint32_t triple = (a << 16) | (b << 8) | c;
+    // A last group of 1 or 2 bytes is padded with '='. (Until coh9 the test
+    // for it could never be true - i stops at in_len - so it came out as
+    // 'A's, which decode to one or two zero bytes after the PNG's end.)
+    for (size_t i = 0; i < in_len; i += 3) {
+        const size_t n = in_len - i < 3 ? in_len - i : 3;
+        uint32_t triple = (uint32_t)in[i] << 16;
+        if (n > 1) triple |= (uint32_t)in[i + 1] << 8;
+        if (n > 2) triple |= in[i + 2];
         out[pos++] = ss_b64_table[(triple >> 18) & 0x3F];
         out[pos++] = ss_b64_table[(triple >> 12) & 0x3F];
-        out[pos++] = (i > in_len + 1) ? '=' : ss_b64_table[(triple >> 6) & 0x3F];
-        out[pos++] = (i > in_len)     ? '=' : ss_b64_table[triple & 0x3F];
+        out[pos++] = n > 1 ? ss_b64_table[(triple >> 6) & 0x3F] : '=';
+        out[pos++] = n > 2 ? ss_b64_table[triple & 0x3F] : '=';
     }
     out[pos] = '\0';
     return pos;
@@ -346,9 +349,19 @@ static size_t ss_base64_encode(const uint8_t *in, size_t in_len, char *out) {
  * @param path  Path to the PNG file on SD card
  * @return true on success
  */
+// Every FatFS call goes under the SD lock (main.cpp); the file stays open
+// between them, and the lock is not held while lines go out on the serial
+// port, which is far slower than the card.
+extern "C" bool sd_io_take(uint32_t timeout_ms);
+extern "C" void sd_io_give(void);
 static inline bool screenshot_send_serial(const char *path) {
+    if (!sd_io_take(5000)) {
+        ESP_LOGE(SS_TAG, "SD card busy: %s not sent", path);
+        return false;
+    }
     FILE *f = fopen(path, "rb");
     if (!f) {
+        sd_io_give();
         ESP_LOGE(SS_TAG, "Failed to open %s for serial send", path);
         return false;
     }
@@ -357,6 +370,7 @@ static inline bool screenshot_send_serial(const char *path) {
     fseek(f, 0, SEEK_END);
     long file_size = ftell(f);
     fseek(f, 0, SEEK_SET);
+    sd_io_give();
 
     // Extract just the filename from the path
     const char *fname = strrchr(path, '/');
@@ -364,26 +378,35 @@ static inline bool screenshot_send_serial(const char *path) {
 
     printf("SCREENSHOT_BEGIN %s %ld\n", fname, file_size);
 
-    // Read 57 bytes at a time → 76 base64 chars per line (standard)
-    uint8_t raw[57];
+    // 64 lines at a time from the card, 57 bytes a line → 76 base64 chars
+    // per line (standard).
+    static uint8_t block[57 * 64];
     char b64[80];
     size_t total_sent = 0;
 
     while (total_sent < (size_t)file_size) {
-        size_t to_read = sizeof(raw);
+        size_t to_read = sizeof(block);
         if (total_sent + to_read > (size_t)file_size)
             to_read = file_size - total_sent;
 
-        size_t got = fread(raw, 1, to_read, f);
+        if (!sd_io_take(5000)) break;      // the receiver sees a short file
+        size_t got = fread(block, 1, to_read, f);
+        sd_io_give();
         if (got == 0) break;
 
-        ss_base64_encode(raw, got, b64);
-        printf("%s\n", b64);
+        for (size_t off = 0; off < got; off += 57) {
+            const size_t n = got - off < 57 ? got - off : 57;
+            ss_base64_encode(block + off, n, b64);
+            printf("%s\n", b64);
+        }
         total_sent += got;
     }
 
     printf("SCREENSHOT_END\n");
+    // Closed even if the lock cannot be had: a read-only close writes nothing.
+    const bool have_io = sd_io_take(5000);
     fclose(f);
+    if (have_io) sd_io_give();
 
     ESP_LOGI(SS_TAG, "Sent %zu bytes as base64 over serial", total_sent);
     return true;
