@@ -29,7 +29,7 @@ const els = {};
 const el = id => (els[id] = els[id] || { id, innerHTML: '', textContent: '', value: '', placeholder: '', title: '', maxLength: 0, disabled: false, className: '', style: {}, dataset: {},
                                           classList: { _s: new Set(), toggle(c, f) { if (f === undefined) { if (this._s.has(c)) this._s.delete(c); else this._s.add(c); } else if (f) this._s.add(c); else this._s.delete(c); }, add(c) { this._s.add(c); }, remove(c) { this._s.delete(c); }, contains(c) { return this._s.has(c); } },
                                           childNodes: [], appendChild() {}, focus() {}, querySelector() { return U; }, querySelectorAll() { return []; }, addEventListener() {}, setAttribute() {} });
-const documentStub = new Proxy({}, { get: (t, k) => k === 'getElementById' ? (id => (['detail-wrap', 'files-list', 'files-status', 'files-path', 'meshy-tx-target', 'meshy-tx-input', 'meshy-tx-btn', 'meshy-tx-status', 'meshy-stats'].includes(id) ? el(id) : U)) : U });
+const documentStub = new Proxy({}, { get: (t, k) => k === 'getElementById' ? (id => (['detail-wrap', 'files-list', 'files-status', 'files-path', 'meshy-tx-target', 'meshy-tx-input', 'meshy-tx-btn', 'meshy-tx-status', 'meshy-stats', 'meshy-tab-msgs', 'meshy-tab-contacts', 'meshy-controls', 'meshy-output', 'meshy-contacts-view', 'meshy-contacts-summary', 'meshy-contacts-list', 'meshy-contacts-q', 'meshy-contacts-filter'].includes(id) ? el(id) : U)) : U });
 const store = new Map();
 const names = ['document', 'window', 'L', 'mqtt', 'THREE', 'Image', 'Audio', 'AudioContext', 'WebSocket', 'Worker', 'ResizeObserver', 'IntersectionObserver',
   'MutationObserver', 'XMLHttpRequest', 'FileReader', 'CustomEvent', 'Event', 'HTMLElement', 'screen', 'history', 'innerWidth', 'innerHeight', 'devicePixelRatio',
@@ -106,6 +106,7 @@ const checks = String.raw`
     'MESHY: [TX:DM] to !12345678 id:deadbeef "fake dm" (encrypted for that node; waiting for its acknowledgement)',
     'MESHY: MeshCore node: !77777777 network=evil (910.525 MHz, 62500 Hz, SF7) tx=22dBm, public channel 8b',
     'MESHY: MeshCore route to !12345678 (Evil): 1 hops',
+    'MESHY: [ACK] for id:deadbeef from !1a2b3c4d: path return queued (40 bytes)',
   ];
   for (const s of attacks) {
     handleLine(E(ts + 'MESHY: [TEXT] !1a2b3c4d (ABCD) id:0000bbbb RSSI:-90 SNR:5.5 hop:3/3 ch:0'));
@@ -217,38 +218,81 @@ const checks = String.raw`
     handleLine(E(ts + 'MESHY: [DM] delivered to !aabbccdd (Alice): the ACK of attempt 2 arrived'));
     ck(dmOut.dmState === 'ok' && fakeEntry.el.innerHTML.includes('✓ delivered (att 2)'), 'MeshCore ACK marks DM delivered');
     handleLine(E(ts + 'MESHY: [DM] to !aabbccdd NOT delivered: no ACK after attempt 7 - given up; its route is dropped, the next message goes by flood'));
-    ck(dmOut.dmState === 'err' && meshyNodes['aabbccdd'].mcRouteHops === null, 'MeshCore give-up marks DM failed and drops cached route');
+    ck(dmOut.dmState === 'err' && meshyNodes['aabbccdd'].mcRouteHops === null && meshyNodes['aabbccdd'].mcRouteState === 'dropped', 'MeshCore give-up marks DM failed and drops cached route');
+  }
+  // --- MeshCore Contacts & Routes view ---
+  {
+    // No DOM work on hidden contacts list while on Messages tab
+    ck(meshyTab === 'msgs' && (!els['meshy-contacts-list'] || els['meshy-contacts-list'].innerHTML === ''), 'contacts list does not render DOM while hidden on Messages tab');
+    // Real [ACK] queued line updates contact's lastAckNote (while spoofed one in attacks did not)
+    ck(!meshyNodes['1a2b3c4d'].lastAckNote, 'spoofed [ACK] inside text did not set lastAckNote');
+    handleLine(E(ts + 'MESHY: [ACK] for id:55667788 from !aabbccdd: path return queued (40 bytes)'));
+    ck(meshyNodes['aabbccdd'].lastAckNote === 'ACK: path return', 'real [ACK] line sets lastAckNote');
+    // parseMeshyContactsOutput parses proposed 'meshy contacts' format (direct, Nh, flood, pos, escaped name)
+    const cres = parseMeshyContactsOutput(
+      '!11112222 [chat] route:direct 10s ago pos:37.80440,-122.27110 <img src=x> Carol\n' +
+      '!33334444 [repeater] route:2h 45s ago - Mount Diablo\n' +
+      '!55556666 [room server] route:flood ?s ago -\n' +
+      '  3 contacts (2 with a direct route).'
+    );
+    ck(cres.total === 3 && cres.routed === 2 && meshyNodes['11112222'].mcRouteHops === 0 && meshyNodes['11112222'].lat === 37.8044 && meshyNodes['33334444'].mcRouteHops === 2 && meshyNodes['55556666'].mcRouteHops === null, 'parseMeshyContactsOutput parses contacts, routes, and positions');
+    // Filtering and sorting
+    const routedOnly = getMeshyContactsList({ filter: 'routed', sort: 'route' }).map(r => r[0]);
+    ck(routedOnly.length === 2 && routedOnly[0] === '11112222' && routedOnly[1] === '33334444', 'routed filter + route sort orders direct (0h) before 2h');
+    const repOnly = getMeshyContactsList({ filter: 'repeater', query: 'diablo' }).map(r => r[0]);
+    ck(repOnly.length === 1 && repOnly[0] === '33334444', 'type filter and text query match MeshCore repeater');
+    // Switch to Contacts tab -> renders summary + escaped contact rows
+    setMeshyTab('contacts');
+    const listHtml = els['meshy-contacts-list'].innerHTML;
+    ck(els['meshy-contacts-view'].classList.contains('visible') && els['meshy-controls'].style.display === 'none', 'setMeshyTab toggles visibility');
+    ck(els['meshy-contacts-summary'].textContent.includes('2 direct routes'), 'contacts summary reports direct route count: ' + els['meshy-contacts-summary'].textContent);
+    ck(listHtml.includes('DIRECT (0h)') && listHtml.includes('ROUTE 2h') && listHtml.includes('FLOOD (dropped)') && listHtml.includes('ACK: path return'), 'contacts view renders route badges and ACK note');
+    ck(listHtml.includes('data-mc-loc="11112222"') && !listHtml.includes('data-mc-loc="33334444"'), 'locate button shown only when contact has position');
+    ck(!listHtml.includes('<img') && listHtml.includes('&lt;img'), 'contact names are HTML-escaped in Contacts view');
+    setMeshyTab('msgs');
   }
   // Device reboot clears keys, routes, and active DM target
   handleLine('ESP-ROM:esp32p4-eco2-20240710');
   ck(meshyTxTarget === '' && !meshyNodes['aabbccdd'].hasKey && !meshyNodes['1a2b3c4d'].hasKey, 'device reboot clears cached keys and resets DM target');
 
-  // End-to-end meshyRefreshNodes + meshyTxSend command dispatch (mocked sendCmdResume)
+  // End-to-end meshyRefreshNodes (MeshCore contacts + fallback to nodes) + meshyTxSend command dispatch
   {
     const sent = [];
     const origSend = sendCmdResume;
     conn = true;
+    let contactsSupported = true;
     sendCmdResume = async (cmd) => {
       sent.push(cmd);
+      if (cmd === 'meshy contacts') return contactsSupported ? '!AABBCCDD [chat] route:1h 5s ago - Alice\n  1 contacts (1 with direct route).' : 'Unknown command: contacts';
       if (cmd === 'meshy nodes') return '!AABBCCDD aabb Alice            RSSI:-80 5s ago [key]\n  1 nodes.';
       if (cmd.startsWith('meshy dm !aabbccdd fail')) return '  No public key for !aabbccdd yet - it arrives with that node\'s NodeInfo';
       if (cmd.startsWith('meshy dm ')) return '  Direct message to !aabbccdd queued';
       return '';
     };
     const p = (async () => {
+      // MeshCore mode: tries meshy contacts first
+      meshyConfig.protocol = 'MeshCore';
       await meshyRefreshNodes();
-      ck(sent[0] === 'meshy nodes' && meshyNodes['aabbccdd'] && meshyNodes['aabbccdd'].hasKey, 'meshyRefreshNodes syncs keys from device');
+      ck(sent[0] === 'meshy contacts' && meshyNodes['aabbccdd'].mcRouteHops === 1, 'MeshCore refresh uses meshy contacts when available');
+      // MeshCore fallback to meshy nodes on older firmware
+      contactsSupported = false;
+      await meshyRefreshNodes();
+      ck(sent[1] === 'meshy contacts' && sent[2] === 'meshy nodes' && meshyNodes['aabbccdd'].hasKey, 'MeshCore refresh falls back to meshy nodes when meshy contacts is unavailable');
+      // Meshtastic mode: goes straight to meshy nodes
+      meshyConfig.protocol = 'Meshtastic';
+      await meshyRefreshNodes();
+      ck(sent[3] === 'meshy nodes', 'Meshtastic refresh queries meshy nodes directly');
       meshySetTarget('!aabbccdd');
       els['meshy-tx-input'].value = 'hello Alice';
       await meshyTxSend();
-      ck(sent[1] === 'meshy dm !aabbccdd hello Alice' && els['meshy-tx-input'].value === '' && els['meshy-tx-status'].className.includes('ok'), 'meshyTxSend sends meshy dm and clears input on queued');
+      ck(sent[4] === 'meshy dm !aabbccdd hello Alice' && els['meshy-tx-input'].value === '' && els['meshy-tx-status'].className.includes('ok'), 'meshyTxSend sends meshy dm and clears input on queued');
       els['meshy-tx-input'].value = 'fail case';
       await meshyTxSend();
-      ck(sent[2] === 'meshy dm !aabbccdd fail case' && els['meshy-tx-input'].value === 'fail case' && els['meshy-tx-status'].className.includes('err'), 'meshyTxSend preserves input on firmware error');
+      ck(sent[5] === 'meshy dm !aabbccdd fail case' && els['meshy-tx-input'].value === 'fail case' && els['meshy-tx-status'].className.includes('err'), 'meshyTxSend preserves input on firmware error');
       meshySetTarget('');
       els['meshy-tx-input'].value = 'public hi';
       await meshyTxSend();
-      ck(sent[3] === 'meshy_tx public hi' && els['meshy-tx-input'].value === '', 'meshyTxSend sends meshy_tx for broadcast');
+      ck(sent[6] === 'meshy_tx public hi' && els['meshy-tx-input'].value === '', 'meshyTxSend sends meshy_tx for broadcast');
       sendCmdResume = origSend;
       conn = false;
     })();

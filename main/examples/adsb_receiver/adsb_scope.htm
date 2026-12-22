@@ -199,10 +199,50 @@
   #meshy-header.dragging{cursor:grabbing}
   #meshy-header button{background:none;border:none;color:var(--text-dim);font-size:14px;cursor:pointer;padding:4px 8px;min-width:32px;min-height:32px;touch-action:manipulation}#meshy-header button:hover{color:var(--text)}
   #meshy-stats{padding:6px 12px;border-bottom:1px solid var(--panel-border);font-size:10px;color:var(--text-dim);flex-shrink:0}
+  #meshy-tabs{display:flex;border-bottom:1px solid var(--panel-border);flex-shrink:0;background:rgba(255,255,255,0.02)}
+  .meshy-tab{flex:1;background:none;border:none;border-bottom:2px solid transparent;color:var(--text-dim);font-family:inherit;font-size:10px;font-weight:600;text-transform:uppercase;letter-spacing:0.4px;padding:5px 8px;cursor:pointer;min-height:28px;touch-action:manipulation}
+  .meshy-tab:hover{color:var(--text)}
+  .meshy-tab.active{color:var(--accent);border-bottom-color:var(--accent);background:rgba(0,229,160,0.05)}
   #meshy-controls{display:flex;gap:10px;align-items:center;padding:4px 12px;border-bottom:1px solid var(--panel-border);flex-shrink:0}
   #meshy-controls label{font-size:10px;color:var(--text-dim);display:flex;align-items:center;gap:4px;cursor:pointer;min-height:28px;touch-action:manipulation}
   #meshy-controls input[type="checkbox"]{accent-color:var(--accent);width:14px;height:14px}
   #meshy-output{flex:1;overflow-y:auto;-webkit-overflow-scrolling:touch;padding:4px 10px;font-size:10px;line-height:1.4;color:var(--text)}
+  #meshy-contacts-view{display:none;flex:1;flex-direction:column;min-height:0;overflow:hidden}
+  #meshy-contacts-view.visible{display:flex}
+  #meshy-contacts-bar{display:flex;gap:5px;align-items:center;padding:5px 10px;border-bottom:1px solid var(--panel-border);flex-shrink:0}
+  #meshy-contacts-q{flex:1;min-width:60px;background:rgba(20,30,40,0.9);border:1px solid var(--panel-border);border-radius:4px;padding:3px 6px;color:var(--text);font-family:inherit;font-size:10px;outline:none;min-height:24px}
+  #meshy-contacts-q:focus{border-color:var(--accent)}
+  #meshy-contacts-filter,#meshy-contacts-sort{background:rgba(20,30,40,0.9);border:1px solid var(--panel-border);border-radius:4px;padding:3px 5px;color:var(--text);font-family:inherit;font-size:10px;outline:none;min-height:24px}
+  #meshy-contacts-filter option,#meshy-contacts-sort option{background:#0d131a;color:var(--text)}
+  #meshy-contacts-summary{padding:4px 10px;font-size:9px;color:var(--text-dim);border-bottom:1px solid rgba(255,255,255,0.05);flex-shrink:0}
+  #meshy-contacts-list{flex:1;overflow-y:auto;-webkit-overflow-scrolling:touch;padding:4px 8px}
+  .mc-empty{padding:18px 10px;text-align:center;color:var(--text-dim);font-size:10px}
+  .mc-row{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 6px;border-bottom:1px solid rgba(255,255,255,0.05);border-radius:4px}
+  .mc-row:hover{background:rgba(0,229,160,0.05)}
+  .mc-row.dm-target{background:rgba(229,192,123,0.1);border-left:2px solid #e5c07b;padding-left:4px}
+  .mc-main{flex:1;min-width:0}
+  .mc-top{display:flex;align-items:center;gap:5px;flex-wrap:wrap;font-size:10px}
+  .mc-name{color:var(--text);font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:170px}
+  .mc-id{color:var(--text-dim);font-size:9px;font-variant-numeric:tabular-nums}
+  .mc-pill{font-size:8px;font-weight:700;text-transform:uppercase;letter-spacing:0.3px;padding:1px 4px;border-radius:3px;border:1px solid rgba(255,255,255,0.12);color:var(--text-dim)}
+  .mc-pill.chat{color:var(--accent);border-color:rgba(0,229,160,0.35);background:rgba(0,229,160,0.08)}
+  .mc-pill.repeater{color:var(--blue);border-color:rgba(77,171,247,0.35);background:rgba(77,171,247,0.08)}
+  .mc-pill.room{color:#c792ea;border-color:rgba(199,146,234,0.35);background:rgba(199,146,234,0.08)}
+  .mc-pill.sensor{color:#e5c07b;border-color:rgba(229,192,123,0.35);background:rgba(229,192,123,0.08)}
+  .mc-pill.pki{color:#e5c07b;border-color:rgba(229,192,123,0.35);background:rgba(229,192,123,0.08)}
+  .mc-route{font-size:8px;font-weight:700;padding:1px 5px;border-radius:3px;letter-spacing:0.2px}
+  .mc-route.direct{color:var(--accent);background:rgba(0,229,160,0.14);border:1px solid rgba(0,229,160,0.4)}
+  .mc-route.hops{color:var(--blue);background:rgba(77,171,247,0.12);border:1px solid rgba(77,171,247,0.35)}
+  .mc-route.flood{color:var(--text-dim);background:rgba(255,255,255,0.04);border:1px solid rgba(255,255,255,0.1)}
+  .mc-route.dropped{color:var(--warning);background:rgba(255,107,107,0.1);border:1px solid rgba(255,107,107,0.35)}
+  .mc-meta{display:flex;gap:8px;flex-wrap:wrap;margin-top:2px;font-size:9px;color:var(--text-dim);font-variant-numeric:tabular-nums}
+  .mc-note.ok{color:var(--accent)}.mc-note.err{color:var(--warning)}.mc-note.wait{color:#e5c07b}
+  .mc-acts{display:flex;gap:4px;flex-shrink:0}
+  .mc-btn{background:transparent;border:1px solid var(--panel-border);border-radius:3px;color:var(--text-dim);font-family:inherit;font-size:9px;font-weight:600;padding:3px 6px;cursor:pointer;min-height:24px;touch-action:manipulation}
+  .mc-btn:hover{border-color:var(--text-dim);color:var(--text)}
+  .mc-btn.dm{color:#e5c07b;border-color:rgba(229,192,123,0.45)}
+  .mc-btn.dm:hover{background:rgba(229,192,123,0.15)}
+  .mc-btn.dm.active{background:#e5c07b;color:#0a0e14;border-color:#e5c07b}
   .meshy-msg{padding:1px 0;cursor:pointer}.meshy-msg:hover{background:rgba(0,229,160,0.05)}
   .meshy-msg.selected{background:rgba(77,171,247,0.12);border-left:2px solid var(--blue);padding-left:4px}
   .meshy-msg .mn{color:var(--blue);font-weight:600}.meshy-msg .mt{color:var(--text)}.meshy-msg .mp{color:var(--text-dim)}.meshy-msg .mj{color:var(--blue);font-style:italic}
@@ -415,6 +455,10 @@
 <div id="meshy-panel">
   <div id="meshy-header"><span>Meshy</span><div style="display:flex;gap:4px"><button onclick="clearMeshy()" title="Clear messages">⌫</button><button onclick="toggleMeshy()" title="Close Meshy panel">✕</button></div></div>
   <div id="meshy-stats">Waiting for data...</div>
+  <div id="meshy-tabs">
+    <button class="meshy-tab active" id="meshy-tab-msgs" onclick="setMeshyTab('msgs')">Messages</button>
+    <button class="meshy-tab" id="meshy-tab-contacts" onclick="setMeshyTab('contacts')">Contacts (0)</button>
+  </div>
   <div id="meshy-controls">
     <label><input type="checkbox" id="mf-text" checked onchange="refilterMeshy()"> Text</label>
     <label><input type="checkbox" id="mf-join" checked onchange="refilterMeshy()"> Joins</label>
@@ -422,6 +466,28 @@
     <label><input type="checkbox" id="mf-telem" checked onchange="refilterMeshy()"> Telemetry</label>
   </div>
   <div id="meshy-output"></div>
+  <div id="meshy-contacts-view">
+    <div id="meshy-contacts-bar">
+      <input type="text" id="meshy-contacts-q" placeholder="Filter name or !id..." autocomplete="off" oninput="meshyContactsQuery=this.value;renderMeshyContacts()">
+      <select id="meshy-contacts-filter" onchange="meshyContactsFilter=this.value;renderMeshyContacts()" title="Filter contacts by type or route">
+        <option value="all">All</option>
+        <option value="routed">Routed</option>
+        <option value="dm">DM ready</option>
+        <option value="chat">Chat</option>
+        <option value="repeater">Repeater</option>
+        <option value="room server">Room</option>
+        <option value="sensor">Sensor</option>
+      </select>
+      <select id="meshy-contacts-sort" onchange="meshyContactsSort=this.value;renderMeshyContacts()" title="Sort contacts">
+        <option value="recent">Recent</option>
+        <option value="route">Route</option>
+        <option value="name">Name</option>
+        <option value="rssi">Signal</option>
+      </select>
+    </div>
+    <div id="meshy-contacts-summary">No contacts heard yet</div>
+    <div id="meshy-contacts-list" onclick="handleMeshyContactsClick(event)"></div>
+  </div>
   <div id="meshy-tx-target-bar">
     <label for="meshy-tx-target" class="meshy-tx-lbl">To:</label>
     <select id="meshy-tx-target" onchange="meshySetTarget(this.value)" title="Choose broadcast channel or encrypted direct-message recipient">
@@ -1091,9 +1157,10 @@ function parse(l){
     deviceVersion='';updFlashVer();
     consoleReady=false;
     meshyConfig={};
-    for(const id in meshyNodes){meshyNodes[id].hasKey=false;meshyNodes[id].mcRouteHops=null}
+    for(const id in meshyNodes){meshyNodes[id].hasKey=false;meshyNodes[id].mcRouteHops=null;meshyNodes[id].mcRouteState='';meshyNodes[id].lastDmNote='';meshyNodes[id].lastDmState='';meshyNodes[id].lastAckNote=''}
     meshyTxTarget='';
     updateMeshyTargetPicker();
+    renderMeshyContacts();
     gainDb=null;gainAuto=true;gainPhase=0;gainErrEma=null;gainPosRate=null;gainRange=null;gainCeiling=false;gainFloor=false;
     gainBandLow=40;gainBandHigh=50;
     updGainBadge();
@@ -1902,6 +1969,169 @@ let meshyConfig={};   // parsed from MESHY boot log: protocol, region, preset, r
 let meshyTxTarget=''; // '' = broadcast, '!xxxxxxxx' = encrypted DM recipient
 const meshyDmOut={byId:{},byTo:{}}; // outbound DM tracking for ACK/error status updates
 let meshyTxStatusTO=null;
+let meshyTab='msgs';  // 'msgs' | 'contacts'
+let meshyContactsFilter='all';
+let meshyContactsSort='recent';
+let meshyContactsQuery='';
+function setMeshyTab(tab){
+  meshyTab=tab==='contacts'?'contacts':'msgs';
+  const isC=meshyTab==='contacts';
+  const tm=document.getElementById('meshy-tab-msgs');
+  const tc=document.getElementById('meshy-tab-contacts');
+  const ctrl=document.getElementById('meshy-controls');
+  const out=document.getElementById('meshy-output');
+  const cv=document.getElementById('meshy-contacts-view');
+  if(tm)tm.classList.toggle('active',!isC);
+  if(tc)tc.classList.toggle('active',isC);
+  if(ctrl)ctrl.style.display=isC?'none':'';
+  if(out)out.style.display=isC?'none':'';
+  if(cv)cv.classList.toggle('visible',isC);
+  if(isC)renderMeshyContacts();
+}
+function fmtAgeShort(ts,now){
+  if(!ts)return '—';
+  const s=Math.max(0,Math.floor(((now||Date.now())-ts)/1000));
+  if(s<5)return 'now';
+  if(s<60)return s+'s';
+  if(s<3600)return Math.floor(s/60)+'m';
+  if(s<86400)return Math.floor(s/3600)+'h';
+  return Math.floor(s/86400)+'d';
+}
+function meshyRouteInfo(n){
+  if(n.mcRouteHops!=null){
+    if(n.mcRouteHops===0)return{label:'DIRECT (0h)',cls:'direct',rank:0,routed:true};
+    return{label:'ROUTE '+n.mcRouteHops+'h',cls:'hops',rank:1+n.mcRouteHops,routed:true};
+  }
+  if(n.mcRouteState==='dropped')return{label:'FLOOD (dropped)',cls:'dropped',rank:100,routed:false};
+  return{label:'FLOOD',cls:'flood',rank:99,routed:false};
+}
+function meshyRolePill(n){
+  if(n.mcType){
+    const t=n.mcType.toLowerCase();
+    const cls=t==='chat'?'chat':t==='repeater'?'repeater':t.startsWith('room')?'room':t==='sensor'?'sensor':'';
+    return{text:n.mcType,cls};
+  }
+  if(n.hasKey)return{text:'PKI',cls:'pki'};
+  return{text:'no key',cls:''};
+}
+function getMeshyContactsList(opts){
+  const own=(meshyConfig.node||'').toLowerCase();
+  const q=String((opts&&opts.query!==undefined?opts.query:meshyContactsQuery)||'').trim().toLowerCase();
+  const filt=(opts&&opts.filter)||meshyContactsFilter||'all';
+  const sort=(opts&&opts.sort)||meshyContactsSort||'recent';
+  const rows=[];
+  for(const id in meshyNodes){
+    if(id===own)continue;
+    const n=meshyNodes[id];
+    const rt=meshyRouteInfo(n);
+    if(filt==='routed'&&!rt.routed)continue;
+    else if(filt==='dm'&&!n.hasKey)continue;
+    else if(filt!=='all'&&filt!=='routed'&&filt!=='dm'&&(n.mcType||'').toLowerCase()!==filt)continue;
+    if(q){
+      const hay=('!'+id+' '+(n.short||'')+' '+(n.long||'')+' '+(n.mcType||'')).toLowerCase();
+      if(!hay.includes(q))continue;
+    }
+    rows.push([id,n,rt]);
+  }
+  rows.sort((a,b)=>{
+    if(sort==='name')return meshyDisplayName(a[0]).localeCompare(meshyDisplayName(b[0]),undefined,{sensitivity:'base'});
+    if(sort==='route'){
+      if(a[2].rank!==b[2].rank)return a[2].rank-b[2].rank;
+      return (b[1].lastSeen||0)-(a[1].lastSeen||0);
+    }
+    if(sort==='rssi'){
+      const ra=a[1].lastRssi!=null?a[1].lastRssi:-999;
+      const rb=b[1].lastRssi!=null?b[1].lastRssi:-999;
+      if(ra!==rb)return rb-ra;
+      return (b[1].lastSeen||0)-(a[1].lastSeen||0);
+    }
+    return (b[1].lastSeen||0)-(a[1].lastSeen||0);
+  });
+  return rows;
+}
+function renderMeshyContacts(){
+  const own=(meshyConfig.node||'').toLowerCase();
+  let total=0,routed=0,withKey=0,mcCount=0;
+  for(const id in meshyNodes){
+    if(id===own)continue;
+    const n=meshyNodes[id];
+    total++;
+    if(n.hasKey)withKey++;
+    if(n.mcType)mcCount++;
+    if(n.mcRouteHops!=null)routed++;
+  }
+  const tabBtn=document.getElementById('meshy-tab-contacts');
+  if(tabBtn){
+    const label='Contacts ('+total+')';
+    if(tabBtn.textContent!==label)tabBtn.textContent=label;
+  }
+  if(meshyTab!=='contacts')return;
+  const sumEl=document.getElementById('meshy-contacts-summary');
+  const listEl=document.getElementById('meshy-contacts-list');
+  const isMc=meshyConfig.protocol==='MeshCore'||mcCount>0;
+  const rows=getMeshyContactsList();
+  if(sumEl){
+    const shown=rows.length!==total?' · showing '+rows.length:'';
+    if(isMc){
+      sumEl.textContent=total+' contact'+(total===1?'':'s')+' · '+routed+' direct route'+(routed===1?'':'s')+' · '+(total-routed)+' flood'+shown;
+    }else{
+      sumEl.textContent=total+' node'+(total===1?'':'s')+' · '+withKey+' PKI key'+(withKey===1?'':'s')+shown;
+    }
+  }
+  if(!listEl)return;
+  if(!rows.length){
+    listEl.innerHTML='<div class="mc-empty">'+(total?'No contacts match the current filter.':'No contacts heard yet. Click ↻ below to sync from device.')+'</div>';
+    return;
+  }
+  const now=Date.now();
+  const activeId=meshyTxTarget?meshyTxTarget.slice(1).toLowerCase():'';
+  let html='';
+  for(const[id,n,rt]of rows){
+    const name=meshyDisplayName(id);
+    const pill=meshyRolePill(n);
+    const showRoute=isMc||n.mcRouteHops!=null||n.mcRouteState==='dropped';
+    const meta=[];
+    if(n.lastRssi!=null){
+      meta.push('RSSI:'+Math.round(n.lastRssi)+(n.lastSnr!=null?' SNR:'+Number(n.lastSnr).toFixed(1):''));
+    }
+    if(n.lastSeen)meta.push(fmtAgeShort(n.lastSeen,now)+' ago');
+    if(n.lat!=null&&n.lon!=null){
+      if(rxP&&rxP.fix)meta.push(distNm(rxP.lat,rxP.lon,n.lat,n.lon).toFixed(1)+' nm');
+      else meta.push(n.lat.toFixed(3)+', '+n.lon.toFixed(3));
+    }
+    if(n.lastDmNote)meta.push('<span class="mc-note'+(n.lastDmState?' '+n.lastDmState:'')+'">DM '+esc(n.lastDmNote)+'</span>');
+    if(n.lastAckNote)meta.push('<span class="mc-note ok">'+esc(n.lastAckNote)+'</span>');
+    const isTarget=activeId===id;
+    const locBtn=(n.lat!=null&&n.lon!=null)?'<button class="mc-btn" data-mc-loc="'+esc(id)+'" title="Show on map">⌖</button>':'';
+    const dmBtn=n.hasKey?'<button class="mc-btn dm'+(isTarget?' active':'')+'" data-mc-dm="'+esc(id)+'" title="Direct message '+esc(name)+'">DM</button>':'';
+    html+='<div class="mc-row'+(isTarget?' dm-target':'')+'" data-mc-id="'+esc(id)+'">'
+      +'<div class="mc-main">'
+      +'<div class="mc-top"><span class="mc-name" title="'+esc(n.long||name)+'">'+esc(name)+'</span><span class="mc-id">!'+esc(id)+'</span>'
+      +'<span class="mc-pill'+(pill.cls?' '+pill.cls:'')+'">'+esc(pill.text)+'</span>'
+      +(showRoute?'<span class="mc-route '+rt.cls+'">'+esc(rt.label)+'</span>':'')
+      +'</div>'
+      +(meta.length?'<div class="mc-meta">'+meta.map(x=>x.startsWith('<span')?x:'<span>'+esc(x)+'</span>').join('')+'</div>':'')
+      +'</div>'
+      +'<div class="mc-acts">'+locBtn+dmBtn+'</div>'
+      +'</div>';
+  }
+  listEl.innerHTML=html;
+}
+function meshyLocateNode(nodeId){
+  const id=String(nodeId||'').toLowerCase();
+  const n=meshyNodes[id];
+  if(!n||n.lat==null||n.lon==null)return;
+  if(!meshyMapVisible)showMeshyPeek(id);
+  else updateMeshyMapNode(id);
+  if(map&&typeof map.setView==='function')map.setView([n.lat,n.lon],Math.max(typeof map.getZoom==='function'?map.getZoom():11,12));
+  if(meshyMarkers[id]&&meshyMarkers[id].mk&&typeof meshyMarkers[id].mk.openPopup==='function')meshyMarkers[id].mk.openPopup();
+}
+function handleMeshyContactsClick(ev){
+  const dmEl=ev.target&&ev.target.closest?ev.target.closest('[data-mc-dm]'):null;
+  if(dmEl){meshySetTarget('!'+dmEl.dataset.mcDm,true);return}
+  const locEl=ev.target&&ev.target.closest?ev.target.closest('[data-mc-loc]'):null;
+  if(locEl){meshyLocateNode(locEl.dataset.mcLoc)}
+}
 function utf8ByteLen(s){return new TextEncoder().encode(String(s??'')).length}
 function meshyDisplayName(nodeId){
   const id=String(nodeId||'').toLowerCase();
@@ -2029,10 +2259,45 @@ function meshySetTarget(val,focusInput){
     else meshyTxTarget='';
   }else{meshyTxTarget='';}
   updateMeshyTargetPicker();
+  renderMeshyContacts();
   if(focusInput){const inp=document.getElementById('meshy-tx-input');if(inp)inp.focus()}
+}
+function parseMeshyContactsOutput(raw){
+  let total=0,routed=0;
+  const now=Date.now();
+  for(const line of String(raw||'').split('\n')){
+    const clean=line.replace(/\x1b\[[0-9;]*m/g,'').trim();
+    const m=/^!([0-9a-fA-F]{8})\s+\[([^\]]+)\]\s+route:(flood|direct|\d+h)\s+(?:(\d+)s ago|\?s ago|-)\s+(?:pos:([-\d.]+),([-\d.]+)|-)(?:\s+(.*))?$/.exec(clean);
+    if(!m)continue;
+    total++;
+    const id=m[1].toLowerCase();
+    const mcType=m[2].trim();
+    const rtok=m[3];
+    const ageSec=m[4]!=null?parseInt(m[4],10):null;
+    const lat=m[5]!=null?parseFloat(m[5]):null;
+    const lon=m[6]!=null?parseFloat(m[6]):null;
+    const name=meshyUnesc((m[7]||'').trim());
+    const n=meshyNodes[id]||{};
+    n.hasKey=true;
+    n.mcType=mcType;
+    if(!n.short)n.short=id.slice(0,4);
+    if(name)n.long=name;
+    if(rtok==='flood'){n.mcRouteHops=null;n.mcRouteState='flood'}
+    else if(rtok==='direct'){n.mcRouteHops=0;n.mcRouteState='direct';routed++}
+    else{n.mcRouteHops=parseInt(rtok,10);n.mcRouteState='direct';routed++}
+    if(ageSec!=null)n.lastSeen=now-ageSec*1000;
+    else if(!n.lastSeen)n.lastSeen=now;
+    meshyNodes[id]=n;
+    if(lat!=null&&lon!=null&&!isNaN(lat)&&!isNaN(lon))updateNodePosition(id,lat,lon,n.alt||0);
+  }
+  updateMeshyTargetPicker();
+  updateMeshyStats();
+  renderMeshyContacts();
+  return{total,routed};
 }
 function parseMeshyNodesOutput(raw){
   let total=0,withKey=0;
+  const now=Date.now();
   for(const line of String(raw||'').split('\n')){
     const clean=line.replace(/\x1b\[[0-9;]*m/g,'').trim();
     const m=/^!([0-9a-fA-F]{8})\s+(\S+)\s+(.*?)\s+RSSI:([-\d.]+)\s+(\d+)s ago(?:\s+(\[key\]))?\s*$/.exec(clean);
@@ -2041,25 +2306,38 @@ function parseMeshyNodesOutput(raw){
     const id=m[1].toLowerCase();
     const short=m[2]==='???'?'':meshyUnesc(m[2]);
     const long=meshyUnesc(m[3].trim());
+    const rssi=parseFloat(m[4]);
+    const ageSec=parseInt(m[5],10);
     const hasKey=Boolean(m[6]);
     if(hasKey)withKey++;
     const n=meshyNodes[id]||{};
     if(short)n.short=short;
     if(long)n.long=long;
     if(hasKey)n.hasKey=true;
-    n.lastSeen=Date.now();
+    if(!isNaN(rssi))n.lastRssi=rssi;
+    n.lastSeen=!isNaN(ageSec)?(now-ageSec*1000):now;
     meshyNodes[id]=n;
   }
   updateMeshyTargetPicker();
   updateMeshyStats();
+  renderMeshyContacts();
   return{total,withKey};
 }
 async function meshyRefreshNodes(){
   if(!conn){meshySetTxStatus('Connect serial first','err');return}
   const btn=document.getElementById('meshy-nodes-btn');
   if(btn)btn.disabled=true;
-  meshySetTxStatus('Syncing nodes...','');
+  const isMc=meshyConfig.protocol==='MeshCore';
+  meshySetTxStatus(isMc?'Syncing contacts...':'Syncing nodes...','');
   try{
+    if(isMc){
+      const rawC=await sendCmdResume('meshy contacts',3000);
+      const resC=parseMeshyContactsOutput(rawC);
+      if(resC.total>0||/No MeshCore contacts|0 contacts/i.test(rawC||'')){
+        meshySetTxStatus('Synced '+resC.total+' contact'+(resC.total===1?'':'s')+' ('+resC.routed+' direct route'+(resC.routed===1?'':'s')+')','ok');
+        return;
+      }
+    }
     const raw=await sendCmdResume('meshy nodes',3000);
     const res=parseMeshyNodesOutput(raw);
     meshySetTxStatus('Synced '+res.total+' node'+(res.total===1?'':'s')+' ('+res.withKey+' with key)','ok');
@@ -2237,11 +2515,18 @@ function handleMeshyTx(b,l){
   const rep=/^\[TX:DM\]\s+to\s+!([0-9a-fA-F]{8})\s+id:([0-9a-fA-F]{8})\s+repeated,\s+attempt\s+(\d+),\s+(direct|by flood)\s+\(no ACK yet\)$/.exec(b);
   if(rep){
     const toId=rep[1].toLowerCase(),pktId=rep[2].toLowerCase();
+    const mode=rep[4]==='direct'?'direct':'flood';
+    const note='retry '+rep[3]+' ('+mode+')';
     const entry=meshyDmOut.byId[pktId]||meshyDmOut.byTo[toId];
     if(entry){
-      entry.msg.dmStatus='retry '+rep[3]+' ('+(rep[4]==='direct'?'direct':'flood')+')';
+      entry.msg.dmStatus=note;
       entry.msg.dmState='wait';
       renderMeshyLine(entry);
+    }
+    if(meshyNodes[toId]){
+      meshyNodes[toId].lastDmNote=note;
+      meshyNodes[toId].lastDmState='wait';
+      renderMeshyContacts();
     }
   }
 }
@@ -2252,6 +2537,7 @@ function handleMeshyDmStatus(b){
     const pktId=m[1].toLowerCase(),toId=m[2].toLowerCase();
     const entry=meshyDmOut.byId[pktId]||meshyDmOut.byTo[toId];
     if(entry){entry.msg.dmStatus='✓ delivered ('+m[3]+' ms)';entry.msg.dmState='ok';renderMeshyLine(entry)}
+    if(meshyNodes[toId]){meshyNodes[toId].lastDmNote='✓ ('+m[3]+' ms)';meshyNodes[toId].lastDmState='ok';renderMeshyContacts()}
     return;
   }
   // MeshCore ACK: [DM] delivered to !XXXXXXXX (Name): the ACK of attempt N arrived
@@ -2259,6 +2545,7 @@ function handleMeshyDmStatus(b){
     const toId=m[1].toLowerCase();
     const entry=meshyDmOut.byTo[toId];
     if(entry){entry.msg.dmStatus='✓ delivered (att '+m[2]+')';entry.msg.dmState='ok';renderMeshyLine(entry)}
+    if(meshyNodes[toId]){meshyNodes[toId].lastDmNote='✓ att '+m[2];meshyNodes[toId].lastDmState='ok';meshyNodes[toId].lastSeen=Date.now();renderMeshyContacts()}
     return;
   }
   // Meshtastic NACK: [DM] id:XXXXXXXX to !XXXXXXXX NOT delivered - !XXXXXXXX answered error N: REASON
@@ -2266,6 +2553,7 @@ function handleMeshyDmStatus(b){
     const pktId=m[1].toLowerCase(),toId=m[2].toLowerCase();
     const entry=meshyDmOut.byId[pktId]||meshyDmOut.byTo[toId];
     if(entry){entry.msg.dmStatus='✗ '+m[5];entry.msg.dmState='err';renderMeshyLine(entry)}
+    if(meshyNodes[toId]){meshyNodes[toId].lastDmNote='✗ '+m[5];meshyNodes[toId].lastDmState='err';renderMeshyContacts()}
     return;
   }
   // MeshCore gave up: [DM] to !XXXXXXXX NOT delivered: no ACK after attempt N - given up[; its route is dropped...]
@@ -2273,10 +2561,26 @@ function handleMeshyDmStatus(b){
     const toId=m[1].toLowerCase();
     const entry=meshyDmOut.byTo[toId];
     if(entry){entry.msg.dmStatus='✗ no ACK';entry.msg.dmState='err';renderMeshyLine(entry)}
-    if(/route is dropped/.test(m[2])&&meshyNodes[toId]){
-      meshyNodes[toId].mcRouteHops=null;
-      updateMeshyTargetPicker();
+    if(meshyNodes[toId]){
+      meshyNodes[toId].lastDmNote='✗ no ACK';
+      meshyNodes[toId].lastDmState='err';
+      if(/route is dropped/.test(m[2])){
+        meshyNodes[toId].mcRouteHops=null;
+        meshyNodes[toId].mcRouteState='dropped';
+        updateMeshyTargetPicker();
+      }
+      renderMeshyContacts();
     }
+    return;
+  }
+  // MeshCore reply queued: [ACK] for id:XXXXXXXX from !XXXXXXXX: path return|direct ACK queued (N bytes)
+  if(m=/^\[ACK\]\s+for id:[0-9a-fA-F]{8}\s+from\s+!([0-9a-fA-F]{8}):\s+(path return|direct ACK)\s+queued/.exec(b)){
+    const fromId=m[1].toLowerCase();
+    const n=meshyNodes[fromId]||{};
+    n.lastAckNote='ACK: '+m[2];
+    n.lastSeen=Date.now();
+    meshyNodes[fromId]=n;
+    renderMeshyContacts();
     return;
   }
   // DM not sent: [DM] not sent: ...
@@ -2352,6 +2656,12 @@ function handleMeshyLine(b,l){
     const n=meshyNodes[p.node]||{};
     if(!n.hasKey){n.hasKey=true;meshyNodes[p.node]=n;updateMeshyTargetPicker()}
   }
+  {
+    const n=meshyNodes[p.node]||{};
+    n.lastRssi=p.rssi;n.lastSnr=p.snr;n.lastHops=p.hopStart;n.lastSeen=Date.now();
+    meshyNodes[p.node]=n;
+    renderMeshyContacts();
+  }
   const displayName=(existingNode&&existingNode.mcType&&existingNode.long)?existingNode.long:(p.name||(meshyNodes[p.node]?.short)||p.node);
   const dts=parseDeviceTs(l);
   const base={from:displayName,node:p.node,pktId:p.pktId,rssi:p.rssi,snr:p.snr,hop:p.hop,hopStart:p.hopStart,pki:p.pki,_deviceTs:dts};
@@ -2378,11 +2688,13 @@ function handleMeshyNodeInfo(b){
     const id=rt[1].toLowerCase();
     const n=meshyNodes[id]||{};
     n.mcRouteHops=parseInt(rt[3],10);
+    n.mcRouteState='direct';
     if(!n.long&&rt[2])n.long=meshyUnesc(rt[2]);
     n.hasKey=true;
     n.lastSeen=Date.now();
     meshyNodes[id]=n;
     updateMeshyTargetPicker();
+    renderMeshyContacts();
   }
 }
 function learnNodeName(nodeId,short,long,opts){
@@ -2402,6 +2714,7 @@ function learnNodeName(nodeId,short,long,opts){
   if(!prev||prevLabel!==newLabel||prevKey!==Boolean(n.hasKey)||prevMcType!==n.mcType){
     updateMeshyTargetPicker();
   }
+  renderMeshyContacts();
   if(prevLabel===newLabel&&prevKey===Boolean(n.hasKey))return;
   for(const key in meshyDedup){
     const entry=meshyDedup[key];
@@ -2416,6 +2729,7 @@ function updateNodePosition(nodeId,lat,lon,alt){
   n.lat=lat;n.lon=lon;n.alt=alt;
   meshyNodes[nodeId]=n;
   updateMeshyMapNode(nodeId);
+  renderMeshyContacts();
   // Backfill has_pos on older messages from this node that didn't have position
   if(!hadPos){
     for(const key in meshyDedup){
@@ -4006,7 +4320,11 @@ function clearMeshyState(){
   meshyConfig={};
   meshyTxTarget='';
   meshyDmOut.byId={};meshyDmOut.byTo={};
+  meshyContactsQuery='';meshyContactsFilter='all';
+  const cq=document.getElementById('meshy-contacts-q');if(cq)cq.value='';
+  const cf=document.getElementById('meshy-contacts-filter');if(cf)cf.value='all';
   updateMeshyTargetPicker();
+  renderMeshyContacts();
   meshySetTxStatus('','');
 }
 
