@@ -302,9 +302,10 @@ bool aircraft_db_lookup(uint32_t icao, aircraft_db_entry_t *out) {
     return acdb_lookup_impl(icao, out, portMAX_DELAY, 200);
 }
 
-// For the decoder task: never waits - not for the lookup lock (the display
-// takes it for every aircraft it draws) nor for the SD lock. False when
-// either is busy; the answer is then simply not known yet.
+// Never waits - not for the lookup lock (the display takes it for every
+// aircraft it draws) nor for the SD lock. False when either is busy; the
+// answer is then simply not known yet. (The decoder used it up to coh9; it
+// now queues its lookups for adsb_acdb_task in class_driver.c.)
 bool aircraft_db_lookup_nowait(uint32_t icao, aircraft_db_entry_t *out) {
     return acdb_lookup_impl(icao, out, 0, 0);
 }
