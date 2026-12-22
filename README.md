@@ -152,6 +152,7 @@ pwd               print working directory
 mkdir <path>      create directory
 rmdir <path>      remove empty directory
 df                show SD card free space
+sdtest [s]        write, read back and compare on the card for s seconds (60), with the FAT layer's retry/failure counters and the WiFi link's interrupts   (after coh9)
 mount             mount SD card
 unmount           safely unmount SD card
 
