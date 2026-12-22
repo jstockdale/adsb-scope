@@ -1,8 +1,8 @@
 # PATCHES.md – local patches and how they work
 
-Two patches.  One is applied to **your ESP-IDF checkout** (required
-before building), one is **already applied** to the vendored
-cpp_bus_driver in this tree (recorded for provenance).
+Three patches.  One is applied to **your ESP-IDF checkout** (required
+before building); two are **already applied** to vendored components in
+this tree, cpp_bus_driver and esp_hosted (recorded for provenance).
 
 ---
 
@@ -141,3 +141,36 @@ reviewable.  Contents:
   report a CAD result.  Re-checked 2026-12-21: the regenerated patch
   applies to a fresh clone at the pin and the result is byte-identical to
   `components/cpp_bus_driver`.
+
+---
+
+## 3. `patches/esp_hosted_adsb_scope.patch`  (ALREADY APPLIED)
+
+Applied to `components/esp_hosted`, the host part of espressif/esp_hosted
+2.12.3 vendored as released in commit `1a0f54a` (VENDOR.md); the patch is
+the difference from that commit.  Do not re-apply.  It is vendored, and the
+patch tracked, because the SD/WiFi DMA fence of 2026-09 was a hand edit in
+untracked `managed_components/` and every clean build since went without
+it.
+
+- **No assert when the SDIO receive stream finds no memory.**  In streaming
+  receive mode (the C6 firmware we ship streams; the host cannot be set to
+  packet mode against it – `transport_drv.c` aborts on that mismatch) the
+  host reads everything the C6 has queued in one go, into one of two
+  buffers grown to fit, from internal DMA-capable RAM.  2.12.3 asserted
+  when that allocation failed.  Measured on the board under an inbound
+  flood: streams of up to 27.6 kB; internal DMA free 132 kB before the
+  flood, 49 kB after (and it stayed there), largest block 31.7 kB – and
+  548 s into a soak `assert failed: sdio_rx_get_buffer sdio_drv.c:896`
+  rebooted the device, whatever it was writing.  Now
+  `sdio_rx_get_buffer()` returns NULL instead, the buffer is left in a
+  consistent state (no stale size after the free), and the reader drains
+  the stream through a static 1.5 kB DMA buffer – whole blocks, the last
+  padded, the same addressing as the normal read – and drops it, as the
+  driver already does when its copy task is busy.  Drops are counted and
+  logged (the first, then every hundredth).  Buffers also grow in 4 kB
+  steps now, for fewer reallocations of that heap.
+  Tested with the drop forced for every stream over 2 kB under a flood:
+  310 streams (1.66 MB) dropped, no parser errors, WiFi stayed connected,
+  pings answered throughout and all 20 after.
+

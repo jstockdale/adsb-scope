@@ -73,6 +73,7 @@
 // limitations under the License.
 
 /** Includes **/
+#include "esp_attr.h"
 #include "string.h"
 #include "sdio_drv.h"
 #include "sdio_reg.h"
@@ -875,6 +876,37 @@ static esp_err_t sdio_push_data_to_queue(uint8_t * buf, uint32_t buf_len)
 }
 #else // H_SDIO_HOST_STREAMING_MODE
 // SDIO streaming mode
+
+/* adsb-scope (PATCHES.md): when there is no memory for a stream, it is read
+ * out of the slave through this buffer, three blocks at a time, and dropped.
+ * Static, so that it exists however fragmented the heap is. Every chunk but
+ * the last is a whole number of blocks, as block-only transfers require; the
+ * last is padded to the block size, as the normal read pads it. */
+#define SDIO_RX_DRAIN_SIZE (3 * ESP_BLOCK_SIZE)
+static DMA_ATTR uint8_t s_rx_drain_buf[SDIO_RX_DRAIN_SIZE] __attribute__((aligned(64)));
+static uint32_t s_rx_nomem_drops, s_rx_nomem_bytes;
+
+static int sdio_rx_drain(uint32_t len)
+{
+	uint32_t data_left = len;
+	int ret = 0;
+	while (data_left) {
+		uint32_t len_to_read = data_left > SDIO_RX_DRAIN_SIZE ? SDIO_RX_DRAIN_SIZE : data_left;
+#if H_SDIO_RX_BLOCK_ONLY_XFER
+		uint32_t block_read_len = ((len_to_read + ESP_BLOCK_SIZE - 1) / ESP_BLOCK_SIZE) * ESP_BLOCK_SIZE;
+#else
+		uint32_t block_read_len = len_to_read;
+#endif
+		ret = g_h.funcs->_h_sdio_read_block(sdio_handle,
+				ESP_SLAVE_CMD53_END_ADDR - data_left,
+				s_rx_drain_buf, block_read_len, ACQUIRE_LOCK);
+		if (ret)
+			break;
+		data_left -= len_to_read;
+	}
+	return ret;
+}
+
 // return a buffer big enough to contain the data
 static uint8_t * sdio_rx_get_buffer(uint32_t len)
 {
@@ -888,13 +920,26 @@ static uint8_t * sdio_rx_get_buffer(uint32_t len)
 	uint8_t ** buf = &double_buf.buffer[index].buf;
 
 	if (len > double_buf.buffer[index].buf_size) {
+		/* adsb-scope: grow in 4 kB steps (fewer reallocations, less
+		 * fragmentation of the internal DMA heap) and, when the allocation
+		 * fails, return NULL instead of asserting: the caller reads the data
+		 * out and drops it (PATCHES.md). Up to coh9 an inbound flood rebooted
+		 * the device here once that heap was too fragmented for one stream. */
+		uint32_t want = (len + 4095) & ~(uint32_t)4095;
 		if (*buf) {
 			// free already allocated memory
 			g_h.funcs->_h_free_align(*buf);
+			*buf = NULL;
+			double_buf.buffer[index].buf_size = 0;
 		}
-		*buf = (uint8_t *)g_h.funcs->_h_malloc_align(len, HOSTED_MEM_ALIGNMENT_64);
-		assert(*buf);
-		double_buf.buffer[index].buf_size = len;
+		*buf = (uint8_t *)g_h.funcs->_h_malloc_align(want, HOSTED_MEM_ALIGNMENT_64);
+		if (!*buf) {
+			*buf = (uint8_t *)g_h.funcs->_h_malloc_align(len, HOSTED_MEM_ALIGNMENT_64);
+			want = len;
+		}
+		if (!*buf)
+			return NULL;
+		double_buf.buffer[index].buf_size = want;
 		ESP_LOGD(TAG, "buf %d size: %ld", index, double_buf.buffer[index].buf_size);
 	}
 	return *buf;
@@ -1159,7 +1204,23 @@ static void sdio_read_task(void const* pvParameters)
 
 		/* Allocate rx buffer */
 		rxbuff = sdio_rx_get_buffer(len_from_slave);
-		assert(rxbuff);
+		if (!rxbuff) {
+			/* adsb-scope: no memory for this stream. Read it out through a
+			 * small static buffer, keeping the slave's byte count in step,
+			 * and drop it - as is done below when the copy task is still
+			 * busy - rather than assert (PATCHES.md). */
+			ret = sdio_rx_drain(len_from_slave);
+			SDIO_DRV_UNLOCK();
+			sdio_rx_byte_count += len_from_slave;
+			sdio_rx_byte_count = sdio_rx_byte_count % ESP_RX_BYTE_MAX;
+			s_rx_nomem_drops++;
+			s_rx_nomem_bytes += len_from_slave;
+			if (s_rx_nomem_drops == 1 || (s_rx_nomem_drops % 100) == 0)
+				ESP_LOGW(TAG, "no memory for a %lu-byte Rx stream: dropped (%lu streams, %lu bytes so far)%s",
+					(unsigned long)len_from_slave, (unsigned long)s_rx_nomem_drops,
+					(unsigned long)s_rx_nomem_bytes, ret ? "; reading it out failed" : "");
+			continue;
+		}
 
 		data_left = len_from_slave;
 		pos = rxbuff;

@@ -1430,7 +1430,18 @@ interference the fence was meant to stop, in this configuration.
   heavy enough inbound stream (here a UDP flood; possibly a large download)
   reboots the device, whatever it is writing at the time.
 
-Next: what an inbound stream needs to trigger the assert, and whether the
-receive mode without streaming (or a capped read) avoids it; a long soak
-with WiFi load but without the flood; and whether the corruption reports
-came from units on marginal power.
+**The assert, fixed (PATCHES.md 3).** The receive mode cannot be changed
+(the host aborts against a streaming C6), so ESP-Hosted is now vendored at
+`components/esp_hosted` and, when there is no memory for a stream, reads it
+out through a small static buffer and drops it instead of asserting. Under
+the flood the internal DMA heap fell from 132 kB free to 49 kB and stayed
+there, its largest block 31.7 kB, while single streams reached 27.6 kB.
+- Forced drop of every stream over 2 kB, under the flood: 310 streams
+  (1.66 MB) dropped, no parser errors, WiFi stayed connected, pings answered.
+- The real build, 900 s of sdtest under the same flood: 75.0 MB written and
+  read back the same, 0 retries, 0 failures, 2.59 million SDHOST interrupts
+  (2,871 a second), 99.3 % of the pings answered, no reboot. (No allocation
+  failed in that run, so it shows the build holds up rather than the drop.)
+
+Still open: whether the corruption reports came from units on marginal
+power; and the corruption itself has not been reproduced here.
