@@ -48,6 +48,7 @@
 #include "freertos/task.h"
 #include "freertos/semphr.h"
 #include "esp_timer.h"
+#include "esp_random.h"
 #include "esp_system.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
@@ -548,6 +549,7 @@ static void cmd_help(void) {
         "  \033[32mmkdir\033[0m <path>      create directory\n"
         "  \033[32mrmdir\033[0m <path>      remove empty directory\n"
         "  \033[32mdf\033[0m                show SD card free space\n"
+        "  \033[32msdtest\033[0m [s]        write, read back and compare on the SD card for s seconds (60); error counters\n"
         "  \033[32mmount\033[0m             mount SD card\n"
         "  \033[32munmount\033[0m           safely unmount SD card\n"
         "\n"
@@ -788,6 +790,118 @@ static void cmd_cp(const char *src, const char *dst) {
     if (sz > 1024*1024) { sz /= 1024*1024; unit = "MB"; }
     else if (sz > 1024) { sz /= 1024; unit = "KB"; }
     printf("  copied %.1f %s → %s\n", sz, unit, rdst);
+}
+
+// ---- sdtest: does what is written to the card read back the same? ----
+// Writes a pseudo-random pattern (xorshift32 from the offset and a seed) to
+// /sdcard/sdtest.bin (256 kB a pass) in 4 kB chunks, each under the SD lock,
+// opening and closing the file for every chunk so that FAT and directory
+// entries are written all the time too; then reads the whole file back and
+// compares every byte. The other SD users (the
+// ADS-B and Meshy logs) keep writing between chunks, as in normal use. Prints
+// the counters of the ESP-IDF patch (PATCHES.md): sectors, retries and
+// failures in the FAT layer, and SDHOST interrupts - the ESP-Hosted SDIO
+// link to the WiFi co-processor, the suspected source of the trouble.
+extern void diskio_sdmmc_get_stats(uint32_t *wr_sectors, uint32_t *rd_sectors,
+                                   uint32_t *wr_retries, uint32_t *rd_retries,
+                                   uint32_t *wr_fails,   uint32_t *rd_fails);
+extern bool diskio_card_needs_reset(void);
+extern void sdmmc_host_get_isr_stats(uint32_t *count, int64_t *last_us);
+
+#define SDTEST_PATH   "/sdcard/sdtest.bin"
+#define SDTEST_CHUNK  4096
+#define SDTEST_FILE   (256 * 1024)
+
+static uint32_t sdtest_word(uint32_t seed, uint32_t word_index) {
+    uint32_t x = seed ^ (word_index * 0x9E3779B9u) ^ 0xA5A5A5A5u;
+    x ^= x << 13; x ^= x >> 17; x ^= x << 5;
+    x ^= x << 13; x ^= x >> 17; x ^= x << 5;
+    return x ? x : 0x1u;
+}
+static void sdtest_fill(uint32_t *buf, uint32_t seed, uint32_t byte_off) {
+    for (int i = 0; i < SDTEST_CHUNK / 4; i++) buf[i] = sdtest_word(seed, byte_off / 4 + (uint32_t)i);
+}
+
+typedef struct { uint32_t ws, rs, wr, rr, wf, rf, isr; } sdtest_ctr_t;
+static sdtest_ctr_t sdtest_ctr(void) {
+    sdtest_ctr_t c = {0};
+    diskio_sdmmc_get_stats(&c.ws, &c.rs, &c.wr, &c.rr, &c.wf, &c.rf);
+    int64_t last = 0;
+    sdmmc_host_get_isr_stats(&c.isr, &last);
+    return c;
+}
+
+static void cmd_sdtest(const char *arg) {
+    int secs = arg && *arg ? atoi(arg) : 60;
+    if (secs < 5) secs = 5;
+    if (secs > 3600) secs = 3600;
+    uint32_t *wbuf = heap_caps_malloc(SDTEST_CHUNK, MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
+    uint32_t *rbuf = heap_caps_malloc(SDTEST_CHUNK, MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
+    if (!wbuf || !rbuf) { printf("  sdtest: no memory\n"); free(wbuf); free(rbuf); return; }
+    const sdtest_ctr_t c0 = sdtest_ctr();
+    const int64_t t0 = esp_timer_get_time(), t_end = t0 + (int64_t)secs * 1000000;
+    uint32_t passes = 0, bytes_w = 0, bytes_r = 0, io_err = 0, bad_chunks = 0, bad_bytes = 0, busy = 0;
+    long first_bad = -1;
+    printf("  sdtest: %d s of write, read back and compare (%d kB a pass)...\n", secs, SDTEST_FILE / 1024);
+    while (esp_timer_get_time() < t_end) {
+        const uint32_t seed = esp_random();
+        // write
+        bool ok = true;
+        for (uint32_t off = 0; off < SDTEST_FILE && ok; off += SDTEST_CHUNK) {
+            sdtest_fill(wbuf, seed, off);
+            if (!sd_io_take(5000)) { busy++; ok = false; break; }
+            FILE *f = fopen(SDTEST_PATH, off == 0 ? "wb" : "r+b");
+            if (f && fseek(f, (long)off, SEEK_SET) == 0 && fwrite(wbuf, 1, SDTEST_CHUNK, f) == SDTEST_CHUNK) bytes_w += SDTEST_CHUNK;
+            else { io_err++; ok = false; }
+            if (f && fclose(f) != 0) { io_err++; ok = false; }
+            sd_io_give();
+            vTaskDelay(pdMS_TO_TICKS(10));   // the SD transfers poll (PATCHES.md): leave the core to others
+        }
+        // read back and compare
+        for (uint32_t off = 0; off < SDTEST_FILE && ok; off += SDTEST_CHUNK) {
+            if (!sd_io_take(5000)) { busy++; break; }
+            FILE *f = fopen(SDTEST_PATH, "rb");
+            size_t got = 0;
+            if (f && fseek(f, (long)off, SEEK_SET) == 0) got = fread(rbuf, 1, SDTEST_CHUNK, f);
+            if (f) fclose(f);
+            sd_io_give();
+            if (got != SDTEST_CHUNK) { io_err++; break; }
+            bytes_r += SDTEST_CHUNK;
+            sdtest_fill(wbuf, seed, off);
+            if (memcmp(wbuf, rbuf, SDTEST_CHUNK) != 0) {
+                bad_chunks++;
+                const uint8_t *a = (const uint8_t *)wbuf, *b = (const uint8_t *)rbuf;
+                for (int i = 0; i < SDTEST_CHUNK; i++) if (a[i] != b[i]) {
+                    if (first_bad < 0) {
+                        first_bad = (long)(off + i);
+                        printf("  sdtest: MISMATCH at byte %ld of pass %lu: wrote %02x, read %02x\n",
+                               first_bad, (unsigned long)passes + 1, a[i], b[i]);
+                    }
+                    bad_bytes++;
+                }
+            }
+            vTaskDelay(pdMS_TO_TICKS(10));
+        }
+        if (!ok) break;
+        passes++;
+    }
+    const sdtest_ctr_t c1 = sdtest_ctr();
+    const double el = (esp_timer_get_time() - t0) / 1e6;
+    printf("  sdtest: %lu passes in %.1f s: %lu kB written, %lu kB read back (%.0f kB/s)\n",
+           (unsigned long)passes, el, (unsigned long)(bytes_w / 1024), (unsigned long)(bytes_r / 1024),
+           el > 0 ? (bytes_w + bytes_r) / 1024.0 / el : 0.0);
+    printf("  sdtest: %s: %lu bad chunks, %lu bad bytes; %lu file errors, %lu times the card stayed busy 5 s\n",
+           bad_chunks || io_err ? "FAILED" : "all read back the same",
+           (unsigned long)bad_chunks, (unsigned long)bad_bytes, (unsigned long)io_err, (unsigned long)busy);
+    printf("  FAT layer meanwhile (all users): %lu sectors written, %lu read; retries %lu write, %lu read; "
+           "failures %lu write, %lu read%s\n",
+           (unsigned long)(c1.ws - c0.ws), (unsigned long)(c1.rs - c0.rs), (unsigned long)(c1.wr - c0.wr),
+           (unsigned long)(c1.rr - c0.rr), (unsigned long)(c1.wf - c0.wf), (unsigned long)(c1.rf - c0.rf),
+           diskio_card_needs_reset() ? "; the card is marked for a power cycle" : "");
+    printf("  SDHOST (WiFi link) interrupts meanwhile: %lu (%.0f/s)\n",
+           (unsigned long)(c1.isr - c0.isr), el > 0 ? (c1.isr - c0.isr) / el : 0.0);
+    if (sd_io_take(5000)) { remove(SDTEST_PATH); sd_io_give(); }
+    free(wbuf); free(rbuf);
 }
 
 static void cmd_df(void) {
@@ -2414,6 +2528,8 @@ static void dispatch_command(char *line) {
     } else if (strcmp(cmd, "df") == 0) {
         if (sd_io_take(5000)) { cmd_df(); sd_io_give(); }
         else printf("  SD card busy\n");
+    } else if (strcmp(cmd, "sdtest") == 0) {
+        cmd_sdtest(arg1);
     } else if (strcmp(cmd, "cd") == 0) {
         if (arg1) {
             if (sd_io_take(5000)) { cmd_cd(arg1); sd_io_give(); }
