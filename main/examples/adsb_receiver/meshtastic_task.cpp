@@ -72,6 +72,7 @@ static SemaphoreHandle_t meshy_rng_mutex(void) {
 #define MESHTASTIC_DM_IMPLEMENTATION
 #include "meshtastic_dm.h"
 #include "meshcore_node.h"
+static_assert(MESHY_MC_MAX_TEXT == mcnode::kTextMax, "the console names this limit");
 #include "meshcore_public_channel.inc"
 #include <new>
 #include "esp_random.h"
@@ -2239,6 +2240,65 @@ extern "C" int meshy_format_nodes(char *buf, int bufsize) {
 
     if (pos == 0) pos += snprintf(buf + pos, bufsize - pos, "No nodes heard");
     return s_node_count;
+}
+
+// `meshy contacts`: the MeshCore contacts, one a line, the name last (it may
+// hold spaces) so that a reader can split the rest on spaces:
+//   !1a2b3c4d [chat] route:2h 12s ago pos:37.80440,-122.27110 Alice
+// route: direct (0 hops), <N>h, or flood (no route known); the age is from
+// the node table ("?s ago" if the table no longer holds it); pos: or -.
+// The contacts are copied under s_session_mutex, the ages read under
+// s_node_mutex afterwards: the two locks are never held together.
+extern "C" int meshy_format_contacts(char *buf, int bufsize, int *with_route) {
+    if (with_route) *with_route = 0;
+    if (!buf || bufsize < 2) return 0;
+    buf[0] = '\0';
+    if (!s_mc_mode || !s_mc || !s_session_mutex || !s_node_mutex) return -1;
+    struct Row { uint32_t num; uint8_t type; int hops; bool has_pos; double lat, lon; char name[mcnode::kNameMax + 1]; };
+    Row *rows = (Row *)heap_caps_malloc(sizeof(Row) * mcnode::kMaxContacts, MALLOC_CAP_SPIRAM);
+    if (!rows) return -2;
+    int n = 0;
+    xSemaphoreTake(s_session_mutex, portMAX_DELAY);
+    for (int i = 0; i < mcnode::kMaxContacts; i++) {
+        const mcnode::Contact &k = s_mc->contacts[i];
+        if (!k.used) continue;
+        Row &r = rows[n++];
+        r.num = mcnode::node_num_of(k.pubkey);
+        r.type = k.type;
+        r.hops = k.has_route ? (int)mcnode::mc::hop_count_from_path_byte(k.route_len_byte) : -1;
+        r.has_pos = k.has_pos; r.lat = k.lat; r.lon = k.lon;
+        memcpy(r.name, k.name, sizeof r.name);
+        r.name[mcnode::kNameMax] = '\0';
+    }
+    xSemaphoreGive(s_session_mutex);
+
+    static const char *const types[] = { "none", "chat", "repeater", "room server", "sensor" };
+    int pos = 0;
+    for (int i = 0; i < n && pos < bufsize - 1; i++) {
+        const Row &r = rows[i];
+        long age = -1;
+        xSemaphoreTake(s_node_mutex, portMAX_DELAY);
+        for (int j = 0; j < s_node_count; j++)
+            if (s_nodes[j].node_num == r.num) { age = (long)((esp_log_timestamp() - s_nodes[j].last_seen_ms) / 1000); break; }
+        xSemaphoreGive(s_node_mutex);
+        char route[16], heard[16], where[40];
+        if (r.hops < 0) snprintf(route, sizeof route, "flood");
+        else if (r.hops == 0) snprintf(route, sizeof route, "direct");
+        else snprintf(route, sizeof route, "%dh", r.hops);
+        if (age < 0) snprintf(heard, sizeof heard, "?s");
+        else snprintf(heard, sizeof heard, "%lds", age);
+        if (r.has_pos) snprintf(where, sizeof where, "pos:%.5f,%.5f", r.lat, r.lon);
+        else snprintf(where, sizeof where, "-");
+        char name_safe[4 * (mcnode::kNameMax + 1)];
+        meshy_console_safe(name_safe, sizeof name_safe, r.name, sizeof r.name);
+        const int w = snprintf(buf + pos, bufsize - pos, "!%08lx [%s] route:%s %s ago %s %s\n",
+                               (unsigned long)r.num, r.type < 5 ? types[r.type] : "?", route, heard, where, name_safe);
+        if (w < 0 || w >= bufsize - pos) { buf[pos] = '\0'; break; }   // only whole lines
+        pos += w;
+        if (with_route && r.hops >= 0) (*with_route)++;
+    }
+    heap_caps_free(rows);
+    return n;
 }
 
 extern "C" int meshy_format_messages(char *buf, int bufsize) {

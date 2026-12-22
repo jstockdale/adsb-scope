@@ -559,6 +559,7 @@ static void cmd_help(void) {
         "  \033[32mdiag\033[0m [mark]       everything a field report needs, in one block; mark: restart its checks\n"
         "  \033[32mmeshy\033[0m [on|off|status|relay [on|off]|undecoded [on|off]]  Meshtastic radio; relay of received packets (default off); raw log of undecoded packets\n"
         "  \033[32mmeshy nodes\033[0m       nodes heard; [key] marks those that can be sent a direct message\n"
+        "  \033[32mmeshy contacts\033[0m    MeshCore contacts: type, route, last heard, position, name\n"
         "  \033[32mmeshy dm\033[0m <node> <text>  encrypted direct message to one node (!1a2b3c4d or short name)\n"
         "  \033[32mmeshy key\033[0m         this device's public key, and the encryption self-test\n"
         "  \033[32mmeshy protocol\033[0m [meshtastic|meshcore]  which mesh the radio speaks (MeshCore: adverts, public channel, direct messages)\n"
@@ -1065,6 +1066,17 @@ static void cmd_meshy(const char *subcmd, const char *arg) {
         int n = meshy_format_nodes(nodes_buf, sizeof(nodes_buf));
         printf("%s%s", nodes_buf, n ? "" : "\n");
         if (n) printf("  %d nodes. [key] = its public key is known, so it can be sent a direct message.\n", n);
+    } else if (strcmp(subcmd, "contacts") == 0) {
+        static char contacts_buf[64 * 128];
+        int with_route = 0;
+        int n = meshy_format_contacts(contacts_buf, sizeof(contacts_buf), &with_route);
+        if (n == -1) printf("  MeshCore mode is off (meshy protocol meshcore); its contacts are listed here when it is on\n");
+        else if (n == -2) printf("  No memory for the list\n");
+        else if (n == 0) printf("  No MeshCore contacts yet: a node becomes one when its ADVERT is heard\n");
+        else {
+            printf("%s", contacts_buf);
+            printf("  %d contact%s (%d with a direct route).\n", n, n == 1 ? "" : "s", with_route);
+        }
     } else if (strcmp(subcmd, "key") == 0) {
         bool key_ok = false;
         uint8_t pub[32];
@@ -1101,7 +1113,8 @@ static void cmd_meshy(const char *subcmd, const char *arg) {
                 case MESHY_DM_UNKNOWN_NODE: printf("  That node has not been heard since the radio started\n"); break;
                 case MESHY_DM_NO_KEY:       printf("  No public key for !%08lx yet - it arrives with that node's NodeInfo\n", (unsigned long)node); break;
                 case MESHY_DM_NO_OWN_KEY:   printf("  This device has no key pair\n"); break;
-                case MESHY_DM_TOO_LONG:     printf("  Too long: a direct message holds %d bytes\n", MESHY_DM_MAX_TEXT); break;
+                case MESHY_DM_TOO_LONG:     printf("  Too long: a direct message holds %d bytes\n",
+                                                   g_settings.meshy_protocol == 1 ? MESHY_MC_MAX_TEXT : MESHY_DM_MAX_TEXT); break;
                 default:                    printf("  The transmit queue is full - try again\n"); break;
             }
         }
