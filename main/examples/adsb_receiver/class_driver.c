@@ -1987,7 +1987,17 @@ static bool sd_writer_drain(void) {
 
 // Writer side: get a file open (the lazy create / reopen / recovery that the
 // decoder used to do), at most once every 5 s. Returns true when open.
+// The setting "SD Card Logging" (adsb_sd_logging). Up to now nothing read
+// it: with it off the log was still created at every start - on a damaged
+// card, a file create each boot. Off, no file is created or reopened and no
+// row is queued; turned off while a file is open, the writer closes it.
+static inline bool adsb_sd_logging_on(void) {
+    extern device_settings_t g_settings;
+    return g_settings.adsb_sd_logging;
+}
+
 static bool sd_writer_open(void) {
+    if (!adsb_sd_logging_on()) return false;
     extern bool sd_msc_is_active_fn(void);
     extern bool sd_is_mounted(void);
     if (sd_ch.initialized) return true;
@@ -2053,7 +2063,7 @@ static void sd_writer_do(uint32_t req) {
     }
     if (req & SDREQ_CREATE) {
         if (sd_ch.initialized) sd_log_ch_close(&sd_ch);
-        sd_log_create();
+        if (adsb_sd_logging_on()) sd_log_create();
     }
     if (req & SDREQ_RENAME) sd_writer_rename();
 }
@@ -2067,6 +2077,10 @@ static void adsb_sd_writer_task(void *arg) {
         if (req) {
             sd_writer_do(req);
             xSemaphoreGive(s_sd_done);
+        }
+        if (!adsb_sd_logging_on() && sd_ch.initialized) {
+            sd_writer_drain();                   // what was queued before it went off
+            sd_log_ch_close(&sd_ch);
         }
         uint32_t pend = sdq_pending();
         if (pend == 0) continue;
@@ -2212,6 +2226,7 @@ static void sd_log_aircraft(const aircraft_t *ac, const struct mode_s_msg *mm,
     extern bool sd_msc_is_active_fn(void);
     if (sd_msc_is_active_fn()) return;
     if (!s_sdq) return;
+    if (!adsb_sd_logging_on()) return;           // "SD Card Logging" off
 
     char row[SD_ROW_MAX];
     const int size = (int)sizeof(row);
