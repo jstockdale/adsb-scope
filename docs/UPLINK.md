@@ -1469,3 +1469,33 @@ a 2-minute flood the heap held 66.9 kB free, largest block 31.7 kB. Giving
 buffers back exposed ESP-Hosted's asserts on a failed packet allocation (a
 reboot 44 s into a flood); those now drop the packet. A soak on that build
 follows.
+
+**A corrupted card, examined (2026-12-22).** The indoor unit's card (32 GB,
+Mac-formatted, 16 kB clusters) had failed every log create since boot 528
+(`FAT corrupted`). Imaged read-only over the console (`sdraw`,
+`adsb-sdimage.py`: MBR, reserved area, both FATs, every directory; 41,303
+sectors, none unreadable or garbled), with a build that writes nothing to
+the card. Image and report kept off the repository. What it shows:
+- `/LOGS`'s cluster chain is broken (110 → 103570 → 257863 → 278272; FAT1
+  has 257863 free, FAT2 has 278272's entry 0): listing works, creating a
+  file does not.
+- 129 FAT sectors hold log text: each is one valid FAT entry and then 508
+  bytes of a CSV log. The newest, differing between FAT1 and FAT2 in 122
+  sectors, hold only ADS-B rows of 2026-12-18 04:15:00–04:19:26 UTC, from a
+  log started after `adsb_boot00000528.csv`, and they are the FAT sectors
+  for the clusters that log was growing into. Older ones, the same in both
+  FATs, hold Meshy rows of 2026-04-28 and ADS-B rows of 2026-10-25.
+- Cluster 278272, a `/LOGS` directory cluster, holds a FAT sector (FAT2's
+  sector 2014, the one describing that directory's chain).
+- `fsck.fat -n`: 16,657 out-of-range cluster values; earlier repairs left
+  `FSCK0000.*` files.
+One valid entry and then another sector's data is what FatFs writes when
+its FAT window holds the wrong data as it changes an entry and syncs the
+sector to both FATs: a read of a FAT (or directory) sector that returned
+another sector's contents. That is a different failure from the DMA
+starvation above (which fails a transfer, not misdirects its data); the
+old per-transfer bounce buffer, reused at the same address by the next
+transfer, is the suspect, and the test of it is reads through PSRAM buffers
+compared against known contents under WiFi load. The card also carries
+`boot_*` folders and `dir_backup.bin` files that no firmware in this
+repository writes.
