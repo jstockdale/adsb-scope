@@ -1,0 +1,157 @@
+# CI: the host test harness, the vendored components against their upstream
+# releases, and the firmware build on ESP-IDF v5.4.1 (with this repository's
+# IDF patch), for every pull request and every push to main.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  # mbedTLS as ESP-IDF v5.4.1 pins it (components/mbedtls/mbedtls), which the
+  # firmware links: harness/test_meshy and test_meshcore are built against it.
+  MBEDTLS_REPO: https://github.com/espressif/mbedtls
+  MBEDTLS_REV: 98fcfd6d2cea90d306e8fde8e5bffd6087c9cda8
+
+jobs:
+  host:
+    name: Host harness (make check)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install numpy
+
+      # node 18+ runs the web app's own code (link/check_page*.js)
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: mbedTLS source (ESP-IDF v5.4.1's)
+        id: mbedtls
+        run: |
+          d="$RUNNER_TEMP/mbedtls"
+          git init -q "$d"
+          git -C "$d" fetch -q --depth 1 "$MBEDTLS_REPO" "$MBEDTLS_REV"
+          git -C "$d" checkout -q FETCH_HEAD
+          echo "src=$d" >> "$GITHUB_OUTPUT"
+
+      - name: esptool-js bundle (sha256-pinned)
+        run: make -C harness esptool-js
+
+      - name: make check
+        run: |
+          make -C harness check PYTHON=python MBEDTLS_SRC="${{ steps.mbedtls.outputs.src }}" 2>&1 | tee "$RUNNER_TEMP/check.log"
+          # The Makefile skips a test whose tool is missing and says so; in CI
+          # every tool is installed, so a skip means a test did not run.
+          if grep -n 'SKIPPED' "$RUNNER_TEMP/check.log"; then
+            echo "::error::a harness test was skipped (above): CI must run all of them"
+            exit 1
+          fi
+
+      - name: The harness leaves no untracked files
+        run: |
+          git status --porcelain
+          test -z "$(git status --porcelain)"
+
+  vendored:
+    name: Vendored components = upstream + patches/
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - run: sh .github/scripts/check_vendored.sh
+
+  firmware:
+    name: Firmware build (${{ matrix.variant }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    container: espressif/idf:v5.4.1
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [default, plain]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Trust the checkout (the container's user differs from its owner)
+        run: git config --global --add safe.directory '*'
+
+      - name: Apply patches/esp-idf-v5.4.1-sd-coexistence.patch to ESP-IDF (README)
+        run: |
+          . "$IDF_PATH/export.sh" > /dev/null
+          idf.py --version | tee /dev/stderr | grep -q 'v5\.4\.1'
+          cd "$IDF_PATH"
+          git apply --check "$GITHUB_WORKSPACE/patches/esp-idf-v5.4.1-sd-coexistence.patch"
+          git apply "$GITHUB_WORKSPACE/patches/esp-idf-v5.4.1-sd-coexistence.patch"
+          git status --short
+
+      - uses: actions/cache@v4
+        with:
+          path: ~/.ccache
+          key: ccache-${{ matrix.variant }}-${{ github.sha }}
+          restore-keys: ccache-${{ matrix.variant }}-
+
+      - name: Build (the README's commands)
+        env:
+          IDF_CCACHE_ENABLE: "1"
+        run: |
+          . "$IDF_PATH/export.sh" > /dev/null
+          if [ "${{ matrix.variant }}" = default ]; then
+            idf.py set-target esp32p4
+            idf.py build
+            echo "BUILD_DIR=build" >> "$GITHUB_ENV"
+          else
+            idf.py -B build-plain -D SDKCONFIG=build-plain/sdkconfig \
+                   -D SDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.plain" build
+            echo "BUILD_DIR=build-plain" >> "$GITHUB_ENV"
+          fi
+
+      - name: The component manager kept dependencies.lock
+        run: |
+          # A re-solve takes the newest version every loose constraint allows
+          # (on 2026-12-21 that was esp-dl 3.3.17, which esp-sr 2.x cannot
+          # build with). The build must use exactly the locked versions.
+          if ! git diff --exit-code -- dependencies.lock; then
+            echo "::error::the component manager changed dependencies.lock (diff above): pin what moved in main/idf_component.yml, or commit the new lock on purpose"
+            exit 1
+          fi
+
+      - name: Size
+        run: |
+          . "$IDF_PATH/export.sh" > /dev/null
+          {
+            echo "### adsb-scope (${{ matrix.variant }})"
+            echo '```'
+            idf.py -B "$BUILD_DIR" size
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: adsb-scope-${{ matrix.variant }}-${{ github.sha }}
+          path: |
+            ${{ env.BUILD_DIR }}/adsb-scope.bin
+            ${{ env.BUILD_DIR }}/adsb-scope.elf
+            ${{ env.BUILD_DIR }}/bootloader/bootloader.bin
+            ${{ env.BUILD_DIR }}/partition_table/partition-table.bin
+            ${{ env.BUILD_DIR }}/flash_args
+            ${{ env.BUILD_DIR }}/flasher_args.json
+          retention-days: 14
