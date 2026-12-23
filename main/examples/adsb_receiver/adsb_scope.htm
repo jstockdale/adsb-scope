@@ -540,6 +540,7 @@
     <div id="flash-log"></div>
     <div id="flash-actions">
       <button class="flash-btn secondary" onclick="checkAndInstallAircraftDb(true)" title="Download and install aircraft database to SD card (27 MB)">Install<br>Aircraft DB</button>
+      <button class="flash-btn secondary" onclick="updateTzData()" title="Update timezone lookup table on SD card (~173 KB, no reboot)">Update<br>TZ Data</button>
       <button class="flash-btn secondary" onclick="document.getElementById('flash-file').click()" title="Select a local firmware binary">Local .bin</button>
       <input type="file" id="flash-file" accept=".bin" style="display:none" onchange="flashLocalFile(this)">
       <button class="flash-btn primary" id="flash-go-btn" onclick="startFlash()" title="Download and flash latest firmware">Flash Latest</button>
@@ -5444,6 +5445,150 @@ async function checkAndInstallAircraftDb(manual){
     flashStatus('DB install failed','warn');
   }
   }finally{_acdbBusy=false}
+}
+
+// ═══════════════════════════════════════════════════════════════
+// Timezone table (GTZ1 tzdata.bin) updater — ~173 KB, hot-reloads
+// without reflashing firmware or rebooting the device
+// ═══════════════════════════════════════════════════════════════
+const TZDATA_URL='https://raw.githubusercontent.com/kitchensinklabs/geotz-embedded/main/data/tzdata.bin';
+const TZDATA_PATH='/sdcard/data/tzdata.bin';
+
+function parseGtz1Header(buf){
+  const bytes=buf instanceof Uint8Array?buf:new Uint8Array(buf);
+  if(bytes.byteLength<64)return{ok:false,error:'file too small ('+bytes.byteLength+' bytes)'};
+  if(bytes[0]!==0x47||bytes[1]!==0x54||bytes[2]!==0x5A||bytes[3]!==0x31)
+    return{ok:false,error:'bad magic (expected GTZ1)'};
+  const dv=new DataView(bytes.buffer,bytes.byteOffset,bytes.byteLength);
+  const formatVer=dv.getUint16(4,true);
+  const refYear=dv.getUint16(6,true);
+  const latCells=dv.getUint16(8,true);
+  const lonCells=dv.getUint16(10,true);
+  const regions=dv.getUint16(12,true);
+  const dstRules=dv.getUint16(14,true);
+  const rleLen=dv.getUint32(16,true);
+  const expectedCrc=(dv.getUint32(20,true)>>>0).toString(16).toUpperCase().padStart(8,'0');
+  if(formatVer!==1)return{ok:false,error:'unsupported GTZ format v'+formatVer};
+  if(latCells<1||lonCells<1||regions<1||regions>255||dstRules<1||dstRules>255)
+    return{ok:false,error:'invalid table dimensions'};
+  if(rleLen<3||(rleLen%3)!==0)return{ok:false,error:'invalid RLE length'};
+  const dstBytes=dstRules*8,regBytes=regions*2;
+  const padBytes=(4-((dstBytes+regBytes)%4))%4;
+  const expectedSize=64+dstBytes+regBytes+padBytes+latCells*4+rleLen;
+  if(bytes.byteLength!==expectedSize)
+    return{ok:false,error:'size mismatch ('+bytes.byteLength+' vs expected '+expectedSize+')'};
+  const actualCrc=crc32hex(bytes.subarray(64));
+  if(actualCrc!==expectedCrc)
+    return{ok:false,error:'CRC32 mismatch (actual '+actualCrc+' vs header '+expectedCrc+')'};
+  const readStr=(off,max)=>{
+    let s='';
+    for(let i=0;i<max;i++){const c=bytes[off+i];if(c===0)break;s+=String.fromCharCode(c)}
+    return s;
+  };
+  return{
+    ok:true,formatVer,refYear,latCells,lonCells,regions,dstRules,rleLen,
+    crc32Hex:expectedCrc,
+    tzdataVer:readStr(24,16),
+    boundaryVer:readStr(40,24)
+  };
+}
+
+let _tzBusy=false;
+async function updateTzData(){
+  if(_tzBusy)return;
+  if(!conn){
+    flashLog('Connect to device over USB serial first.','fl-err');
+    flashStatus('Not connected','warn');
+    return;
+  }
+  _tzBusy=true;
+  try{
+    flashLog('Querying active timezone table on device...','fl-info');
+    let curLine='';
+    try{
+      const r=await sendCmdResume('tz info',3000);
+      if(r){
+        const m=/TZ_INFO[^\r\n]*/.exec(r);
+        if(m){curLine=m[0];flashLog(curLine,'fl-info')}
+      }
+    }catch(e){}
+
+    const promptDiv=document.createElement('div');
+    promptDiv.style.cssText='margin:6px 0;padding:8px 12px;background:rgba(0,229,160,0.08);border:1px solid var(--accent);border-radius:6px;text-align:center';
+    const primaryStyle='padding:4px 14px;background:var(--accent);color:#000;border:none;border-radius:4px;cursor:pointer;font-weight:600;font-family:inherit;font-size:11px';
+    const ghostStyle='padding:4px 14px;background:transparent;color:var(--accent);border:1px solid var(--accent);border-radius:4px;cursor:pointer;font-weight:600;font-family:inherit;font-size:11px';
+    promptDiv.innerHTML=`
+      <div style="color:var(--text);margin-bottom:6px;font-size:11px;line-height:1.5">
+        <strong>Update Timezone Table (GTZ1)</strong><br>
+        Uploads <code>tzdata.bin</code> (~173 KB) to SD and activates immediately — no reboot needed.
+      </div>
+      <div style="display:flex;gap:8px;justify-content:center;flex-wrap:wrap">
+        <button id="tz-dl-btn" style="${primaryStyle}">Download Latest</button>
+        <button id="tz-local-btn" style="${ghostStyle}">Local tzdata.bin</button>
+        <button id="tz-cancel-btn" style="${ghostStyle}">Cancel</button>
+      </div>
+    `;
+    document.getElementById('flash-log').appendChild(promptDiv);
+    promptDiv.scrollIntoView({behavior:'smooth'});
+
+    const choice=await new Promise(res=>{
+      document.getElementById('tz-dl-btn').onclick=()=>res('download');
+      document.getElementById('tz-local-btn').onclick=()=>res('local');
+      document.getElementById('tz-cancel-btn').onclick=()=>res('cancel');
+    });
+    promptDiv.remove();
+
+    if(choice==='cancel'){flashLog('Timezone update cancelled.','fl-info');return}
+
+    let data=null;
+    if(choice==='download'){
+      flashLog('Downloading latest tzdata.bin...','fl-info');
+      flashProgress(0);
+      const resp=await fetch(TZDATA_URL);
+      if(!resp.ok)throw new Error('HTTP '+resp.status);
+      data=await resp.arrayBuffer();
+      flashLog('Downloaded '+(data.byteLength/1024).toFixed(1)+' KB','fl-ok');
+    }else if(choice==='local'){
+      data=await new Promise((res)=>{
+        const inp=document.createElement('input');
+        inp.type='file';inp.accept='.bin';
+        inp.onchange=async()=>{
+          const f=inp.files&&inp.files[0];
+          res(f?await f.arrayBuffer():null);
+        };
+        inp.click();
+      });
+      if(!data){flashLog('No file selected.','fl-info');return}
+    }
+
+    const parsed=parseGtz1Header(data);
+    if(!parsed.ok){
+      flashLog('Invalid tzdata.bin: '+parsed.error,'fl-err');
+      flashStatus('Invalid TZ file','warn');
+      return;
+    }
+    flashLog('Validated GTZ1: tzdata='+parsed.tzdataVer+' boundaries='+parsed.boundaryVer+
+             ' ref='+parsed.refYear+' CRC32=0x'+parsed.crc32Hex,'fl-ok');
+
+    await serialSendFile(data,TZDATA_PATH,
+      (pct)=>{flashProgress(pct);flashStatus('Uploading TZ... '+pct+'%','')},
+      flashLog);
+
+    flashLog('Activating new timezone table (tz reload)...','fl-info');
+    const rel=await sendCmdResume('tz reload',5000);
+    if(rel&&rel.includes('TZ_RELOAD OK')){
+      const m=/TZ_RELOAD OK[^\r\n]*/.exec(rel);
+      flashProgress(100);
+      flashStatus('TZ updated!','ok');
+      flashLog((m?m[0]:'TZ_RELOAD OK')+' — active immediately (no reboot required).','fl-ok');
+    }else{
+      flashLog('Uploaded to '+TZDATA_PATH+', reload response: '+(rel||'none'),'fl-info');
+      flashStatus('TZ uploaded','ok');
+    }
+  }catch(e){
+    flashLog('Timezone update failed: '+e.message,'fl-err');
+    flashStatus('TZ update failed','warn');
+  }finally{_tzBusy=false}
 }
 
 // ═══════════════════════════════════════════════════════════════
