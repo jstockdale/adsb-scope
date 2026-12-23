@@ -1464,5 +1464,8 @@ Not yet shown with writes on a real failure (the card held data worth
 keeping), but every allocation is now gone from the path: the SD driver
 uses buffers allocated once at mount and kept (reads then worked with the
 largest block at 120 B), and ESP-Hosted gives back what a burst took (at
-most 16 pool buffers kept; receive buffers shrink back to 8 kB). A soak on
-that build follows.
+most 8 buffers kept per pool; receive buffers shrink back to 4 kB): after
+a 2-minute flood the heap held 66.9 kB free, largest block 31.7 kB. Giving
+buffers back exposed ESP-Hosted's asserts on a failed packet allocation (a
+reboot 44 s into a flood); those now drop the packet. A soak on that build
+follows.

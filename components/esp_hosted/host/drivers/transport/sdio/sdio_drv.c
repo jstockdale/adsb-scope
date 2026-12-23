@@ -588,7 +588,7 @@ static void sdio_write_task(void const* pvParameters)
 
 		if (!buf_handle.payload_zcopy) {
 			sendbuf = sdio_buffer_alloc(MEMSET_REQUIRED);
-			assert(sendbuf);
+			/* adsb-scope: no assert - a NULL sendbuf is handled below */
 			free_func = sdio_buffer_free;
 		} else {
 			sendbuf = buf_handle.payload;
@@ -885,6 +885,17 @@ static esp_err_t sdio_push_data_to_queue(uint8_t * buf, uint32_t buf_len)
 #define SDIO_RX_DRAIN_SIZE (3 * ESP_BLOCK_SIZE)
 static DMA_ATTR uint8_t s_rx_drain_buf[SDIO_RX_DRAIN_SIZE] __attribute__((aligned(64)));
 static uint32_t s_rx_nomem_drops, s_rx_nomem_bytes;
+/* adsb-scope: packets dropped because a per-packet buffer could not be had
+ * (they asserted up to 2.12.3; once the pool gives back what a burst took,
+ * a burst can find the heap short) */
+static uint32_t s_pkt_nomem_drops;
+static void count_pkt_nomem_drop(const char *where)
+{
+	s_pkt_nomem_drops++;
+	if (s_pkt_nomem_drops == 1 || (s_pkt_nomem_drops % 100) == 0)
+		ESP_LOGW(TAG, "%s: no memory for a packet: dropped (%lu so far)",
+				where, (unsigned long)s_pkt_nomem_drops);
+}
 
 static int sdio_rx_drain(uint32_t len)
 {
@@ -907,8 +918,8 @@ static int sdio_rx_drain(uint32_t len)
 	return ret;
 }
 
-#define SDIO_RX_BUF_KEEP_MAX   (16 * 1024)   /* adsb-scope: larger is given back ... */
-#define SDIO_RX_BUF_SHRINK_TO  (8 * 1024)    /* ... for this, at the next stream this small */
+#define SDIO_RX_BUF_KEEP_MAX   (8 * 1024)    /* adsb-scope: larger is given back ... */
+#define SDIO_RX_BUF_SHRINK_TO  (4 * 1024)    /* ... for this, at the next stream this small */
 
 // return a buffer big enough to contain the data
 static uint8_t * sdio_rx_get_buffer(uint32_t len)
@@ -924,7 +935,8 @@ static uint8_t * sdio_rx_get_buffer(uint32_t len)
 
 	/* adsb-scope: a buffer grown by a burst is given back when a small stream
 	 * comes: both halves of the double buffer could otherwise hold the largest
-	 * stream ever seen (27.6 kB measured), internal DMA-capable RAM, for good. */
+	 * stream ever seen (27.6 kB measured), internal DMA-capable RAM, for good.
+	 * (A 16 kB limit, tried first, left 16 kB + 10 kB held after a flood.) */
 	const bool shrink = double_buf.buffer[index].buf_size > SDIO_RX_BUF_KEEP_MAX &&
 		len <= SDIO_RX_BUF_SHRINK_TO;
 	if (len > double_buf.buffer[index].buf_size || shrink) {
@@ -976,20 +988,24 @@ static esp_err_t sdio_push_data_to_queue(uint8_t * buf, uint32_t buf_len)
 			/* TODO: Free by caller? */
 			return ESP_FAIL;
 		}
-		/* Allocate rx buffer */
-		pkt_rxbuff = sdio_buffer_alloc(MEMSET_REQUIRED);
-		assert(pkt_rxbuff);
-
 		packet_size = len + offset;
 		if (packet_size > buf_len) {
 			ESP_LOGE(TAG, "packet size[%lu]>[%lu] too big for remaining stream data",
 					packet_size, buf_len);
 			return ESP_FAIL;
 		}
-		memcpy(pkt_rxbuff, buf, packet_size);
 
-		if (sdio_push_pkt_to_queue(pkt_rxbuff, len, offset)) {
-			ESP_LOGI(TAG, "Failed to push a packet to queue from stream");
+		/* Allocate rx buffer (adsb-scope: after the size check, which
+		 * returned with it allocated; and none: drop this packet, not assert) */
+		pkt_rxbuff = sdio_buffer_alloc(MEMSET_REQUIRED);
+		if (pkt_rxbuff) {
+			memcpy(pkt_rxbuff, buf, packet_size);
+
+			if (sdio_push_pkt_to_queue(pkt_rxbuff, len, offset)) {
+				ESP_LOGI(TAG, "Failed to push a packet to queue from stream");
+			}
+		} else {
+			count_pkt_nomem_drop("sdio rx");
 		}
 
 		// move to the next packet in the stream
@@ -1326,7 +1342,12 @@ static void sdio_process_rx_task(void const* pvParameters)
 			if (chan_arr[buf_handle->if_type] && chan_arr[buf_handle->if_type]->rx) {
 				/* TODO : Need to abstract heap_caps_malloc */
 				uint8_t * copy_payload = (uint8_t *)g_h.funcs->_h_malloc(buf_handle->payload_len);
-				assert(copy_payload);
+				if (!copy_payload) {
+					/* adsb-scope: drop the packet, not assert */
+					H_FREE_PTR_WITH_FUNC(buf_handle->free_buf_handle, buf_handle->priv_buffer_handle);
+					count_pkt_nomem_drop("sdio rx copy");
+					continue;
+				}
 				assert(buf_handle->payload_len);
 				assert(buf_handle->payload);
 				memcpy(copy_payload, buf_handle->payload, buf_handle->payload_len);
