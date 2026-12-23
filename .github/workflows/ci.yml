@@ -135,11 +135,17 @@ jobs:
 
       - name: The component manager kept dependencies.lock
         run: |
-          # A re-solve takes the newest version every loose constraint allows
-          # (on 2026-12-21 that was esp-dl 3.3.17, which esp-sr 2.x cannot
-          # build with). The build must use exactly the locked versions.
-          if ! git diff --exit-code -- dependencies.lock; then
-            echo "::error::the component manager changed dependencies.lock (diff above): pin what moved in main/idf_component.yml, or commit the new lock on purpose"
+          # CMakeLists.txt made dependencies.lock from dependencies.lock.in
+          # before the build. If it now differs, the component manager solved
+          # the dependencies again, taking the newest version every loose
+          # constraint allows (on 2026-12-21 that was esp-dl 3.3.17, which
+          # esp-sr 2.x cannot build with): the build must use the locked ones.
+          if grep -n 'path: /' dependencies.lock.in; then
+            echo "::error::dependencies.lock.in names an absolute path (above): it must say @ADSB_SCOPE_ROOT@ (VENDOR.md)"
+            exit 1
+          fi
+          if ! sed "s#@ADSB_SCOPE_ROOT@#$(pwd -P)#" dependencies.lock.in | diff - dependencies.lock; then
+            echo "::error::the component manager changed dependencies.lock (diff above): pin what moved in main/idf_component.yml, or update dependencies.lock.in on purpose (VENDOR.md)"
             exit 1
           fi
 

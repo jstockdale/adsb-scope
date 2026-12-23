@@ -57,7 +57,17 @@ pinned), host part, plus `patches/esp_hosted_adsb_scope.patch`, must equal
 | espressif/esp_lcd_usb_display | ^1.0.0 | unchanged (match: ENABLE_USB_DISPLAY) |
 | espressif/esp_hosted | **2.12.3** (in-tree since after coh9: `components/esp_hosted`) | Pinned to match the C6 slave bin exactly.  The old yml comment said 2.0.17, but the known-good generated sdkconfig contains 2.12-era Kconfig keys (`ESP_HOSTED_CLI_ENABLED`, `ESP_HOSTED_ENABLE_ITWT`, `ESP_HOSTED_ENABLE_PEER_DATA_TRANSFER`), proving the real managed_components host was 2.12-era.  2.12.3 verified on the registry: requires idf >= 5.3 (v5.4.1 OK) and contains all three keys. |
 | espressif/esp_wifi_remote | ~1.1.6 | Matches the old yml intent (^1.1); 1.1.6 is the newest 1.1.x on the registry. |
-| espressif/esp-dl, eppp_link, esp_sccb_intf, tinyusb | 3.3.15, 1.1.6, 1.0.0, 0.21.0~4 (exact) | Transitive; pinned after coh9 to the versions `dependencies.lock` already had. Moving esp_hosted into `components/` made the component manager solve everything again, and it took the newest each loose constraint allowed (esp-dl 3.3.17, whose CMake esp-sr 2.x cannot include). The lock records the local esp_hosted by absolute path (the component manager writes local dependencies that way), but that path is not used to decide whether to solve again: a clone at another path builds with the lock as it is (checked 2026-12-22: `idf.py reconfigure` in a fresh clone elsewhere, `dependencies.lock` unchanged). CI fails if a build changes `dependencies.lock` (`.github/workflows/ci.yml`). |
+| espressif/esp-dl, eppp_link, esp_sccb_intf, tinyusb | 3.3.15, 1.1.6, 1.0.0, 0.21.0~4 (exact) | Transitive; pinned after coh9 to the versions `dependencies.lock` already had. Moving esp_hosted into `components/` made the component manager solve everything again, and it took the newest each loose constraint allowed (esp-dl 3.3.17, whose CMake esp-sr 2.x cannot include). The component manager records the local esp_hosted by absolute path, and a lock naming a path that does not exist stops the build (`does not point to a directory`), as it did in CI. So the repository tracks `dependencies.lock.in`, with `@ADSB_SCOPE_ROOT@` for that path, and `CMakeLists.txt` writes `dependencies.lock` (not tracked) from it with the checkout's own path before the component manager runs. CI fails if a build changes it (`.github/workflows/ci.yml`). |
+
+**Changing the dependencies.** `dependencies.lock` is made from `dependencies.lock.in` at every configure, so a
+change to `main/idf_component.yml` solves again on every build until the template is updated. After the build
+that solved, with idf-component-manager 2.5.3, from the checkout's root:
+
+```
+sed "s#$(pwd -P)#@ADSB_SCOPE_ROOT@#" dependencies.lock > dependencies.lock.in
+```
+
+then check `git diff dependencies.lock.in` for what moved, and commit it.
 
 **First-build check:** confirm the ESP-Hosted host↔slave version
 handshake in the boot log shows 2.12.3 on both sides, and that

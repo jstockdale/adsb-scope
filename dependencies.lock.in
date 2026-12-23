@@ -134,7 +134,7 @@ dependencies:
     - name: idf
       version: '>=5.3'
     source:
-      path: /home/jstockdale/projects/adsb-scope/components/esp_hosted
+      path: @ADSB_SCOPE_ROOT@/components/esp_hosted
       type: local
     version: 2.12.3
   espressif/esp_ipa:
