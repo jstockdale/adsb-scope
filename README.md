@@ -630,7 +630,7 @@ idf.py flash
 
 If auto-reset doesn't work (USB-JTAG bridge disabled in firmware), hold BOOT + tap RESET, then flash.
 
-`dependencies.lock` pins the registry components to the versions of the first verified build. It was written by idf-component-manager 2.5.3: an older one (the `espressif/idf:v5.4.1` Docker image ships one) computes the manifest hash differently, solves the dependencies again and stops at a `$CONFIG{}` rule; `python -m pip install 'idf-component-manager==2.5.3'` in the IDF environment fixes that. If `idf.py` reports that cmake or ninja is missing, run `python3 $IDF_PATH/tools/idf_tools.py install cmake ninja` and re-source `export.sh`. A clean build is about 2200 compile steps. Source files are picked up from their folders at configure time: after pulling a commit that adds one, run `idf.py reconfigure` once.
+`dependencies.lock` pins the registry components to the versions of the first verified build; the build writes it from the tracked `dependencies.lock.in` with the checkout's own path (VENDOR.md). It was written by idf-component-manager 2.5.3: an older one (the `espressif/idf:v5.4.1` Docker image ships one) computes the manifest hash differently, solves the dependencies again and stops at a `$CONFIG{}` rule; `python -m pip install 'idf-component-manager==2.5.3'` in the IDF environment fixes that. If `idf.py` reports that cmake or ninja is missing, run `python3 $IDF_PATH/tools/idf_tools.py install cmake ninja` and re-source `export.sh`. A clean build is about 2200 compile steps. Source files are picked up from their folders at configure time: after pulling a commit that adds one, run `idf.py reconfigure` once.
 
 The decoder's repair stages – soft rescue and coherent second look, on by default – are described in `docs/DECODER.md` section 4 and can be switched on the console (`adsb dec`, `adsb coh`). For an image that boots without them, as r10 did:
 
@@ -645,7 +645,7 @@ idf.py -B build-plain -D SDKCONFIG=build-plain/sdkconfig \
 
 - **Host harness:** `make -C harness check`, with numpy, node 20, the sha256-pinned esptool-js bundle and ESP-IDF v5.4.1's own mbedTLS (for `test_meshy` and `test_meshcore`). A test the Makefile skips for a missing tool fails the job, as does a build product left untracked.
 - **Vendored components:** `.github/scripts/check_vendored.sh` rebuilds `components/esp_hosted` (registry 2.12.3) and `components/cpp_bus_driver` (upstream `158b9c3`) from upstream plus `patches/`, and fails on any difference. Run it locally the same way.
-- **Firmware:** in the `espressif/idf:v5.4.1` container, with `patches/esp-idf-v5.4.1-sd-coexistence.patch` applied to ESP-IDF and idf-component-manager 2.5.3, the build commands above for the default and the plain image. The job fails if the component manager changed `dependencies.lock`. The images are kept as artifacts for 14 days, with `idf.py size` in the job summary.
+- **Firmware:** in the `espressif/idf:v5.4.1` container, with `patches/esp-idf-v5.4.1-sd-coexistence.patch` applied to ESP-IDF and idf-component-manager 2.5.3, the build commands above for the default and the plain image. The job fails if the component manager changed `dependencies.lock` (made from `dependencies.lock.in`). The images are kept as artifacts for 14 days, with `idf.py size` in the job summary.
 
 ### C6 co-processor and SD card
 

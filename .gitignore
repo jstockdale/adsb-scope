@@ -32,3 +32,4 @@ harness/test_meshcore
 harness/test_pkc
 harness/test_dm
 harness/test_fields
+/dependencies.lock
