@@ -1,122 +1,33 @@
-# Timezone Lookup Integration Guide
+# GPS-Based Timezone Lookup Integration Guide
 
-## Files to add to your project
+## Files
+1. **`tz_lookup.h`** — Public API header (lookup + `GTZ1` runtime binary table API)
+2. **`tz_lookup.c`** — Lookup & `GTZ1` validator implementation (zero heap, zero FS)
+3. **`timezone_data.h`** — Compiled-in fallback grid (`tzdata 2026f`, 2027 rules, `2026-10-31` boundaries)
+4. **`generate_tz_data.py`** — Offline generator producing both `timezone_data.h` and `tzdata.bin`
 
-1. **`tz_lookup.h`** — Public API header
-2. **`tz_lookup.c`** — Lookup implementation
-3. **`timezone_data.h`** — Generated data (run `generate_tz_data.py` first)
+## Updating Timezone Data Without Reflashing Firmware
+Units automatically check `/sdcard/data/tzdata.bin` (and `/sdcard/tzdata.bin`) at boot and load it into PSRAM after validating the `GTZ1` header, exact payload size, IEEE CRC-32, DST rule bounds, and every RLE row. If absent or invalid, the device transparently falls back to the compiled-in `timezone_data.h`.
 
-Place all three in `main/examples/lvgl_9_ui/` alongside your other source files.
+### Ways to update a unit
+1. **Web App (recommended):** Connect over USB serial -> open Firmware/Updates modal -> click **Update TZ Data** -> download latest `tzdata.bin` or choose a local `.bin` file. The web app validates `GTZ1` + CRC-32 in-browser, uploads to `/sdcard/data/tzdata.bin` (~173 KB, ~2-3s), and runs `tz reload` immediately (no reboot required).
+2. **SD card copy:** Copy `tzdata.bin` to `/sdcard/data/tzdata.bin` or `/sdcard/tzdata.bin`, then run `tz reload` in the serial console (or reboot).
+3. **Serial console inspection:**
+   - `tz` — shows mode, active table metadata, GPS position, and offset
+   - `tz info` — prints full active table metadata (`source`, `tzdata`, `boundaries`, `ref_year`, `crc32`)
+   - `tz reload` — loads/reloads `tzdata.bin` from SD into PSRAM without rebooting
+   - `tz builtin` — reverts to the compiled-in `timezone_data.h` table
 
-## Step 0: Generate timezone_data.h
-
-On your Mac (needs network access):
-
+## Regenerating `timezone_data.h` and `tzdata.bin`
 ```bash
-pip install geopandas shapely requests numpy
-python3 generate_tz_data.py
-# Takes 5-15 minutes (rasterizes 6.48M grid cells)
-# Outputs: timezone_data.h (~100-150KB)
+pip install shapely numpy requests
+python3 main/examples/adsb_receiver/generate_tz_data.py --year 2027 \
+    --out main/examples/adsb_receiver/timezone_data.h \
+    --bin-out tzdata.bin
 ```
+Typical runtime is ~4 seconds using vectorized Shapely 2.x containment checks.
 
-Copy `timezone_data.h` to your firmware source directory.
-
-## Step 1: Add to CMakeLists.txt
-
-The `SRC_DIRS` glob should pick up `tz_lookup.c` automatically since it's
-in the same directory. No CMakeLists.txt changes needed.
-
-## Step 2: Add include to main.cpp
-
-```cpp
-#include "tz_lookup.h"
-```
-
-## Step 3: Replace hardcoded UTC+8 in GPS task
-
-In `device_gps_task`, where the RTC is set, replace the hardcoded `+ 8 * 3600`
-with a dynamic lookup:
-
-```cpp
-// Old:
-time_t epoch_local = gps_epoch + 8 * 3600;
-
-// New:
-struct tm tm_utc;
-gmtime_r(&gps_epoch, &tm_utc);
-int16_t tz_off = tz_get_offset_minutes(lat, lon,
-    tm_utc.tm_year + 1900, tm_utc.tm_mon + 1, tm_utc.tm_mday);
-time_t epoch_local = gps_epoch + (tz_off * 60);
-```
-
-## Step 4: Replace hardcoded UTC+8 in display time
-
-In `Save_Real_Time` and anywhere that converts UTC to local with `+ 8`:
-
-```cpp
-// Old:
-.hour = static_cast<uint8_t>((time.hour + 8 + 24) % 24),
-
-// New: use tz_get_offset_minutes() with current GPS position
-receiver_pos_t rx = adsb_get_receiver_pos();
-int16_t tz_off = 0;
-if (rx.fix_valid) {
-    struct timeval tv;
-    gettimeofday(&tv, NULL);
-    struct tm tm_utc;
-    gmtime_r(&tv.tv_sec, &tm_utc);
-    tz_off = tz_get_offset_minutes(rx.lat, rx.lon,
-        tm_utc.tm_year + 1900, tm_utc.tm_mon + 1, tm_utc.tm_mday);
-}
-int offset_hours = tz_off / 60;
-// Then use offset_hours instead of hardcoded 8
-```
-
-## Step 5: Log timezone on first fix
-
-In the GPS task, after the first position fix, log the detected timezone:
-
-```cpp
-static bool tz_logged = false;
-if (!tz_logged && has_pos) {
-    tz_result_t tz = tz_lookup(lat, lon, utc_year, utc_mon, utc_day);
-    serial_console_print("[GNSS] Timezone: UTC%+d%s%s\n",
-        tz.total_offset_min / 60,
-        (abs(tz.total_offset_min) % 60) ? ":30" : "",
-        tz.dst_active ? " (DST)" : "");
-    tz_logged = true;
-}
-```
-
-## Serial console commands
-
-```
-timezone              show current timezone info
-timezone auto         use GPS-based automatic timezone
-timezone UTC-8        set manual offset (PST)
-timezone UTC+5:30     set manual offset (IST)
-timezone UTC+12:45    set manual offset (Chatham Islands)
-tz                    alias for timezone
-```
-
-## How it works
-
-1. GPS fix provides lat/lon
-2. `tz_lookup()` maps lat/lon to a 0.1° RLE-compressed grid → region_id
-3. Region table gives standard UTC offset + DST rule index
-4. DST rule is checked against the current UTC date
-5. Total offset = standard + DST (if active)
-
-## Memory usage
-
-- Flash: ~100-150KB (timezone_data.h compiled into .rodata)
-- RAM: 6 bytes for manual override state
-- Stack: ~100 bytes during lookup
-
-## Limitations
-
-- DST rules are based on a reference year (2025). If a country changes
-  its DST rules, regenerate timezone_data.h.
-- 0.1° resolution (~11km) may misidentify timezone in border towns.
-  Users in those areas can use the manual override.
-- Does not handle historical timezone changes (always uses current rules).
+## Memory & Performance
+- **Flash:** ~178 KB (`.rodata` fallback table in `timezone_data.h`)
+- **PSRAM (when `tzdata.bin` loaded):** ~173 KB
+- **Lookup time:** <20 µs (O(runs_per_row), typically 20–50 iterations)

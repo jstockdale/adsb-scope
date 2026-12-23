@@ -31,7 +31,7 @@ CC     ?= gcc
 PYTHON ?= python3
 CFLAGS := -std=gnu17 -O2 -Wall
 LDLIBS := -lm
-BINS   := test_fields host_mode_s host_mode_s_plain host_mode_s_df18off host_mode_s_baseline test_fix_c test_batch test_ring sim_gain test_fmt test_link test_wifi_sup test_dm_picker sim_device
+BINS   := test_fields host_mode_s host_mode_s_plain host_mode_s_df18off host_mode_s_baseline test_fix_c test_batch test_ring sim_gain test_fmt test_link test_wifi_sup test_dm_picker test_tz sim_device
 
 all: $(BINS)
 
@@ -135,6 +135,9 @@ pkc-vectors:
 	$(PYTHON) meshy/gen_pkc_vectors.py > meshy/pkc_vectors.h.new
 	mv meshy/pkc_vectors.h.new meshy/pkc_vectors.h
 
+test_tz: test_tz.c $(APP)/tz_lookup.c $(APP)/tz_lookup.h $(APP)/timezone_data.h
+	$(CC) $(CFLAGS) -Wextra -Werror -I$(APP) -o $@ test_tz.c $(APP)/tz_lookup.c $(LDLIBS)
+
 sim_device: link/sim_device.c $(APP)/console_link.c $(APP)/console_link.h
 	$(CC) $(CFLAGS) -Wextra -I$(APP) -o $@ link/sim_device.c $(APP)/console_link.c
 
@@ -157,6 +160,7 @@ check: all
 	./test_link
 	./test_wifi_sup
 	./test_dm_picker
+	./test_tz
 	$(MAKE) --no-print-directory run-test-meshy
 	@if command -v node >/dev/null 2>&1; then node link/check_page_inject.js; \
 	 elif command -v gjs >/dev/null 2>&1; then gjs link/check_page_inject.js; \
@@ -178,6 +182,7 @@ check-quick: all
 	./test_link
 	./test_wifi_sup
 	./test_dm_picker
+	./test_tz
 	$(MAKE) --no-print-directory run-test-meshy
 	@if command -v node >/dev/null 2>&1; then node link/check_page_inject.js; \
 	 elif command -v gjs >/dev/null 2>&1; then gjs link/check_page_inject.js; \
