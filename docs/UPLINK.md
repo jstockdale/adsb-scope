@@ -1499,3 +1499,13 @@ transfer, is the suspect, and the test of it is reads through PSRAM buffers
 compared against known contents under WiFi load. The card also carries
 `boot_*` folders and `dir_backup.bin` files that no firmware in this
 repository writes.
+
+**Does a read return the sector asked for? (`sdreadcheck`, 2026-12-22).** On
+the indoor unit, card idle (no logging), WiFi idle: with the SD path of
+`main` 9,061 reads, and with the SD path from before 5f53401 (a bounce
+buffer from the heap per transfer) 24,820 reads, each of a FAT or root
+directory sector into an internal DMA buffer, an aligned PSRAM buffer or a
+misaligned one, after a read of other sectors: none differed from the
+reference. A read does not, by itself, return another sector's data; the
+damage on that card needs something more (concurrent writes, WiFi load,
+memory pressure). Next: the same under a WiFi flood with logging running.

@@ -552,6 +552,7 @@ static void cmd_help(void) {
         "  \033[32mdf\033[0m                show SD card free space\n"
         "  \033[32msdtest\033[0m [s]        write, read back and compare on the SD card for s seconds (60); error counters\n"
         "  \033[32msdraw\033[0m <lba> [n]     n raw sectors of the card, read-only (forensics; adsb-sdimage.py)\n"
+        "  \033[32msdreadcheck\033[0m [s]   read-only: do reads return the sector asked for, through every kind of buffer? (30 s)\n"
         "  \033[32mmount\033[0m             mount SD card\n"
         "  \033[32munmount\033[0m           safely unmount SD card\n"
         "\n"
@@ -2289,6 +2290,113 @@ static void cmd_sdraw(const char *a_lba, const char *a_count) {
     free(buf); free(line);
 }
 
+// ── sdreadcheck: does a read return the sector asked for? (read-only) ──
+// sdreadcheck [s]   for s seconds (30): reads the first 256 sectors of FAT1
+// and the root directory's first cluster twice into an internal DMA buffer
+// (the reference), then alternates a read of random sectors elsewhere on the
+// card ("noise", 1-8 sectors) with a re-read of a random reference sector,
+// each into one of three kinds of buffer - internal DMA (read in place),
+// PSRAM aligned to the cache line (read through sdspi's block buffer),
+// PSRAM misaligned by 4 (through sdmmc_cmd's bounce buffer) - and compares
+// it with the reference. Nothing is written, so any difference is the read
+// path returning the wrong data; whether the wrong data is the noise sector
+// read just before is printed too (data crossing from one read to the next,
+// what a corrupted card examined in 2026-12 suggested: log rows in FAT
+// sectors).
+#define SDRC_TARGETS 288
+static void cmd_sdreadcheck(const char *a_secs) {
+    if (!sd_card_handle) { printf("  sdreadcheck: no card mounted\n"); return; }
+    const int secs = a_secs ? atoi(a_secs) : 30;
+    const uint32_t card_sectors = (uint32_t)sd_card_handle->csd.capacity;
+    uint8_t *dma = heap_caps_aligned_alloc(64, 8 * 512, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
+    uint8_t *ps  = heap_caps_aligned_alloc(128, 8 * 512 + 128, MALLOC_CAP_SPIRAM);
+    uint32_t *lba = heap_caps_malloc(SDRC_TARGETS * sizeof(uint32_t), MALLOC_CAP_SPIRAM);
+    uint32_t *ref = heap_caps_malloc(SDRC_TARGETS * sizeof(uint32_t), MALLOC_CAP_SPIRAM);
+    uint8_t *last_noise = heap_caps_malloc(8 * 512, MALLOC_CAP_SPIRAM);
+    if (!dma || !ps || !lba || !ref || !last_noise) { printf("  sdreadcheck: no memory\n"); goto out; }
+    // where the FAT and the root directory are
+    uint32_t part = 0;
+    if (!sd_io_take(5000)) { printf("  sdreadcheck: SD busy\n"); goto out; }
+    esp_err_t err = sdmmc_read_sectors(sd_card_handle, dma, 0, 1);
+    if (err == ESP_OK && dma[0] != 0xEB && dma[0] != 0xE9) {
+        for (int i = 0; i < 4; i++) {
+            const uint8_t *e = dma + 446 + 16 * i;
+            if (e[4] == 0x0B || e[4] == 0x0C) { memcpy(&part, e + 8, 4); break; }
+        }
+        err = sdmmc_read_sectors(sd_card_handle, dma, part, 1);
+    }
+    sd_io_give();
+    if (err != ESP_OK || dma[510] != 0x55 || dma[511] != 0xAA) { printf("  sdreadcheck: no FAT boot sector (0x%x)\n", err); goto out; }
+    uint16_t rsv; memcpy(&rsv, dma + 14, 2);
+    uint32_t fatsz, root; memcpy(&fatsz, dma + 36, 4); memcpy(&root, dma + 44, 4);
+    const uint8_t spc = dma[13], nfats = dma[16];
+    const uint32_t fat1 = part + rsv, data0 = part + rsv + nfats * fatsz;
+    for (int i = 0; i < 256; i++) lba[i] = fat1 + (uint32_t)i;
+    for (int i = 256; i < SDRC_TARGETS; i++) lba[i] = data0 + (root - 2) * spc + (uint32_t)(i - 256) % spc;
+    // the reference, twice
+    for (int pass = 0; pass < 2; pass++) {
+        for (int i = 0; i < SDRC_TARGETS; i++) {
+            if (!sd_io_take(5000)) { printf("  sdreadcheck: SD busy\n"); goto out; }
+            err = sdmmc_read_sectors(sd_card_handle, dma, lba[i], 1);
+            sd_io_give();
+            if (err != ESP_OK) { printf("  sdreadcheck: reference read of %lu failed (0x%x)\n", (unsigned long)lba[i], err); goto out; }
+            const uint32_t c = CRC32_FINAL(crc32_update(CRC32_INIT, dma, 512));
+            if (pass == 0) ref[i] = c;
+            else if (ref[i] != c) printf("  sdreadcheck: REFERENCE DIFFERS on the second read of sector %lu (%08lx, %08lx)\n",
+                                         (unsigned long)lba[i], (unsigned long)ref[i], (unsigned long)c);
+        }
+        vTaskDelay(1);
+    }
+    printf("  sdreadcheck: %d s; FAT at %lu, root at %lu; %d reference sectors, 3 kinds of buffer...\n",
+           secs, (unsigned long)fat1, (unsigned long)(data0 + (root - 2) * spc), SDRC_TARGETS);
+    static const char *kind_name[3] = { "internal DMA", "PSRAM aligned", "PSRAM +4" };
+    uint32_t reads[3] = {0}, bad[3] = {0}, crossed = 0, errors = 0, n_noise = 0;
+    const int64_t end = esp_timer_get_time() + (int64_t)secs * 1000000;
+    while (esp_timer_get_time() < end) {
+        // noise: 1-8 sectors somewhere else on the card
+        const uint32_t nn = 1 + esp_random() % 8;
+        const uint32_t nl = part + esp_random() % (card_sectors - part - 8);
+        const int nk = esp_random() % 3;
+        uint8_t *nb = nk == 0 ? dma : nk == 1 ? ps : ps + 4;
+        if (!sd_io_take(5000)) continue;
+        err = sdmmc_read_sectors(sd_card_handle, nb, nl, nn);
+        sd_io_give();
+        if (err != ESP_OK) { errors++; continue; }
+        memcpy(last_noise, nb, nn * 512);
+        n_noise = nn;
+        // a reference sector
+        const int t = esp_random() % SDRC_TARGETS;
+        const int k = esp_random() % 3;
+        uint8_t *b = k == 0 ? dma : k == 1 ? ps : ps + 4;
+        memset(b, 0xA5, 512);
+        if (!sd_io_take(5000)) continue;
+        err = sdmmc_read_sectors(sd_card_handle, b, lba[t], 1);
+        sd_io_give();
+        if (err != ESP_OK) { errors++; continue; }
+        reads[k]++;
+        const uint32_t c = CRC32_FINAL(crc32_update(CRC32_INIT, b, 512));
+        if (c != ref[t]) {
+            bad[k]++;
+            bool cross = false;
+            for (uint32_t j = 0; j < n_noise; j++) if (!memcmp(b, last_noise + j * 512, 512)) cross = true;
+            if (cross) crossed++;
+            if (bad[0] + bad[1] + bad[2] <= 10)
+                printf("  sdreadcheck: MISMATCH sector %lu into %s: %08lx, expected %08lx%s; first bytes %02x %02x %02x %02x %02x %02x %02x %02x\n",
+                       (unsigned long)lba[t], kind_name[k], (unsigned long)c, (unsigned long)ref[t],
+                       cross ? " - it is the noise sector read just before" : "",
+                       b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]);
+        }
+        if (((reads[0] + reads[1] + reads[2]) & 63) == 0) vTaskDelay(1);
+    }
+    printf("  sdreadcheck: %lu reads compared (%lu internal DMA, %lu PSRAM aligned, %lu PSRAM +4): "
+           "%lu wrong (%lu, %lu, %lu), %lu of them the previous read's data; %lu read errors\n",
+           (unsigned long)(reads[0] + reads[1] + reads[2]), (unsigned long)reads[0], (unsigned long)reads[1], (unsigned long)reads[2],
+           (unsigned long)(bad[0] + bad[1] + bad[2]), (unsigned long)bad[0], (unsigned long)bad[1], (unsigned long)bad[2],
+           (unsigned long)crossed, (unsigned long)errors);
+out:
+    free(dma); free(ps); free(lba); free(ref); free(last_noise);
+}
+
 // ── verify_crc32 command ─────────────────────────────────────────────
 
 static void cmd_verify_crc32(const char *path, const char *expected_hex) {
@@ -2623,6 +2731,8 @@ static void dispatch_command(char *line) {
         cmd_sdtest(arg1);
     } else if (strcmp(cmd, "sdraw") == 0) {
         cmd_sdraw(arg1, arg2);
+    } else if (strcmp(cmd, "sdreadcheck") == 0) {
+        cmd_sdreadcheck(arg1);
     } else if (strcmp(cmd, "cd") == 0) {
         if (arg1) {
             if (sd_io_take(5000)) { cmd_cd(arg1); sd_io_give(); }
