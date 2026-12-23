@@ -344,6 +344,75 @@ static void test_utf8_truncation_boundaries(void) {
     CHECK(is_valid_utf8(cands[0].label));
 }
 
+static void test_meshcore_and_meshtastic_ui_stats(void) {
+    char buf[192];
+
+    // 1) MeshCore RF summaries: fractional kHz (62.5k) and whole kHz (125k, 250k)
+    meshy_format_mc_rf_summary(910525000u, 62500u, 7, buf, sizeof(buf));
+    CHECK_STREQ(buf, "910.525 MHz  62.5k  SF7");
+
+    meshy_format_mc_rf_summary(915075000u, 125000u, 9, buf, sizeof(buf));
+    CHECK_STREQ(buf, "915.075 MHz  125k  SF9");
+
+    meshy_format_mc_rf_summary(915800000u, 250000u, 10, buf, sizeof(buf));
+    CHECK_STREQ(buf, "915.800 MHz  250k  SF10");
+
+    // 2) MeshCore active stats header (Bay Area us-ca)
+    meshy_ui_stats_info_t info;
+    memset(&info, 0, sizeof(info));
+    info.mc_mode     = true;
+    info.running     = true;
+    info.freq_mhz    = 910.525f;
+    info.rx_decoded  = 12;
+    info.known_nodes = 4;
+    info.tx_packets  = 3;
+    info.tx_power    = 22;
+    info.mc_net_name = "us-ca";
+    info.mc_freq_hz  = 910525000u;
+    info.mc_bw_hz    = 62500u;
+    info.mc_sf       = 7;
+    meshy_format_ui_stats(&info, buf, sizeof(buf));
+    CHECK_STREQ(buf, "MeshCore | us-ca | 22dBm\n910.525 MHz  62.5k SF7  ACTIVE\nRX: 12  Contacts: 4  TX: 3");
+
+    // 3) MeshCore stopped: freq_mhz == 0 falls back to mc_freq_hz, whole kHz BW
+    info.running     = false;
+    info.freq_mhz    = 0.0f;
+    info.mc_net_name = "au-mid";
+    info.mc_freq_hz  = 915075000u;
+    info.mc_bw_hz    = 125000u;
+    info.mc_sf       = 9;
+    meshy_format_ui_stats(&info, buf, sizeof(buf));
+    CHECK_STREQ(buf, "MeshCore | au-mid | 22dBm\n915.075 MHz  125k SF9  STOPPED\nRX: 12  Contacts: 4  TX: 3");
+
+    // 4) Meshtastic active stats header without freq slot override
+    memset(&info, 0, sizeof(info));
+    info.mc_mode           = false;
+    info.running           = true;
+    info.freq_mhz          = 906.875f;
+    info.rx_decoded        = 55;
+    info.known_nodes       = 9;
+    info.tx_packets        = 2;
+    info.tx_power          = 22;
+    info.mt_region         = "US";
+    info.mt_preset         = "MediumFast";
+    info.mt_role           = "CLIENT";
+    info.mt_freq_slot      = 0;
+    info.mt_extra_channels = 1;
+    meshy_format_ui_stats(&info, buf, sizeof(buf));
+    CHECK_STREQ(buf, "Meshtastic | US MediumFast CLIENT 22dBm\n906.875 MHz  ACTIVE  +1 ch\nRX: 55  Nodes: 9  TX: 2");
+
+    // 5) Meshtastic with explicit freq slot override
+    info.mt_freq_slot = 20;
+    info.running = false;
+    meshy_format_ui_stats(&info, buf, sizeof(buf));
+    CHECK_STREQ(buf, "Meshtastic | US MediumFast CLIENT 22dBm slot:20\n906.875 MHz  STOPPED  +1 ch\nRX: 55  Nodes: 9  TX: 2");
+
+    // 6) Null/zero safety
+    CHECK(meshy_format_ui_stats(NULL, buf, sizeof(buf)) == 0);
+    CHECK(meshy_format_ui_stats(&info, NULL, 10) == 0);
+    CHECK(meshy_format_ui_stats(&info, buf, 0) == 0);
+}
+
 static void test_empty_and_null_inputs(void) {
     meshy_dm_candidate_t out[4];
     int with_key = 99;
@@ -362,6 +431,7 @@ int main(void) {
     test_meshcore_formatting();
     test_find_badge_and_ui_helpers();
     test_utf8_truncation_boundaries();
+    test_meshcore_and_meshtastic_ui_stats();
     test_empty_and_null_inputs();
     printf("test_dm_picker: %d checks, 0 failed\n", g_checks);
     return 0;
