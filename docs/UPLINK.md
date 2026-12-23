@@ -1030,7 +1030,8 @@ could be stored.
   level in the last scan), `wifi add <name> [password]` (quotes around a
   name with spaces; no password: open network), `wifi remove <n>`,
   `wifi prio <n> <position>`, `wifi use <n>` (switch now; kept until that
-  link is lost), `wifi scan`, `wifi cycle` (power the C6 down and up).
+  link is lost), `wifi scan`, `wifi cycle` (power-cycle the C6: since
+  2026-12-23 an orderly restart of the device, see below).
   `wifi ssid` / `wifi pass` still set network 1. Log lines: `WIFI: Connecting to <name> (-61
   dBm)`, `WIFI: Connected, IP: ...` (unchanged), `WIFI: Connection lost
   (reason N)`, `WIFI: No saved network could be joined - next try in 60 s
@@ -1061,6 +1062,58 @@ esp_wifi does natively (`esp_wifi_scan_start` with hidden networks,
 screen. First things to look at on a device: the `WIFI:` lines after
 boot, `wifi list`, and what happens when the access point is switched
 off for a few minutes and on again.
+
+**A C6 power cycle does not come back (2026-12-23, unit 2).** `wifi cycle`
+powered the C6 down and up, and `wifi off` / `wifi on` did the same:
+afterwards every write on the SDIO link timed out (`sdmmc_send_cmd
+returned 0x107`, `Unrecoverable host sdio state`), `Req_WifiStart` got no
+answer, and WiFi stayed dead until the next boot. ESP-Hosted 2.12.3 sets
+the SDIO link up once, at boot (card init, then the C6's INIT event); a
+C6 that restarts is not met again. So `wifi off` now stops the radio and
+leaves the C6 powered (`wifi on` starts it again over the same link), and
+`wifi cycle` - and the automatic cycle, still off - is an orderly restart
+of the device (shutdown handlers close the logs and unmount the card; the
+boot resets the C6).
+
+**MQTTS through outages (2026-12-23, unit 2, ADS-B on).** With
+`wifi blackhole <s>` (a console test aid: for s seconds the gateway is
+the device itself, so what goes beyond the LAN is dropped without an
+error - a half-open connection, as after a NAT forgets it or an upstream
+outage):
+- *4 minutes of a dead route:* the client found out after 13.5 s (a write
+  that did not finish within its 10 s network timeout), tried again at
+  once, after 5 s twice, then every 30 s; it was connected again 5 s after
+  the route came back (a GOT_IP event that setting the gateway raises
+  made it try at once; after a real outage it is the next try, at most
+  30 s). The batches of those 13.5 s were lost: aircraft are QoS 0, and a
+  publish into a dead connection succeeds. Nothing else lost, no error
+  beyond the transport's, heap flat.
+- *`wifi off` for 2 minutes, `wifi on`:* associated 3.5 s after `on`,
+  connected to the broker 2 s after the address.
+- *`wifi cycle`:* restarted; the broker reached 20 s after the restart.
+The access point itself switched off is not tested yet.
+
+**No DHCP address with ADS-B on at boot (unit 2, 2026-12-22/23).** Unit 2
+associated, waited 15 s for an address, left, and did so again until the
+next boot - with ADS-B on at boot only, on coh9 too. The STA interface's
+MAC address was 00:00:00:00:00:00 (the radio's: cc:ba:97:f9:39:d4), so
+every DHCP DISCOVER carried a zero client address and no OFFER came back;
+data went both ways otherwise (ESP-Hosted's packet counters: frames in and
+out, no flow-control drops), and the DHCP client sat in SELECTING. The
+interface gets its MAC once, at STA_START, from an RPC to the C6
+(esp_wifi_get_mac), and that RPC sometimes answers zeros with success.
+At first this looked like a clash with the scan our own STA_START handler
+starts at the same moment; logged at the RPC, it is not: with our handler
+moved after ESP-WiFi-Remote's (so the scan only starts once the MAC is
+in), the zero still came back on 1 boot in 6 with nothing else in flight,
+at the same millisecond as boots that got the real MAC, and 4 boots in 8
+of a run without the logging. Asked again 2.4 s later, the C6 always gave
+the real MAC. So it is the C6's answer right after STA_START; whether a
+boot gets it is chance, and ADS-B starting up only makes it likelier. The
+supervisor compares the interface's MAC with the radio's before each
+connect and corrects it: every zero boot logged the correction and had an
+address 1.5-3 s later; forced to zeros mid-run, the next connect corrected
+it and had an address 1 s later, the broker 2.5 s after that.
 
 ### 9.11 Meshtastic direct messages in Meshtastic's own encryption (coh8)
 
@@ -1509,3 +1562,37 @@ misaligned one, after a read of other sectors: none differed from the
 reference. A read does not, by itself, return another sector's data; the
 damage on that card needs something more (concurrent writes, WiFi load,
 memory pressure). Next: the same under a WiFi flood with logging running.
+
+**Unit 2's 14 h soak (2026-12-23).** `main` as of 0de4569 (the SD DMA fix,
+before `sdreadcheck`), ADS-B and Meshy logging on, MQTTS on: a `sdtest`,
+`df` and listing of `/sdcard/logs` every 15 minutes, and a three-minute
+UDP flood of the WiFi link every hour. 54 of 54 checks clean, 13 floods,
+no reset, no SD error; MQTTS one connection for the whole 13.8 h, 18,075
+batches, none lost; the internal DMA heap's lowest point 13.6 kB, back to
+66.9 kB free (31.7 kB in one block) after each flood. ESP-Hosted dropped
+about 500 receive streams of 14-16 kB during floods for want of memory
+(counted, where it used to assert). The listing of `/sdcard/logs` (3,086
+entries) set off the task watchdog every time: console output waits for
+the UART in a loop, 4.5 ms a line, and `ls` held CPU 0 for 14 s; `ls` now
+pauses 5 ms in every 50 and no longer stats folders. Unit 2's card has
+3,024 `boot_*` folders in `/logs` too, numbered up to 3150 where its boot
+counter stands at 3201: written by a firmware before this repository.
+
+**Writing the card at every boot (2026-12-23).** `sd_config_init` rewrote
+`/sdcard/.adsb-scope.conf` with `"w"` at every boot, to count boots. The
+console's `sdwrites` (every `sdmmc_write_sectors`, wrapped at link time,
+listed by region) on unit 2, logging not yet started, two boots each:
+
+| | writes at boot | FAT1 | FAT2 | reserved (FSInfo) | data |
+|---|---|---|---|---|---|
+| `"w"` (up to now) | 8 | 2 (sector 0) | 2 (sector 0) | 1 | 3 |
+| in place (`"r+"`, same length) | 2 | 0 | 0 | 0 | 2 |
+
+Truncating frees the file's cluster and allocating takes one again, each a
+change to FAT sector 0 written to both FATs - the sector that also holds
+the root directory's chain. A supply that drops at boot (one unit's did,
+every few seconds) was a write to the FAT at every boot. The file is now
+written in place when its length does not change, the usual case (the
+counter is fixed width), and with `"w"` only when it does (a new device or
+a firmware name of another length): a boot writes the file's sector and
+its directory entry, nothing in the FATs.

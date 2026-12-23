@@ -69,6 +69,8 @@
 #include "console_link.h"
 #include "wifi_hosted_api.h"
 #include "sdkconfig.h"
+#include "lwip/tcpip.h"     // wifi blackhole: the test aid below
+#include "lwip/netif.h"
 #if CONFIG_ESP_CONSOLE_UART
 #include "hal/uart_ll.h"
 #include "esp_private/periph_ctrl.h"
@@ -553,6 +555,7 @@ static void cmd_help(void) {
         "  \033[32msdtest\033[0m [s]        write, read back and compare on the SD card for s seconds (60); error counters\n"
         "  \033[32msdraw\033[0m <lba> [n]     n raw sectors of the card, read-only (forensics; adsb-sdimage.py)\n"
         "  \033[32msdreadcheck\033[0m [s]   read-only: do reads return the sector asked for, through every kind of buffer? (30 s)\n"
+        "  \033[32msdwrites\033[0m [reset]  the writes to the card since boot, by region (FAT1, FAT2, data)\n"
         "  \033[32mmount\033[0m             mount SD card\n"
         "  \033[32munmount\033[0m           safely unmount SD card\n"
         "\n"
@@ -610,6 +613,68 @@ static void cmd_help(void) {
     );
 }
 
+// ── wifi blackhole: a test aid for the MQTT link ────────────────────
+// For s seconds the station's gateway is its own address: what it sends
+// beyond the LAN waits for an ARP answer that never comes and is dropped,
+// and nothing comes back, but the WiFi link, the IP address and every TCP
+// connection stay up and no error reaches a socket - the connection that
+// went dead without a FIN or a RST (a NAT that forgot it, an upstream
+// outage), which the client can only find out from its own keepalive.
+// (A gateway of 0.0.0.0, tried first, is not that: lwIP fails each send at
+// once with a routing error, which the client sees at its next write.)
+// Nothing outside the device changes, and the gateway comes back after s
+// seconds (or `wifi blackhole 0`; a reboot or a new DHCP lease also
+// restores it). Setting the gateway raises a GOT_IP event both ways, which
+// makes the MQTT feeder resume - a real outage has no such event.
+static ip4_addr_t s_bh_gw;
+static struct netif *s_bh_netif;
+static esp_timer_handle_t s_bh_timer;
+static void bh_set(void *on) {      // in the TCP/IP thread
+    if (on) {
+        struct netif *n = netif_default;
+        if (!n || s_bh_netif) return;
+        s_bh_netif = n;
+        s_bh_gw = *netif_ip4_gw(n);
+        netif_set_gw(n, netif_ip4_addr(n));
+    } else if (s_bh_netif) {
+        // unless DHCP has set a gateway of its own meanwhile
+        if (ip4_addr_cmp(netif_ip4_gw(s_bh_netif), netif_ip4_addr(s_bh_netif))) netif_set_gw(s_bh_netif, &s_bh_gw);
+        s_bh_netif = NULL;
+    }
+}
+static void bh_end(void *arg) {
+    (void)arg;
+    tcpip_callback(bh_set, NULL);
+    ESP_LOGW(CONSOLE_TAG, "wifi blackhole: the gateway is back");
+}
+static void cmd_wifi_blackhole(const char *a_secs) {
+    const int secs = a_secs ? atoi(a_secs) : -1;
+    if (secs < 0 || secs > 3600) { printf("  usage: wifi blackhole <seconds>     (0 ends it now; at most 3600)\n"); return; }
+    if (!s_bh_timer) {
+        const esp_timer_create_args_t a = { .callback = bh_end, .name = "wifi_bh" };
+        if (esp_timer_create(&a, &s_bh_timer) != ESP_OK) { printf("  wifi blackhole: no timer\n"); return; }
+    }
+    esp_timer_stop(s_bh_timer);
+    if (secs == 0) { bh_end(NULL); printf("  wifi blackhole: ended\n"); return; }
+    if (!netif_default) { printf("  wifi blackhole: no network interface up\n"); return; }
+    tcpip_callback(bh_set, (void *)1);
+    esp_timer_start_once(s_bh_timer, (uint64_t)secs * 1000000ULL);
+    ESP_LOGW(CONSOLE_TAG, "wifi blackhole: for %d s the gateway is this device - traffic beyond the LAN goes nowhere, silently", secs);
+}
+
+// For a command that prints for seconds: console output waits for the UART
+// in a loop, so a long listing keeps CPU 0 busy and IDLE0 out (the task
+// watchdog). Every 50 ms of that, give the other tasks 5 ms. A 1-tick pause
+// every 32 lines was tried on that card and the watchdog still fired.
+static void console_breathe(void) {
+    static int64_t last;
+    const int64_t now = esp_timer_get_time();
+    if (now - last < 50000) return;
+    fflush(stdout);
+    vTaskDelay(pdMS_TO_TICKS(5));
+    last = esp_timer_get_time();
+}
+
 static void cmd_ls(const char *path) {
     char resolved[128];
     resolve_path(path && path[0] ? path : s_cwd, resolved, sizeof(resolved));
@@ -627,6 +692,18 @@ static void cmd_ls(const char *path) {
     long long total_size = 0;
 
     while ((entry = readdir(dir)) != NULL) {
+        // A big directory (one card has 3,000 boot_* folders) took 14 s
+        // here and starved IDLE0 into the task watchdog: console output
+        // waits for the UART in a loop (no driver), 4.5 ms a line at
+        // 115200. Pause now and then, and skip the stat() for folders: the
+        // FAT VFS fills d_type, and each stat() searches the directory again.
+        console_breathe();
+        if (entry->d_type == DT_DIR) {
+            printf("  \033[34m%-32s\033[0m  <dir>\n", entry->d_name);
+            count++;
+            continue;
+        }
+
         char fpath[384];
         snprintf(fpath, sizeof(fpath), "%s/%s", resolved, entry->d_name);
 
@@ -2290,6 +2367,122 @@ static void cmd_sdraw(const char *a_lba, const char *a_count) {
     free(buf); free(line);
 }
 
+// ── The FAT32 layout of the card, for the SD diagnostics (read-only) ──
+// Card-absolute sector numbers. Reads the MBR, then the partition's boot
+// sector (a card formatted without a partition table has the boot sector
+// at 0). dma: a 512-byte DMA buffer; under the SD lock.
+typedef struct {
+    uint32_t part;     // the boot sector
+    uint32_t fat1;     // first sector of FAT1
+    uint32_t fatsz;    // sectors per FAT
+    uint8_t  nfats;
+    uint8_t  spc;      // sectors per cluster
+    uint32_t data0;    // first sector of cluster 2
+    uint32_t root;     // the root directory's first cluster
+} sd_layout_t;
+static esp_err_t sd_layout_read(uint8_t *dma, sd_layout_t *L) {
+    memset(L, 0, sizeof(*L));
+    esp_err_t err = sdmmc_read_sectors(sd_card_handle, dma, 0, 1);
+    if (err == ESP_OK && dma[0] != 0xEB && dma[0] != 0xE9) {
+        for (int i = 0; i < 4; i++) {
+            const uint8_t *e = dma + 446 + 16 * i;
+            if (e[4] == 0x0B || e[4] == 0x0C) { memcpy(&L->part, e + 8, 4); break; }
+        }
+        err = sdmmc_read_sectors(sd_card_handle, dma, L->part, 1);
+    }
+    if (err != ESP_OK) return err;
+    if (dma[510] != 0x55 || dma[511] != 0xAA || dma[13] == 0 || dma[16] == 0) return ESP_ERR_INVALID_RESPONSE;
+    uint16_t rsv; memcpy(&rsv, dma + 14, 2);
+    memcpy(&L->fatsz, dma + 36, 4); memcpy(&L->root, dma + 44, 4);
+    if (L->fatsz == 0) return ESP_ERR_INVALID_RESPONSE;   // FAT12/16: no 32-bit FAT size, no root cluster
+    L->spc = dma[13]; L->nfats = dma[16];
+    L->fat1 = L->part + rsv;
+    L->data0 = L->fat1 + (uint32_t)L->nfats * L->fatsz;
+    return ESP_OK;
+}
+
+// ── sdwrites: the writes to the card since boot (a diagnostic) ──────
+// Every sdmmc_write_sectors call - FatFs, USB mass storage - passes through
+// here (the link wraps it, main/CMakeLists.txt). The first SDW_LOG are kept
+// with their time; `sdwrites` lists them by region (reserved area, FAT1,
+// FAT2, data cluster), so that what a boot or a setting writes to the card
+// can be seen, not guessed. `sdwrites reset` starts again.
+#define SDW_LOG 128
+typedef struct { uint32_t lba; uint16_t n; uint16_t err; uint32_t ms; } sdw_ent_t;
+static sdw_ent_t s_sdw_log[SDW_LOG];
+static uint32_t s_sdw_calls, s_sdw_sectors, s_sdw_errors;
+static portMUX_TYPE s_sdw_mux = portMUX_INITIALIZER_UNLOCKED;
+esp_err_t __real_sdmmc_write_sectors(sdmmc_card_t *card, const void *src, size_t start, size_t n);
+esp_err_t __wrap_sdmmc_write_sectors(sdmmc_card_t *card, const void *src, size_t start, size_t n) {
+    const esp_err_t err = __real_sdmmc_write_sectors(card, src, start, n);
+    const uint32_t ms = (uint32_t)(esp_timer_get_time() / 1000);
+    portENTER_CRITICAL_SAFE(&s_sdw_mux);
+    if (s_sdw_calls < SDW_LOG)
+        s_sdw_log[s_sdw_calls] = (sdw_ent_t){ (uint32_t)start, (uint16_t)(n > 0xFFFF ? 0xFFFF : n), (uint16_t)err, ms };
+    s_sdw_calls++;
+    s_sdw_sectors += n;
+    if (err != ESP_OK) s_sdw_errors++;
+    portEXIT_CRITICAL_SAFE(&s_sdw_mux);
+    return err;
+}
+static void cmd_sdwrites(const char *arg) {
+    if (arg && strcmp(arg, "reset") == 0) {
+        portENTER_CRITICAL(&s_sdw_mux);
+        s_sdw_calls = s_sdw_sectors = s_sdw_errors = 0;
+        portEXIT_CRITICAL(&s_sdw_mux);
+        printf("  sdwrites: counting from now\n");
+        return;
+    }
+    if (!sd_card_handle) { printf("  sdwrites: no card mounted\n"); return; }
+    sdw_ent_t *log = heap_caps_malloc(sizeof(s_sdw_log), MALLOC_CAP_SPIRAM);
+    uint8_t *dma = heap_caps_aligned_alloc(64, 512, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
+    if (!log || !dma) { printf("  sdwrites: no memory\n"); goto out; }
+    portENTER_CRITICAL(&s_sdw_mux);
+    const uint32_t calls = s_sdw_calls, sectors = s_sdw_sectors, errors = s_sdw_errors;
+    memcpy(log, s_sdw_log, sizeof(s_sdw_log));
+    portEXIT_CRITICAL(&s_sdw_mux);
+    sd_layout_t L;
+    if (!sd_io_take(5000)) { printf("  sdwrites: SD busy\n"); goto out; }
+    const esp_err_t lerr = sd_layout_read(dma, &L);
+    sd_io_give();
+    printf("  sdwrites: %lu writes, %lu sectors, %lu failed, since %s\n", (unsigned long)calls,
+           (unsigned long)sectors, (unsigned long)errors, "boot or the last `sdwrites reset`");
+    if (lerr != ESP_OK) printf("  (no FAT32 layout: 0x%x - regions not named)\n", lerr);
+    else printf("  layout: boot sector %lu, FAT1 %lu, FAT2 %lu (%lu sectors each), cluster 2 at %lu, %u sectors a cluster\n",
+                (unsigned long)L.part, (unsigned long)L.fat1, (unsigned long)(L.fat1 + L.fatsz), (unsigned long)L.fatsz,
+                (unsigned long)L.data0, L.spc);
+    uint32_t n_rsv = 0, n_fat[2] = {0}, n_data = 0;
+    const uint32_t shown = calls < SDW_LOG ? calls : SDW_LOG;
+    for (uint32_t i = 0; i < shown; i++) {
+        const sdw_ent_t *e = &log[i];
+        char where[64];
+        if (lerr != ESP_OK) snprintf(where, sizeof(where), "-");
+        else if (e->lba < L.part) { snprintf(where, sizeof(where), "before the partition (MBR)"); n_rsv++; }
+        else if (e->lba < L.fat1) { snprintf(where, sizeof(where), "reserved +%lu", (unsigned long)(e->lba - L.part)); n_rsv++; }
+        else if (e->lba < L.data0) {
+            const uint32_t k = (e->lba - L.fat1) / L.fatsz, off = (e->lba - L.fat1) % L.fatsz;
+            snprintf(where, sizeof(where), "FAT%lu sector %lu (clusters %lu-)", (unsigned long)k + 1,
+                     (unsigned long)off, (unsigned long)off * 128);
+            if (k < 2) n_fat[k]++;
+        } else {
+            snprintf(where, sizeof(where), "cluster %lu +%lu", (unsigned long)(2 + (e->lba - L.data0) / L.spc),
+                     (unsigned long)((e->lba - L.data0) % L.spc));
+            n_data++;
+        }
+        printf("  %4lu  %8lu.%03lu s  sector %10lu x%-3u  %s%s\n", (unsigned long)i + 1,
+               (unsigned long)(e->ms / 1000), (unsigned long)(e->ms % 1000), (unsigned long)e->lba, e->n, where,
+               e->err ? "  FAILED" : "");
+        console_breathe();
+    }
+    if (lerr == ESP_OK)
+        printf("  of the %lu listed: %lu reserved area, %lu FAT1, %lu FAT2, %lu data%s\n", (unsigned long)shown,
+               (unsigned long)n_rsv, (unsigned long)n_fat[0], (unsigned long)n_fat[1], (unsigned long)n_data,
+               calls > SDW_LOG ? " (only the first are kept)" : "");
+out:
+    heap_caps_free(log);
+    heap_caps_free(dma);
+}
+
 // ── sdreadcheck: does a read return the sector asked for? (read-only) ──
 // sdreadcheck [s]   for s seconds (30): reads the first 256 sectors of FAT1
 // and the root directory's first cluster twice into an internal DMA buffer
@@ -2315,22 +2508,13 @@ static void cmd_sdreadcheck(const char *a_secs) {
     uint8_t *last_noise = heap_caps_malloc(8 * 512, MALLOC_CAP_SPIRAM);
     if (!dma || !ps || !lba || !ref || !last_noise) { printf("  sdreadcheck: no memory\n"); goto out; }
     // where the FAT and the root directory are
-    uint32_t part = 0;
+    sd_layout_t L;
     if (!sd_io_take(5000)) { printf("  sdreadcheck: SD busy\n"); goto out; }
-    esp_err_t err = sdmmc_read_sectors(sd_card_handle, dma, 0, 1);
-    if (err == ESP_OK && dma[0] != 0xEB && dma[0] != 0xE9) {
-        for (int i = 0; i < 4; i++) {
-            const uint8_t *e = dma + 446 + 16 * i;
-            if (e[4] == 0x0B || e[4] == 0x0C) { memcpy(&part, e + 8, 4); break; }
-        }
-        err = sdmmc_read_sectors(sd_card_handle, dma, part, 1);
-    }
+    esp_err_t err = sd_layout_read(dma, &L);
     sd_io_give();
-    if (err != ESP_OK || dma[510] != 0x55 || dma[511] != 0xAA) { printf("  sdreadcheck: no FAT boot sector (0x%x)\n", err); goto out; }
-    uint16_t rsv; memcpy(&rsv, dma + 14, 2);
-    uint32_t fatsz, root; memcpy(&fatsz, dma + 36, 4); memcpy(&root, dma + 44, 4);
-    const uint8_t spc = dma[13], nfats = dma[16];
-    const uint32_t fat1 = part + rsv, data0 = part + rsv + nfats * fatsz;
+    if (err != ESP_OK) { printf("  sdreadcheck: no FAT32 boot sector (0x%x)\n", err); goto out; }
+    const uint32_t part = L.part, root = L.root, fat1 = L.fat1, data0 = L.data0;
+    const uint8_t spc = L.spc;
     for (int i = 0; i < 256; i++) lba[i] = fat1 + (uint32_t)i;
     for (int i = 256; i < SDRC_TARGETS; i++) lba[i] = data0 + (root - 2) * spc + (uint32_t)(i - 256) % spc;
     // the reference, twice
@@ -2733,6 +2917,8 @@ static void dispatch_command(char *line) {
         cmd_sdraw(arg1, arg2);
     } else if (strcmp(cmd, "sdreadcheck") == 0) {
         cmd_sdreadcheck(arg1);
+    } else if (strcmp(cmd, "sdwrites") == 0) {
+        cmd_sdwrites(arg1);
     } else if (strcmp(cmd, "cd") == 0) {
         if (arg1) {
             if (sd_io_take(5000)) { cmd_cd(arg1); sd_io_give(); }
@@ -3182,9 +3368,12 @@ static void dispatch_command(char *line) {
             }
         } else if (strcmp(arg1, "cycle") == 0) {
             if (!g_settings.wifi_enabled) printf("  WiFi is disabled.\n");
-            else { printf("  Power-cycling the WiFi radio (C6)...\n"); wifi_hosted_cycle(); }
+            else { printf("  Power-cycling the WiFi radio (C6): an orderly restart of the device...\n"); fflush(stdout); wifi_hosted_cycle(); }
+        } else if (strcmp(arg1, "blackhole") == 0) {
+            cmd_wifi_blackhole(arg2);
         } else {
             printf("  usage: wifi [on|off|status|list|scan|cycle]\n"
+                   "         wifi blackhole <s>    test: s seconds of a dead route beyond the LAN, the link and connections left up\n"
                    "         wifi add <name> [password] | remove <n> | prio <n> <position> | use <n>\n"
                    "         wifi ssid <name> | pass <password>      (network 1, as before)\n");
         }

@@ -429,16 +429,34 @@ extern "C" void sd_config_init(void) {
     }
 
     // --- Write config ---
-    f = fopen(SD_CONFIG_PATH, "w");
-    if (f) {
-        fprintf(f, "# ADS-B Scope SD card configuration\n");
-        fprintf(f, "# Managed automatically — safe to edit by hand.\n");
-        fprintf(f, "boot_count=%08lu\n", (unsigned long)count);
-        fprintf(f, "devices=%s\n", devices);
-        fprintf(f, "firmware=%s\n", app->version);
-        fclose(f);
+    // In place when it keeps its length - the usual case, only boot_count
+    // (fixed width) changes - so that a boot does not touch the FAT. Opening
+    // with "w" truncates: the file's cluster is freed and another allocated,
+    // both FAT copies written, at every boot; on a unit whose supply drops
+    // every few seconds (seen) that is a FAT update every few seconds, and a
+    // supply that drops during one corrupts the card.
+    char text[512];
+    const int len = snprintf(text, sizeof(text),
+        "# ADS-B Scope SD card configuration\n"
+        "# Managed automatically — safe to edit by hand.\n"
+        "boot_count=%08lu\n"
+        "devices=%s\n"
+        "firmware=%s\n",
+        (unsigned long)count, devices, app->version);
+    if (len <= 0 || len >= (int)sizeof(text)) {
+        printf("[SD_CONFIG] Configuration too long - %s not written\n", SD_CONFIG_PATH);
     } else {
-        printf("[SD_CONFIG] Failed to write %s\n", SD_CONFIG_PATH);
+        struct stat st;
+        const bool same_size = stat(SD_CONFIG_PATH, &st) == 0 && S_ISREG(st.st_mode) && st.st_size == len;
+        f = fopen(SD_CONFIG_PATH, same_size ? "r+" : "w");
+        if (f) {
+            const bool ok = fwrite(text, 1, (size_t)len, f) == (size_t)len;
+            if (fclose(f) != 0 || !ok) printf("[SD_CONFIG] Failed to write %s\n", SD_CONFIG_PATH);
+            else printf("[SD_CONFIG] boot %lu: %s %s\n", (unsigned long)count,
+                        same_size ? "updated in place" : "rewritten", SD_CONFIG_PATH);
+        } else {
+            printf("[SD_CONFIG] Failed to write %s\n", SD_CONFIG_PATH);
+        }
     }
 
     s_sd_boot_count = count;

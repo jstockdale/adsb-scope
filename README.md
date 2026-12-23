@@ -155,6 +155,7 @@ df                show SD card free space
 sdtest [s]        write, read back and compare on the card for s seconds (60), with the FAT layer's retry/failure counters and the WiFi link's interrupts   (after coh9)
 sdraw <lba> [n]   n raw sectors of the card, read-only, CRC-checked lines for adsb-sdimage.py: images a damaged card's FAT metadata over the console, no card reader needed   (after coh9)
 sdreadcheck [s]   read-only: re-reads FAT and root-directory sectors through every kind of buffer, between reads of other sectors, and compares them with a reference: does a read return the sector asked for?   (after coh9)
+sdwrites [reset]  the writes to the card since boot (or the last reset), the first 128 with their time, by region: reserved area, FAT1, FAT2, data cluster   (after coh9)
 mount             mount SD card
 unmount           safely unmount SD card
 
@@ -169,6 +170,7 @@ meshy relay [on|off]             retransmit received packets by the rules of the
 meshy undecoded [on|off]         print packets that could not be decoded, header fields and all bytes
 usb [status]                     USB host status
 wifi [on|off|status|list|scan|cycle]      WiFi control and state
+wifi blackhole <s>                        test aid: for s seconds the gateway is the device itself, so traffic beyond the LAN goes nowhere without an error (a half-open connection); the link, the address and open connections stay up; 0 ends it   (after coh9)
 wifi add <name> [pw] | remove <n> | prio <n> <pos> | use <n>   saved networks, in priority order (up to 5)
 wifi ssid <n> | pass <pw>                 network 1, as before
 mqtt [on|off|status|server <h>|port <n>|user <u>|pass <p>|id <id>]   MQTT config
