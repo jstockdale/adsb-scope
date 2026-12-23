@@ -610,6 +610,19 @@ static void cmd_help(void) {
     );
 }
 
+// For a command that prints for seconds: console output waits for the UART
+// in a loop, so a long listing keeps CPU 0 busy and IDLE0 out (the task
+// watchdog). Every 50 ms of that, give the other tasks 5 ms. A 1-tick pause
+// every 32 lines was tried on that card and the watchdog still fired.
+static void console_breathe(void) {
+    static int64_t last;
+    const int64_t now = esp_timer_get_time();
+    if (now - last < 50000) return;
+    fflush(stdout);
+    vTaskDelay(pdMS_TO_TICKS(5));
+    last = esp_timer_get_time();
+}
+
 static void cmd_ls(const char *path) {
     char resolved[128];
     resolve_path(path && path[0] ? path : s_cwd, resolved, sizeof(resolved));
@@ -627,6 +640,18 @@ static void cmd_ls(const char *path) {
     long long total_size = 0;
 
     while ((entry = readdir(dir)) != NULL) {
+        // A big directory (one card has 3,000 boot_* folders) took 14 s
+        // here and starved IDLE0 into the task watchdog: console output
+        // waits for the UART in a loop (no driver), 4.5 ms a line at
+        // 115200. Pause now and then, and skip the stat() for folders: the
+        // FAT VFS fills d_type, and each stat() searches the directory again.
+        console_breathe();
+        if (entry->d_type == DT_DIR) {
+            printf("  \033[34m%-32s\033[0m  <dir>\n", entry->d_name);
+            count++;
+            continue;
+        }
+
         char fpath[384];
         snprintf(fpath, sizeof(fpath), "%s/%s", resolved, entry->d_name);
 
