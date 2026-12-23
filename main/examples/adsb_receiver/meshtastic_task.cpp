@@ -180,25 +180,47 @@ extern "C" uint32_t meshy_own_node_num(void) { return meshy_our_node(); }
 // in NVS (namespace of the Meshtastic channels, key "mc_seed"). The public key
 // and the number shown for it follow from the seed.
 #define MESHY_MC_SEED_KEY "mc_seed"
+// Reading NVS turns the flash cache off just as writing does, and PSRAM is
+// reached through that cache: from a task whose stack is in PSRAM either one
+// restarts the device (cache_utils.c:152, esp_task_stack_is_sane_cache_disabled).
+// meshy_start() runs on such tasks (the LVGL task, when the Meshy settings
+// restart the radio): the read of the seed from there restarted the device
+// once the seed existed (before that NVS answers "not found" from RAM). So
+// both go through nvs_safe_run, and the seed passes through s_mc_seed_io, in
+// internal RAM, not through the caller's stack. Callers hold the control
+// lock (meshy_start), so one at a time.
+static uint8_t s_mc_seed_io[32];
+static bool    s_mc_seed_io_ok;
+static void meshy_mc_seed_load_now(void *arg) {
+    (void)arg;
+    s_mc_seed_io_ok = false;
+    nvs_handle_t nvs;
+    if (nvs_open(MESHY_CH_NVS_NAMESPACE, NVS_READONLY, &nvs) != ESP_OK) return;
+    size_t len = sizeof s_mc_seed_io;
+    esp_err_t err = nvs_get_blob(nvs, MESHY_MC_SEED_KEY, s_mc_seed_io, &len);
+    nvs_close(nvs);
+    s_mc_seed_io_ok = (err == ESP_OK && len == sizeof s_mc_seed_io);
+}
 static void meshy_mc_seed_save_now(void *arg) {
+    (void)arg;
     nvs_handle_t nvs;
     if (nvs_open(MESHY_CH_NVS_NAMESPACE, NVS_READWRITE, &nvs) != ESP_OK) return;
-    if (nvs_set_blob(nvs, MESHY_MC_SEED_KEY, arg, 32) == ESP_OK) nvs_commit(nvs);
+    if (nvs_set_blob(nvs, MESHY_MC_SEED_KEY, s_mc_seed_io, sizeof s_mc_seed_io) == ESP_OK) nvs_commit(nvs);
     nvs_close(nvs);
 }
 static bool meshy_mc_seed(uint8_t seed[32]) {
-    nvs_handle_t nvs;
-    if (nvs_open(MESHY_CH_NVS_NAMESPACE, NVS_READONLY, &nvs) == ESP_OK) {
-        size_t len = 32;
-        esp_err_t err = nvs_get_blob(nvs, MESHY_MC_SEED_KEY, seed, &len);
-        nvs_close(nvs);
-        if (err == ESP_OK && len == 32) return true;
+    if (nvs_safe_run(meshy_mc_seed_load_now, NULL) && s_mc_seed_io_ok) {
+        memcpy(seed, s_mc_seed_io, 32);
+        meshy::meshcore::secure_zero(s_mc_seed_io, sizeof s_mc_seed_io);
+        return true;
     }
     meshy::meshcore::Identity id;
     if (meshy::meshcore::generate_identity(id) != meshy::meshcore::Status::Ok) return false;
     memcpy(seed, id.seed, 32);
+    memcpy(s_mc_seed_io, id.seed, 32);
     meshy::meshcore::secure_zero(&id, sizeof id);
-    nvs_safe_run(meshy_mc_seed_save_now, seed);      // a flash write: on an internal-RAM stack
+    nvs_safe_run(meshy_mc_seed_save_now, NULL);      // a flash write: on an internal-RAM stack
+    meshy::meshcore::secure_zero(s_mc_seed_io, sizeof s_mc_seed_io);
     MESHY_LOGI("MeshCore identity created and saved");
     return true;
 }
@@ -1963,7 +1985,37 @@ extern "C" void meshy_set_hw(void *sx1262_ptr, void *xl9535_ptr) {
     s_xl9535 = static_cast<Cpp_Bus_Driver::Xl95x5 *>(xl9535_ptr);
 }
 
+// ── Start, stop and restart: one at a time ───────────────────────────
+// The console, the UI and boot all start, stop or restart the radio; the
+// control lock (recursive: a restart is a stop and a start) keeps two of them
+// from interleaving. Created at the first call (boot, from app_main); the
+// compare-and-swap covers a first call from two tasks at once.
+static SemaphoreHandle_t s_ctl_mutex;
+static void meshy_ctl_lock(void) {
+    if (!s_ctl_mutex) {
+        SemaphoreHandle_t m = xSemaphoreCreateRecursiveMutex();
+        SemaphoreHandle_t expected = NULL;
+        if (m && !__atomic_compare_exchange_n(&s_ctl_mutex, &expected, m, false,
+                                              __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            vSemaphoreDelete(m);
+    }
+    if (s_ctl_mutex) xSemaphoreTakeRecursive(s_ctl_mutex, portMAX_DELAY);
+}
+static void meshy_ctl_unlock(void) {
+    if (s_ctl_mutex) xSemaphoreGiveRecursive(s_ctl_mutex);
+}
+
+static bool meshy_start_locked(void);
+static void meshy_stop_locked(void);
+
 extern "C" bool meshy_start(void) {
+    meshy_ctl_lock();
+    bool ok = meshy_start_locked();
+    meshy_ctl_unlock();
+    return ok;
+}
+
+static bool meshy_start_locked(void) {
     if (s_running) return true;
     if (!s_sx1262 || !s_xl9535) {
         ESP_LOGE(TAG, "Hardware not initialized — call meshy_set_hw() first");
@@ -2101,6 +2153,12 @@ extern "C" bool meshy_start(void) {
 }
 
 extern "C" void meshy_stop(void) {
+    meshy_ctl_lock();
+    meshy_stop_locked();
+    meshy_ctl_unlock();
+}
+
+static void meshy_stop_locked(void) {
     if (!s_running) return;
     s_running = false;
     s_stats.running = false;
@@ -2120,11 +2178,63 @@ extern "C" void meshy_stop(void) {
     MESHY_LOGI("Meshy stopped");
 }
 
-extern "C" void meshy_restart(void) {
+static void meshy_restart_now(void) {
+    meshy_ctl_lock();
     MESHY_LOGI("Restarting with new settings...");
-    meshy_stop();
+    meshy_stop_locked();
     vTaskDelay(pdMS_TO_TICKS(100));  // let tasks fully clean up
-    meshy_start();
+    meshy_start_locked();
+    meshy_ctl_unlock();
+}
+
+// A restart takes about a second (the tasks stop, the radio is configured,
+// the key pair is checked). Asked for from a task whose stack is in PSRAM -
+// the UI's, every time a Meshy setting is tapped - it runs instead in a
+// short-lived task with an internal-RAM stack, so the screen does not freeze
+// and nothing in it runs on a PSRAM stack. Requests that come while one runs
+// are folded into one more restart, not queued one by one. From an internal
+// stack (the console) it runs at once, so what is printed after it is true.
+#define MESHY_RESTART_STACK 8192
+static uint32_t     s_restart_asked;
+static bool         s_restart_busy;
+static portMUX_TYPE s_restart_mux = portMUX_INITIALIZER_UNLOCKED;
+
+static void meshy_restart_task(void *arg) {
+    (void)arg;
+    for (;;) {
+        portENTER_CRITICAL(&s_restart_mux);
+        uint32_t asked = s_restart_asked;
+        portEXIT_CRITICAL(&s_restart_mux);
+        meshy_restart_now();
+        portENTER_CRITICAL(&s_restart_mux);
+        bool more = s_restart_asked != asked;
+        if (!more) s_restart_busy = false;
+        portEXIT_CRITICAL(&s_restart_mux);
+        if (!more) break;
+    }
+    vTaskDelete(NULL);
+}
+
+extern "C" void meshy_restart(void) {
+    int here;                                    // where this task's stack is
+    if (esp_ptr_internal(&here)) {
+        meshy_restart_now();
+        return;
+    }
+    portENTER_CRITICAL(&s_restart_mux);
+    s_restart_asked++;
+    bool start = !s_restart_busy;
+    if (start) s_restart_busy = true;
+    portEXIT_CRITICAL(&s_restart_mux);
+    if (!start) return;                          // the running one restarts once more
+    // xTaskCreate takes the stack from internal RAM
+    if (xTaskCreate(meshy_restart_task, "meshy_restart", MESHY_RESTART_STACK, NULL, 3, NULL) != pdPASS) {
+        ESP_LOGW(TAG, "no internal RAM for the restart task - restarting from the caller");
+        portENTER_CRITICAL(&s_restart_mux);
+        s_restart_busy = false;
+        portEXIT_CRITICAL(&s_restart_mux);
+        meshy_restart_now();                     // its NVS access goes through nvs_safe_run
+    }
 }
 
 extern "C" bool meshy_send_text(const char *text) {

@@ -1,10 +1,13 @@
 /*
  * nvs_safe.h - run NVS (flash) work from any task.
  *
- * Writing flash disables the cache through which PSRAM is reached. A task
- * whose stack is in PSRAM that writes NVS trips ESP-IDF's
+ * Writing flash - and reading it: esp_flash_read() does the same - disables
+ * the cache through which PSRAM is reached. A task whose stack is in PSRAM
+ * that writes or reads NVS trips ESP-IDF's
  * "esp_task_stack_is_sane_cache_disabled()" assert and restarts the
- * device. Even nvs_open(..., NVS_READWRITE) writes when the namespace is
+ * device. (A read NVS can answer from RAM - a key that does not exist - does
+ * not touch flash, which is how the MeshCore identity's read passed until
+ * the identity existed: the Meshy settings then restarted the device.) Even nvs_open(..., NVS_READWRITE) writes when the namespace is
  * new: that restarted coh4 to coh8 ~14 s into every boot (the console task).
  * Most application tasks here have PSRAM stacks (LVGL, Meshy, ...).
  *
