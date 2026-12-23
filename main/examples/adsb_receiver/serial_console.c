@@ -581,7 +581,7 @@ static void cmd_help(void) {
         "  \033[32mgain sweep\033[0m [secs|stop]  measure what each gain step yields\n"
         "\n"
         "  \033[33m── Config ──\033[0m\n"
-        "  \033[32mtimezone\033[0m [auto|UTC±N|info|reload|builtin]  show/set timezone or reload tzdata.bin\n"
+        "  \033[32mtimezone\033[0m [auto|UTC±N|info|reload|builtin]  show/set TZ or table\n"
         "  \033[32mheartbeat\033[0m [on|off|5-255] show/set console heartbeat\n"
         "  \033[32mbaud\033[0m [<speed> [stay|next]|ok|probe]  console speed for this session (always starts at 115200)\n"
         "  \033[32mntp\033[0m [server] [poll_s]  show/set NTP config\n"

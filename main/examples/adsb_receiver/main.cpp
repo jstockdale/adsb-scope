@@ -2735,13 +2735,11 @@ extern "C" const char *tz_sd_loaded_path(void) {
 }
 
 extern "C" void tz_use_builtin(void) {
-    tz_reset_table();
+    tz_reset_table();  // mutex-synchronized with tz_lookup(): safe to free immediately
     s_tz_ext_path[0] = '\0';
     if (s_tz_ext_buf) {
-        uint8_t *old = s_tz_ext_buf;
+        heap_caps_free(s_tz_ext_buf);
         s_tz_ext_buf = NULL;
-        vTaskDelay(pdMS_TO_TICKS(10));  // let any in-flight tz_lookup() finish (<20us)
-        heap_caps_free(old);
     }
 }
 
@@ -2774,8 +2772,12 @@ extern "C" bool tz_reload_from_sd(char *err_buf, size_t err_sz) {
 
     if (!found_path) {
         sd_io_give();
+        const bool had_ext = (s_tz_ext_buf != NULL);
         tz_use_builtin();
-        if (err_buf && err_sz > 0) snprintf(err_buf, err_sz, "not found on SD (using built-in)");
+        if (err_buf && err_sz > 0)
+            snprintf(err_buf, err_sz, "%s",
+                     had_ext ? "reverted to built-in (file not found on SD)"
+                             : "not found on SD (using built-in)");
         return false;
     }
 
@@ -2819,10 +2821,7 @@ extern "C" bool tz_reload_from_sd(char *err_buf, size_t err_sz) {
     uint8_t *old = s_tz_ext_buf;
     s_tz_ext_buf = buf;
     snprintf(s_tz_ext_path, sizeof(s_tz_ext_path), "%s", found_path);
-    if (old) {
-        vTaskDelay(pdMS_TO_TICKS(10));  // let any in-flight tz_lookup() finish
-        heap_caps_free(old);
-    }
+    if (old) heap_caps_free(old);  // tz_load_table() synchronized under mutex
 
     tz_table_info_t info;
     tz_get_table_info(&info);

@@ -24,6 +24,34 @@
 #define TZ_BOUNDARY_VERSION "unknown"
 #endif
 
+// --- Platform locking (zero-heap static FreeRTOS mutex on ESP-IDF) ---
+// Serializes tz_lookup() (~20us, never called from ISR) with tz_load_table()
+// and tz_reset_table() so callers may safely free a replaced external buffer
+// immediately after tz_load_table() / tz_reset_table() returns.
+#ifdef ESP_PLATFORM
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
+
+static StaticSemaphore_t s_tz_mutex_buf;
+static SemaphoreHandle_t s_tz_mutex = NULL;
+
+__attribute__((constructor))
+static void tz_mutex_init(void) {
+    s_tz_mutex = xSemaphoreCreateMutexStatic(&s_tz_mutex_buf);
+}
+
+static void tz_lock(void) {
+    if (s_tz_mutex) xSemaphoreTake(s_tz_mutex, portMAX_DELAY);
+}
+
+static void tz_unlock(void) {
+    if (s_tz_mutex) xSemaphoreGive(s_tz_mutex);
+}
+#else
+static void tz_lock(void) {}
+static void tz_unlock(void) {}
+#endif
+
 // --- Runtime external table state ---
 
 typedef struct {
@@ -43,11 +71,8 @@ typedef struct {
     const uint8_t *rle_data;         // rle_len bytes
 } tz_ext_table_t;
 
-// Ping-pong slots so tz_load_table() prepares the inactive slot before
-// publishing a single pointer update to s_ext_active.
-static tz_ext_table_t                 s_ext_slots[2];
-static uint8_t                        s_ext_next_slot = 0;
-static const tz_ext_table_t *volatile s_ext_active = NULL;
+static tz_ext_table_t s_ext;
+static bool           s_ext_active = false;
 
 // --- Manual override state ---
 static bool     s_manual_mode = false;
@@ -161,6 +186,7 @@ static bool is_dst_active(int year, int month, int day, const tz_dst_rule_t *rul
 
 /**
  * Look up region_id from the RLE-compressed grid (external or built-in).
+ * Caller holds tz_lock().
  */
 static uint8_t grid_lookup(const tz_ext_table_t *ext, double lat, double lon) {
     // A position that is not a number (a GPS driver with no fix yet) would
@@ -252,6 +278,8 @@ static tz_dst_rule_t get_dst_rule(const tz_ext_table_t *ext, uint8_t rule_id) {
 tz_result_t tz_lookup(double lat, double lon, int utc_year, int utc_month, int utc_day) {
     tz_result_t result = {0};
 
+    tz_lock();
+
     // Manual override
     if (s_manual_mode) {
         result.total_offset_min = s_manual_offset_min;
@@ -259,11 +287,11 @@ tz_result_t tz_lookup(double lat, double lon, int utc_year, int utc_month, int u
         result.dst_offset_min = 0;
         result.has_dst = false;
         result.dst_active = false;
+        tz_unlock();
         return result;
     }
 
-    // Snapshot active table pointer once for consistency
-    const tz_ext_table_t *ext = s_ext_active;
+    const tz_ext_table_t *ext = s_ext_active ? &s_ext : NULL;
     const uint16_t num_dst_rules = ext ? ext->num_dst_rules : TZ_NUM_DST_RULES;
 
     // Grid lookup
@@ -285,6 +313,7 @@ tz_result_t tz_lookup(double lat, double lon, int utc_year, int utc_month, int u
         }
     }
 
+    tz_unlock();
     return result;
 }
 
@@ -293,16 +322,23 @@ int16_t tz_get_offset_minutes(double lat, double lon, int utc_year, int utc_mont
 }
 
 void tz_set_manual_offset(int16_t offset_min) {
+    tz_lock();
     s_manual_offset_min = offset_min;
     s_manual_mode = true;
+    tz_unlock();
 }
 
 void tz_set_auto(void) {
+    tz_lock();
     s_manual_mode = false;
+    tz_unlock();
 }
 
 bool tz_is_manual(void) {
-    return s_manual_mode;
+    tz_lock();
+    bool manual = s_manual_mode;
+    tz_unlock();
+    return manual;
 }
 
 bool tz_load_table(const uint8_t *buf, size_t len) {
@@ -333,7 +369,7 @@ bool tz_load_table(const uint8_t *buf, size_t len) {
     if (len < header_and_tables) return false;
     if ((len - header_and_tables) != (size_t)rle_len) return false;
 
-    // Verify IEEE CRC-32 over entire payload
+    // Verify IEEE CRC-32 over entire payload (done outside lock)
     const uint32_t actual_crc = crc32_ieee(buf + TZ_GTZ1_HEADER_SIZE, len - TZ_GTZ1_HEADER_SIZE);
     if (actual_crc != expected_crc) return false;
 
@@ -377,49 +413,53 @@ bool tz_load_table(const uint8_t *buf, size_t len) {
         }
     }
 
-    // Commit to the inactive ping-pong slot and publish atomically
-    tz_ext_table_t *slot = &s_ext_slots[s_ext_next_slot];
-    slot->format_version = format_ver;
-    slot->reference_year = ref_year;
-    slot->lat_cells      = lat_cells;
-    slot->lon_cells      = lon_cells;
-    slot->num_regions    = num_regions;
-    slot->num_dst_rules  = num_dst_rules;
-    slot->rle_len        = rle_len;
-    slot->payload_crc32  = expected_crc;
-    copy_cstr(slot->tzdata_ver, sizeof(slot->tzdata_ver), (const char *)(buf + 24), 16);
-    copy_cstr(slot->boundary_ver, sizeof(slot->boundary_ver), (const char *)(buf + 40), 24);
-    slot->dst_rules_raw  = dst_rules_raw;
-    slot->regions_raw    = regions_raw;
-    slot->row_offsets_le = row_offsets_le;
-    slot->rle_data       = rle_data;
+    tz_ext_table_t tmp;
+    tmp.format_version = format_ver;
+    tmp.reference_year = ref_year;
+    tmp.lat_cells      = lat_cells;
+    tmp.lon_cells      = lon_cells;
+    tmp.num_regions    = num_regions;
+    tmp.num_dst_rules  = num_dst_rules;
+    tmp.rle_len        = rle_len;
+    tmp.payload_crc32  = expected_crc;
+    copy_cstr(tmp.tzdata_ver, sizeof(tmp.tzdata_ver), (const char *)(buf + 24), 16);
+    copy_cstr(tmp.boundary_ver, sizeof(tmp.boundary_ver), (const char *)(buf + 40), 24);
+    tmp.dst_rules_raw  = dst_rules_raw;
+    tmp.regions_raw    = regions_raw;
+    tmp.row_offsets_le = row_offsets_le;
+    tmp.rle_data       = rle_data;
 
-    s_ext_active = slot;
-    s_ext_next_slot ^= 1u;
+    // Publish under lock so no in-flight tz_lookup() can read the previous table
+    tz_lock();
+    s_ext = tmp;
+    s_ext_active = true;
+    tz_unlock();
     return true;
 }
 
 void tz_reset_table(void) {
-    s_ext_active = NULL;
+    tz_lock();
+    s_ext_active = false;
+    tz_unlock();
 }
 
 void tz_get_table_info(tz_table_info_t *info) {
     if (!info) return;
     memset(info, 0, sizeof(*info));
 
-    const tz_ext_table_t *ext = s_ext_active;
-    if (ext) {
+    tz_lock();
+    if (s_ext_active) {
         info->is_external    = true;
-        info->format_version = ext->format_version;
-        info->reference_year = ext->reference_year;
-        info->lat_cells      = ext->lat_cells;
-        info->lon_cells      = ext->lon_cells;
-        info->num_regions    = ext->num_regions;
-        info->num_dst_rules  = ext->num_dst_rules;
-        info->rle_len        = ext->rle_len;
-        info->payload_crc32  = ext->payload_crc32;
-        copy_cstr(info->tzdata_ver, sizeof(info->tzdata_ver), ext->tzdata_ver, sizeof(ext->tzdata_ver));
-        copy_cstr(info->boundary_ver, sizeof(info->boundary_ver), ext->boundary_ver, sizeof(ext->boundary_ver));
+        info->format_version = s_ext.format_version;
+        info->reference_year = s_ext.reference_year;
+        info->lat_cells      = s_ext.lat_cells;
+        info->lon_cells      = s_ext.lon_cells;
+        info->num_regions    = s_ext.num_regions;
+        info->num_dst_rules  = s_ext.num_dst_rules;
+        info->rle_len        = s_ext.rle_len;
+        info->payload_crc32  = s_ext.payload_crc32;
+        copy_cstr(info->tzdata_ver, sizeof(info->tzdata_ver), s_ext.tzdata_ver, sizeof(s_ext.tzdata_ver));
+        copy_cstr(info->boundary_ver, sizeof(info->boundary_ver), s_ext.boundary_ver, sizeof(s_ext.boundary_ver));
     } else {
         info->is_external    = false;
         info->format_version = 0;
@@ -433,4 +473,5 @@ void tz_get_table_info(tz_table_info_t *info) {
         copy_cstr(info->tzdata_ver, sizeof(info->tzdata_ver), TZ_TZDATA_VERSION, sizeof(info->tzdata_ver));
         copy_cstr(info->boundary_ver, sizeof(info->boundary_ver), TZ_BOUNDARY_VERSION, sizeof(info->boundary_ver));
     }
+    tz_unlock();
 }
