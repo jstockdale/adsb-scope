@@ -121,6 +121,29 @@ static inline void wifi_post(wifi_ev_t ev, int arg) {
 #define WIFI_SAY(fmt, ...) do { char _ts[32]; log_format_timestamp(_ts, sizeof(_ts)); serial_console_print("%sWIFI: " fmt "\n", _ts, ##__VA_ARGS__); } while (0)
 
 // Carry out one decision. Returns what follows from it when it fails on the spot.
+// The station interface must carry the radio's MAC address: DHCP puts it in
+// its requests (chaddr) and the server answers to it. ESP-WiFi-Remote copies
+// it in once, at STA_START, from an RPC to the C6 - and on unit 2, when that
+// RPC ran beside the scan our own STA_START handler starts (ADS-B starting
+// up moves the timing so), the interface got 00:00:00:00:00:00 with no
+// error. Every DHCP DISCOVER then went out with a zero client address, no
+// OFFER came back, and the device associated, waited 15 s and left, again
+// and again until the next boot (2026-12-22/23: "with ADS-B on at boot,
+// unit 2 never gets an address"). So before each connect, the interface's
+// MAC is compared with the radio's and corrected.
+static void wifi_sta_mac_check(void) {
+    if (!s_sta_netif) return;
+    uint8_t real[6] = {0}, cur[6] = {0};
+    if (esp_wifi_get_mac(WIFI_IF_STA, real) != ESP_OK) return;
+    static const uint8_t zero[6] = {0};
+    if (memcmp(real, zero, 6) == 0 || (real[0] & 1)) return;      // no answer worth using
+    if (esp_netif_get_mac(s_sta_netif, cur) != ESP_OK || memcmp(cur, real, 6) == 0) return;
+    ESP_LOGW(WIFI_TAG, "STA interface MAC was %02x:%02x:%02x:%02x:%02x:%02x, the radio's is "
+                       "%02x:%02x:%02x:%02x:%02x:%02x - corrected",
+             cur[0], cur[1], cur[2], cur[3], cur[4], cur[5], real[0], real[1], real[2], real[3], real[4], real[5]);
+    esp_netif_set_mac(s_sta_netif, real);
+}
+
 static void wifi_power_cycle_by_restart(const char *why);
 static ws_cmd_t wifi_sup_exec(ws_cmd_t c) {
     ws_cmd_t next = { WA_NONE, -1 };
@@ -136,6 +159,7 @@ static ws_cmd_t wifi_sup_exec(ws_cmd_t c) {
         break;
     }
     case WA_CONNECT: {
+        wifi_sta_mac_check();
         ws_net_t net; int lvl;
         xSemaphoreTake(s_ws_mu, portMAX_DELAY);
         net = s_ws.nets[c.net]; lvl = s_ws.seen[c.net];
