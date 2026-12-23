@@ -251,6 +251,33 @@ const checks = String.raw`
     ck(!listHtml.includes('<img') && listHtml.includes('&lt;img'), 'contact names are HTML-escaped in Contacts view');
     setMeshyTab('msgs');
   }
+  // --- GTZ1 timezone table header validator ---
+  {
+    const gtz = new Uint8Array(64 + 16 + 4 + 8 + 9);
+    const dv = new DataView(gtz.buffer);
+    gtz[0] = 0x47; gtz[1] = 0x54; gtz[2] = 0x5A; gtz[3] = 0x31; // "GTZ1"
+    dv.setUint16(4, 1, true);    // formatVer
+    dv.setUint16(6, 2027, true); // refYear
+    dv.setUint16(8, 2, true);    // latCells
+    dv.setUint16(10, 2, true);   // lonCells
+    dv.setUint16(12, 2, true);   // regions
+    dv.setUint16(14, 2, true);   // dstRules
+    dv.setUint32(16, 9, true);   // rleLen
+    for (let i = 0; i < 5; i++) gtz[24 + i] = '2026f'.charCodeAt(i);
+    for (let i = 0; i < 10; i++) gtz[40 + i] = '2026-10-31'.charCodeAt(i);
+    const crc = parseInt(crc32hex(gtz.subarray(64)), 16) >>> 0;
+    dv.setUint32(20, crc, true);
+
+    const okRes = parseGtz1Header(gtz);
+    ck(okRes.ok === true && okRes.refYear === 2027 && okRes.tzdataVer === '2026f' && okRes.boundaryVer === '2026-10-31', 'parseGtz1Header accepts valid GTZ1 image');
+    gtz[gtz.length - 1] ^= 0xFF;
+    ck(parseGtz1Header(gtz).ok === false && parseGtz1Header(gtz).error.includes('CRC32'), 'parseGtz1Header rejects corrupted CRC32');
+    gtz[gtz.length - 1] ^= 0xFF;
+    gtz[0] = 0x58;
+    ck(parseGtz1Header(gtz).ok === false && parseGtz1Header(gtz).error.includes('magic'), 'parseGtz1Header rejects bad magic');
+    gtz[0] = 0x47;
+    ck(parseGtz1Header(gtz.subarray(0, 63)).ok === false, 'parseGtz1Header rejects truncated image');
+  }
   // Device reboot clears keys, routes, and active DM target
   handleLine('ESP-ROM:esp32p4-eco2-20240710');
   ck(meshyTxTarget === '' && !meshyNodes['aabbccdd'].hasKey && !meshyNodes['1a2b3c4d'].hasKey, 'device reboot clears cached keys and resets DM target');
