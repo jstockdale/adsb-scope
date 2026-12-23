@@ -103,6 +103,15 @@ jobs:
           git apply "$GITHUB_WORKSPACE/patches/esp-idf-v5.4.1-sd-coexistence.patch"
           git status --short
 
+      # dependencies.lock was written by idf-component-manager 2.5.3. The one
+      # the v5.4.1 image ships computes the manifest hash differently, so it
+      # solves again (and then fails on a $CONFIG{} rule in a registry manifest).
+      - name: idf-component-manager 2.5.3 (the version that wrote dependencies.lock)
+        run: |
+          . "$IDF_PATH/export.sh" > /dev/null
+          python -m pip install --quiet 'idf-component-manager==2.5.3'
+          python -m pip show idf-component-manager | grep '^Version: 2\.5\.3$'
+
       - uses: actions/cache@v4
         with:
           path: ~/.ccache
