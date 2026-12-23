@@ -43,6 +43,7 @@ struct mempool * mempool_create(uint32_t block_size)
 	new->block_size = MEMPOOL_ALIGNED(block_size);
 	new->alloc_count = 0;
 	new->free_count = 0;
+	new->list_len = 0;
 	SLIST_INIT(&(new->head));
 
 
@@ -99,6 +100,7 @@ void * mempool_alloc(struct mempool* mp, int nbytes, int need_memset)
 	if (!SLIST_EMPTY(&(mp->head))) {
 		buf = SLIST_FIRST(&(mp->head));
 		SLIST_REMOVE_HEAD(&(mp->head), entries);
+		mp->list_len--;
 		mp->alloc_count++;
 
 
@@ -148,9 +150,18 @@ void mempool_free(struct mempool* mp, void *mem)
 	g_h.funcs->_h_lock_mempool(mp->spinlock);
 
 	mp->free_count++;
-	SLIST_INSERT_HEAD(&(mp->head), (struct mempool_entry *)mem, entries);
+	bool keep = mp->list_len < MEMPOOL_KEEP_MAX;
+	if (keep) {
+		SLIST_INSERT_HEAD(&(mp->head), (struct mempool_entry *)mem, entries);
+		mp->list_len++;
+	}
 
 	g_h.funcs->_h_unlock_mempool(mp->spinlock);
+
+	if (!keep) {
+		/* adsb-scope: beyond MEMPOOL_KEEP_MAX, back to the heap */
+		g_h.funcs->_h_free_align(mem);
+	}
 
 #if H_MEM_STATS
 	h_stats_g.mp_stats.num_free++;

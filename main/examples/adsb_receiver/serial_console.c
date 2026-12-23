@@ -900,6 +900,11 @@ static void cmd_sdtest(const char *arg) {
            diskio_card_needs_reset() ? "; the card is marked for a power cycle" : "");
     printf("  SDHOST (WiFi link) interrupts meanwhile: %lu (%.0f/s)\n",
            (unsigned long)(c1.isr - c0.isr), el > 0 ? (c1.isr - c0.isr) / el : 0.0);
+    // the SD driver's transfers once took their buffers from this heap
+    printf("  Internal DMA heap now: %u bytes free, largest block %u, lowest since start %u\n",
+           (unsigned)heap_caps_get_free_size(MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL),
+           (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL),
+           (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL));
     if (sd_io_take(5000)) { remove(SDTEST_PATH); sd_io_give(); }
     free(wbuf); free(rbuf);
 }
