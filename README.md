@@ -155,6 +155,7 @@ df                show SD card free space
 sdtest [s]        write, read back and compare on the card for s seconds (60), with the FAT layer's retry/failure counters and the WiFi link's interrupts   (after coh9)
 sdraw <lba> [n]   n raw sectors of the card, read-only, CRC-checked lines for adsb-sdimage.py: images a damaged card's FAT metadata over the console, no card reader needed   (after coh9)
 sdreadcheck [s]   read-only: re-reads FAT and root-directory sectors through every kind of buffer, between reads of other sectors, and compares them with a reference: does a read return the sector asked for?   (after coh9)
+sdwrites [reset]  the writes to the card since boot (or the last reset), the first 128 with their time, by region: reserved area, FAT1, FAT2, data cluster   (after coh9)
 mount             mount SD card
 unmount           safely unmount SD card
 
