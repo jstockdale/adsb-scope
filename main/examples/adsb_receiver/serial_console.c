@@ -1141,18 +1141,31 @@ static void cmd_meshy(const char *subcmd, const char *arg) {
 
     if (!subcmd || strcmp(subcmd, "status") == 0) {
         printf("  Meshy:     %s\n", st.running ? "running" : "stopped");
+        {
+            // Which mesh, and the settings it uses: each protocol has its own,
+            // and the other's are kept but unused (the UI shows both).
+            extern bool meshy_mc_active(void);
+            extern uint32_t meshy_mc_node_num(void);
+            extern const char *meshy_mc_preset_name(int i);
+            extern void meshy_mc_preset_info(int i, uint32_t *freq_hz, uint32_t *bw_hz, uint8_t *sf);
+            const bool mc = st.running ? meshy_mc_active() : g_settings.meshy_protocol == 1;
+            if (mc) {
+                uint32_t f = 0, bw = 0; uint8_t sf = 0;
+                meshy_mc_preset_info(g_settings.meshcore_preset, &f, &bw, &sf);
+                printf("  Protocol:  MeshCore, network %s (%.3f MHz, %.1f kHz, SF%u, CR 4/5)",
+                       meshy_mc_preset_name(g_settings.meshcore_preset), f / 1e6, bw / 1e3, (unsigned)sf);
+                if (st.running) printf(", this node !%08lx", (unsigned long)meshy_mc_node_num());
+                printf("\n             (Meshtastic's region, preset and slot are not used)\n");
+            } else {
+                printf("  Protocol:  Meshtastic, region %s, preset %s, slot %s\n",
+                       settings_region_name(g_settings.meshy_region), settings_preset_name(g_settings.meshy_preset),
+                       g_settings.meshy_freq_slot ? "set" : "auto");
+                printf("             (the MeshCore network, %s, is not used)\n",
+                       meshy_mc_preset_name(g_settings.meshcore_preset));
+            }
+        }
         if (st.running) {
             printf("  Frequency: %.3f MHz\n", st.freq_mhz);
-            {
-                extern bool meshy_mc_active(void);
-                extern uint32_t meshy_mc_node_num(void);
-                extern const char *meshy_mc_preset_name(int i);
-                if (meshy_mc_active())
-                    printf("  Protocol:  MeshCore, network %s, this node !%08lx\n",
-                           meshy_mc_preset_name(g_settings.meshcore_preset), (unsigned long)meshy_mc_node_num());
-                else
-                    printf("  Protocol:  Meshtastic\n");
-            }
             printf("  Nodes:     %lu known\n", (unsigned long)st.known_nodes);
             printf("  RX:        %lu packets (%lu decoded, %lu more heard again), %lu refused for a bad CRC\n",
                    (unsigned long)st.rx_packets, (unsigned long)st.rx_decoded, (unsigned long)st.rx_duplicates,
