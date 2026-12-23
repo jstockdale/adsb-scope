@@ -120,17 +120,19 @@ static inline void wifi_post(wifi_ev_t ev, int arg) {
 }
 #define WIFI_SAY(fmt, ...) do { char _ts[32]; log_format_timestamp(_ts, sizeof(_ts)); serial_console_print("%sWIFI: " fmt "\n", _ts, ##__VA_ARGS__); } while (0)
 
-// Carry out one decision. Returns what follows from it when it fails on the spot.
 // The station interface must carry the radio's MAC address: DHCP puts it in
 // its requests (chaddr) and the server answers to it. ESP-WiFi-Remote copies
-// it in once, at STA_START, from an RPC to the C6 - and on unit 2, when that
-// RPC ran beside the scan our own STA_START handler starts (ADS-B starting
-// up moves the timing so), the interface got 00:00:00:00:00:00 with no
-// error. Every DHCP DISCOVER then went out with a zero client address, no
-// OFFER came back, and the device associated, waited 15 s and left, again
-// and again until the next boot (2026-12-22/23: "with ADS-B on at boot,
-// unit 2 never gets an address"). So before each connect, the interface's
-// MAC is compared with the radio's and corrected.
+// it in once, at STA_START, from an RPC to the C6 - and that RPC, right after
+// STA_START, sometimes comes back 00:00:00:00:00:00 with success (unit 2,
+// with ADS-B on at boot: about half the boots). Every DHCP DISCOVER then
+// went out with a zero client address, no OFFER came back, and the device
+// associated, waited 15 s and left, again and again until the next boot
+// (2026-12-22/23: "with ADS-B on at boot, unit 2 never gets an address").
+// Logged at the RPC: the zero comes back with nothing else in flight, at
+// the same moment as on boots that get the real MAC - it is the C6's answer,
+// not a clash with our scan - and the same RPC seconds later always gives
+// the real one. So before each connect the interface's MAC is compared with
+// the radio's and corrected.
 static void wifi_sta_mac_check(void) {
     if (!s_sta_netif) return;
     uint8_t real[6] = {0}, cur[6] = {0};
@@ -141,10 +143,12 @@ static void wifi_sta_mac_check(void) {
     ESP_LOGW(WIFI_TAG, "STA interface MAC was %02x:%02x:%02x:%02x:%02x:%02x, the radio's is "
                        "%02x:%02x:%02x:%02x:%02x:%02x - corrected",
              cur[0], cur[1], cur[2], cur[3], cur[4], cur[5], real[0], real[1], real[2], real[3], real[4], real[5]);
-    esp_netif_set_mac(s_sta_netif, real);
+    const esp_err_t e = esp_netif_set_mac(s_sta_netif, real);
+    if (e != ESP_OK) ESP_LOGE(WIFI_TAG, "STA interface MAC could not be set: %s", esp_err_to_name(e));
 }
 
 static void wifi_power_cycle_by_restart(const char *why);
+// Carry out one decision. Returns what follows from it when it fails on the spot.
 static ws_cmd_t wifi_sup_exec(ws_cmd_t c) {
     ws_cmd_t next = { WA_NONE, -1 };
     switch (c.act) {
@@ -251,14 +255,28 @@ static void wifi_sup_task(void *arg) {
 
 // ─── Event Handler ───────────────────────────────────────────────────────────
 
+// STA_START hands over to the supervisor, whose first act is a scan - an RPC
+// to the C6. ESP-WiFi-Remote's own STA_START handler fetches the interface's
+// MAC by RPC, and the scan is better started once that is done: one RPC at a
+// time is the case ESP-Hosted is tested in (it did not cause the zero MAC -
+// see wifi_sta_mac_check). esp_event runs a base's ESP_EVENT_ANY_ID handlers
+// before any handler for one ID, whatever the order they were registered in;
+// so this one is registered for STA_START by ID, after
+// esp_netif_create_default_wifi_sta() has registered ESP-WiFi-Remote's, and
+// runs after it.
+static void wifi_sta_start_handler(void *arg, esp_event_base_t event_base,
+                                   int32_t event_id, void *event_data)
+{
+    ESP_LOGI(WIFI_TAG, "STA started, looking for a saved network...");
+    wifi_post(WE_START, 0);
+}
+
 static void wifi_event_handler(void *arg, esp_event_base_t event_base,
                                 int32_t event_id, void *event_data)
 {
     if (event_base == WIFI_EVENT) {
         switch (event_id) {
-            case WIFI_EVENT_STA_START:
-                ESP_LOGI(WIFI_TAG, "STA started, looking for a saved network...");
-                wifi_post(WE_START, 0);
+            case WIFI_EVENT_STA_START:      // wifi_sta_start_handler
                 break;
 
             case WIFI_EVENT_SCAN_DONE:
@@ -406,6 +424,27 @@ static esp_err_t wifi_init_with_timeout(wifi_init_config_t *cfg, uint32_t timeou
     return s_wifi_init_ctx.result;
 }
 
+// Ours are registered after the default station interface exists, and taken
+// away whenever it goes: an init after a failed one makes a new interface,
+// whose STA_START handler has to be registered before ours again (and ours
+// would otherwise be registered twice).
+static esp_event_handler_instance_t s_h_wifi, s_h_sta_start, s_h_got_ip;
+static void wifi_handlers_unregister(void) {
+    if (s_h_wifi)      esp_event_handler_instance_unregister(WIFI_EVENT, ESP_EVENT_ANY_ID, s_h_wifi);
+    if (s_h_sta_start) esp_event_handler_instance_unregister(WIFI_EVENT, WIFI_EVENT_STA_START, s_h_sta_start);
+    if (s_h_got_ip)    esp_event_handler_instance_unregister(IP_EVENT, IP_EVENT_STA_GOT_IP, s_h_got_ip);
+    s_h_wifi = s_h_sta_start = s_h_got_ip = NULL;
+}
+static esp_err_t wifi_handlers_register(void) {
+    wifi_handlers_unregister();
+    esp_err_t err = esp_event_handler_instance_register(WIFI_EVENT, ESP_EVENT_ANY_ID, &wifi_event_handler, NULL, &s_h_wifi);
+    if (err == ESP_OK)
+        err = esp_event_handler_instance_register(WIFI_EVENT, WIFI_EVENT_STA_START, &wifi_sta_start_handler, NULL, &s_h_sta_start);
+    if (err == ESP_OK)
+        err = esp_event_handler_instance_register(IP_EVENT, IP_EVENT_STA_GOT_IP, &wifi_event_handler, NULL, &s_h_got_ip);
+    return err;
+}
+
 static inline esp_err_t wifi_hosted_init(void) {
     if (s_wifi_initialized) {
         ESP_LOGW(WIFI_TAG, "Already initialized");
@@ -466,16 +505,9 @@ static inline esp_err_t wifi_hosted_init(void) {
         goto fail_wifi;
     }
 
-    err = esp_event_handler_instance_register(
-        WIFI_EVENT, ESP_EVENT_ANY_ID, &wifi_event_handler, NULL, NULL);
+    err = wifi_handlers_register();
     if (err != ESP_OK) {
         ESP_LOGE(WIFI_TAG, "WiFi event handler register failed: %s", esp_err_to_name(err));
-        goto fail_event;
-    }
-    err = esp_event_handler_instance_register(
-        IP_EVENT, IP_EVENT_STA_GOT_IP, &wifi_event_handler, NULL, NULL);
-    if (err != ESP_OK) {
-        ESP_LOGE(WIFI_TAG, "IP event handler register failed: %s", esp_err_to_name(err));
         goto fail_event;
     }
 
@@ -519,6 +551,7 @@ static inline esp_err_t wifi_hosted_init(void) {
     // Everything downstream (MQTT, NTP, OTA) gates on s_wifi_initialized or
     // s_wifi_has_ip, so leaving these false is sufficient.
 fail_event:
+    wifi_handlers_unregister();
     if (s_wifi_event_group) {
         vEventGroupDelete(s_wifi_event_group);
         s_wifi_event_group = NULL;
@@ -606,6 +639,7 @@ static inline void wifi_hosted_deinit(void) {
     esp_wifi_disconnect();
     esp_wifi_stop();
     esp_wifi_deinit();
+    wifi_handlers_unregister();
 
     if (s_sta_netif) {
         esp_netif_destroy_default_wifi(s_sta_netif);
