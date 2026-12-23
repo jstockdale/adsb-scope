@@ -153,6 +153,7 @@ mkdir <path>      create directory
 rmdir <path>      remove empty directory
 df                show SD card free space
 sdtest [s]        write, read back and compare on the card for s seconds (60), with the FAT layer's retry/failure counters and the WiFi link's interrupts   (after coh9)
+sdraw <lba> [n]   n raw sectors of the card, read-only, CRC-checked lines for adsb-sdimage.py: images a damaged card's FAT metadata over the console, no card reader needed   (after coh9)
 mount             mount SD card
 unmount           safely unmount SD card
 
