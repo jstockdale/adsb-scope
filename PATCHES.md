@@ -212,14 +212,29 @@ it.
   Tested with the drop forced for every stream over 2 kB under a flood:
   310 streams (1.66 MB) dropped, no parser errors, WiFi stayed connected,
   pings answered throughout and all 20 after.
-- **What a burst takes, it gives back** (2026-12-22).  The buffer pool
-  (`host/drivers/mempool`) put every freed buffer on its free list, never
+- **What a burst takes, it gives back** (2026-12-22).  The buffer pools
+  (`host/drivers/mempool`) put every freed buffer on their free list, never
   back on the heap, so a burst left its peak number of buffers – about 46
   of 1.6 kB, internal DMA-capable RAM – held for good; with ADS-B logging
   and one 3-minute flood the heap went from 95.9 kB free to 14.7 kB,
   largest block 3,968 B, and stayed there (and the SD driver needed that
-  heap – section 1).  The list now keeps at most `MEMPOOL_KEEP_MAX` (16);
+  heap – section 1).  Each list now keeps at most `MEMPOOL_KEEP_MAX` (8);
   the rest are freed.  And the two receive-stream buffers, grown to the
-  largest stream seen, are given back (8 kB instead) at the next stream of
-  8 kB or less once they are over 16 kB.
+  largest stream seen, are given back (4 kB instead) at the next stream of
+  4 kB or less once they are over 8 kB.  Measured with a test-only dump,
+  after a 2-minute flood with ADS-B on: with limits of 16 and 16 kB first
+  tried, ESP-Hosted still held ~77 kB (two pools of 16, receive buffers
+  16 + 10 kB) and the heap was at 25.5 kB free, largest block 8.7 kB; with
+  8 and 8 kB, 66.9 kB free, largest block 31.7 kB (115.5 kB before the
+  flood), nothing dropped.
+- **No assert when a packet finds no memory.**  With the pools giving
+  buffers back, a burst can find the heap short where the free list used
+  to have a buffer: the 5f53401 soak rebooted 44 s into a flood on
+  `assert failed: sdio_push_data_to_queue sdio_drv.c:981 (pkt_rxbuff)`.
+  The three data-path allocations that asserted (the receive packet, the
+  copy handed to the network stack, the transmit buffer) now drop the
+  packet, counted and logged (the first, then every hundredth); the
+  receive packet is also allocated after the size check, which returned
+  with it allocated.  Under a 3-minute flood with UDP blast: no reboot,
+  1 stream and 1 packet dropped, `sdtest` 12 MB read back the same.
 
