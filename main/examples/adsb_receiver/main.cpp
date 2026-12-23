@@ -2041,7 +2041,7 @@ void device_meshy_app_task(void *arg)
             if (System_Ui->get_current_win() == Lvgl_Ui::System::Current_Win::MESHY)
             {
                 meshy_stats_t stats = meshy_get_stats();
-                bool mc = meshy_mc_active();
+                bool mc = stats.running ? meshy_mc_active() : (g_settings.meshy_protocol == 1);
                 uint32_t mc_freq_hz = 0, mc_bw_hz = 0;
                 uint8_t mc_sf = 0;
                 if (mc) {
