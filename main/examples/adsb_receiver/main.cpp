@@ -2722,6 +2722,116 @@ extern "C" void sd_io_give(void) {
     xSemaphoreGive(s_sd_io_mutex);
 }
 
+// ---------------------------------------------------------------------------
+// Runtime timezone table loader (/sdcard/data/tzdata.bin or /sdcard/tzdata.bin)
+// Loads a validated GTZ1 binary table into PSRAM so units can receive fresh
+// IANA tzdata / boundary updates without reflashing firmware.
+// ---------------------------------------------------------------------------
+static uint8_t *s_tz_ext_buf = NULL;
+static char     s_tz_ext_path[64] = "";
+
+extern "C" const char *tz_sd_loaded_path(void) {
+    return s_tz_ext_path[0] ? s_tz_ext_path : NULL;
+}
+
+extern "C" void tz_use_builtin(void) {
+    tz_reset_table();  // mutex-synchronized with tz_lookup(): safe to free immediately
+    s_tz_ext_path[0] = '\0';
+    if (s_tz_ext_buf) {
+        heap_caps_free(s_tz_ext_buf);
+        s_tz_ext_buf = NULL;
+    }
+}
+
+extern "C" bool tz_reload_from_sd(char *err_buf, size_t err_sz) {
+    if (err_buf && err_sz > 0) err_buf[0] = '\0';
+
+    if (!sd_card_handle) {
+        if (err_buf && err_sz > 0) snprintf(err_buf, err_sz, "no SD card mounted");
+        return false;
+    }
+
+    static const char *const kPaths[] = {
+        SD_BASE_PATH "/data/tzdata.bin",
+        SD_BASE_PATH "/tzdata.bin",
+    };
+
+    if (!sd_io_take(5000)) {
+        if (err_buf && err_sz > 0) snprintf(err_buf, err_sz, "SD bus busy");
+        return false;
+    }
+
+    const char *found_path = NULL;
+    struct stat st;
+    for (size_t i = 0; i < sizeof(kPaths) / sizeof(kPaths[0]); i++) {
+        if (stat(kPaths[i], &st) == 0 && S_ISREG(st.st_mode)) {
+            found_path = kPaths[i];
+            break;
+        }
+    }
+
+    if (!found_path) {
+        sd_io_give();
+        const bool had_ext = (s_tz_ext_buf != NULL);
+        tz_use_builtin();
+        if (err_buf && err_sz > 0)
+            snprintf(err_buf, err_sz, "%s",
+                     had_ext ? "reverted to built-in (file not found on SD)"
+                             : "not found on SD (using built-in)");
+        return false;
+    }
+
+    if (st.st_size < TZ_GTZ1_HEADER_SIZE || st.st_size > 512 * 1024) {
+        sd_io_give();
+        if (err_buf && err_sz > 0)
+            snprintf(err_buf, err_sz, "%s invalid size (%ld bytes)", found_path, (long)st.st_size);
+        printf("[TZ] Rejecting %s: invalid size %ld bytes\n", found_path, (long)st.st_size);
+        return false;
+    }
+
+    const size_t sz = (size_t)st.st_size;
+    uint8_t *buf = (uint8_t *)heap_caps_malloc(sz, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!buf) buf = (uint8_t *)heap_caps_malloc(sz, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    if (!buf) {
+        sd_io_give();
+        if (err_buf && err_sz > 0) snprintf(err_buf, err_sz, "out of memory (%u bytes)", (unsigned)sz);
+        printf("[TZ] Out of memory loading %s (%u bytes)\n", found_path, (unsigned)sz);
+        return false;
+    }
+
+    FILE *f = fopen(found_path, "rb");
+    size_t got = f ? fread(buf, 1, sz, f) : 0;
+    if (f) fclose(f);
+    sd_io_give();
+
+    if (!f || got != sz) {
+        heap_caps_free(buf);
+        if (err_buf && err_sz > 0) snprintf(err_buf, err_sz, "read failed (%u/%u bytes)", (unsigned)got, (unsigned)sz);
+        printf("[TZ] Failed to read %s (%u/%u bytes)\n", found_path, (unsigned)got, (unsigned)sz);
+        return false;
+    }
+
+    if (!tz_load_table(buf, sz)) {
+        heap_caps_free(buf);
+        if (err_buf && err_sz > 0) snprintf(err_buf, err_sz, "%s failed GTZ1/CRC32 validation", found_path);
+        printf("[TZ] Rejecting %s: failed GTZ1/CRC32 validation (keeping current table)\n", found_path);
+        return false;
+    }
+
+    uint8_t *old = s_tz_ext_buf;
+    s_tz_ext_buf = buf;
+    snprintf(s_tz_ext_path, sizeof(s_tz_ext_path), "%s", found_path);
+    if (old) heap_caps_free(old);  // tz_load_table() synchronized under mutex
+
+    tz_table_info_t info;
+    tz_get_table_info(&info);
+    printf("[TZ] Loaded %s: tzdata=%s boundaries=%s ref=%u (%ux%u, %u regions, %u rules, CRC32=0x%08lX)\n",
+           found_path, info.tzdata_ver, info.boundary_ver, info.reference_year,
+           info.lat_cells, info.lon_cells, info.num_regions, info.num_dst_rules,
+           (unsigned long)info.payload_crc32);
+    return true;
+}
+
 // Clean SD shutdown: close log file, unmount FATFS so dirty bit is cleared.
 // Called from shutdown handler and reboot command.
 extern "C" void sd_safe_shutdown(void) {
@@ -4795,7 +4905,10 @@ extern "C" void app_main(void)
         printf("Sd_Spi_Init fail -- wallpaper resources unavailable\n");
     else
         esp_register_shutdown_handler(sd_safe_shutdown);
-    if (sd_mounted) sd_config_init();
+    if (sd_mounted) {
+        sd_config_init();
+        tz_reload_from_sd(NULL, 0);
+    }
     mem_checkpoint("after SD mount");
 
     // ---------------------------------------------------------------

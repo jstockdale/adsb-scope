@@ -581,7 +581,7 @@ static void cmd_help(void) {
         "  \033[32mgain sweep\033[0m [secs|stop]  measure what each gain step yields\n"
         "\n"
         "  \033[33m── Config ──\033[0m\n"
-        "  \033[32mtimezone\033[0m [auto|UTC±N] show or set timezone\n"
+        "  \033[32mtimezone\033[0m [auto|UTC±N|info|reload|builtin]  show/set TZ or table\n"
         "  \033[32mheartbeat\033[0m [on|off|5-255] show/set console heartbeat\n"
         "  \033[32mbaud\033[0m [<speed> [stay|next]|ok|probe]  console speed for this session (always starts at 115200)\n"
         "  \033[32mntp\033[0m [server] [poll_s]  show/set NTP config\n"
@@ -2823,9 +2823,24 @@ static void dispatch_command(char *line) {
             }
         }
     } else if (strcmp(cmd, "timezone") == 0 || strcmp(cmd, "tz") == 0) {
+        extern bool tz_reload_from_sd(char *err_buf, size_t err_sz);
+        extern void tz_use_builtin(void);
+        extern const char *tz_sd_loaded_path(void);
+
         if (!arg1) {
             // Show current timezone status
+            tz_table_info_t info;
+            tz_get_table_info(&info);
+            const char *sd_path = tz_sd_loaded_path();
             printf("  Mode: %s\n", g_settings.tz_auto ? "auto (GPS)" : "manual");
+            if (info.is_external) {
+                printf("  Table: %s (tzdata %s, boundaries %s, ref %u, CRC32 0x%08lX)\n",
+                       sd_path ? sd_path : "external", info.tzdata_ver, info.boundary_ver,
+                       info.reference_year, (unsigned long)info.payload_crc32);
+            } else {
+                printf("  Table: builtin (tzdata %s, boundaries %s, ref %u)\n",
+                       info.tzdata_ver, info.boundary_ver, info.reference_year);
+            }
             if (!g_settings.tz_auto) {
                 int16_t total = g_settings.tz_offset_h * 60 + g_settings.tz_offset_m;
                 if (g_settings.dst_enabled) total += 60;
@@ -2848,6 +2863,47 @@ static void dispatch_command(char *line) {
             } else {
                 printf("  No GPS fix — auto timezone unavailable\n");
             }
+        } else if (strcmp(arg1, "info") == 0) {
+            tz_table_info_t info;
+            tz_get_table_info(&info);
+            const char *sd_path = tz_sd_loaded_path();
+            printf("  TZ_INFO source=%s path=%s format=v%u ref_year=%u grid=%ux%u regions=%u dst_rules=%u rle=%lu tzdata=%s boundaries=%s crc32=0x%08lX\n",
+                   info.is_external ? "external" : "builtin",
+                   (info.is_external && sd_path) ? sd_path : "builtin",
+                   info.format_version,
+                   info.reference_year,
+                   info.lat_cells,
+                   info.lon_cells,
+                   info.num_regions,
+                   info.num_dst_rules,
+                   (unsigned long)info.rle_len,
+                   info.tzdata_ver,
+                   info.boundary_ver,
+                   (unsigned long)info.payload_crc32);
+        } else if (strcmp(arg1, "reload") == 0) {
+            char err[128] = "";
+            if (tz_reload_from_sd(err, sizeof(err))) {
+                tz_table_info_t info;
+                tz_get_table_info(&info);
+                const char *sd_path = tz_sd_loaded_path();
+                printf("  TZ_RELOAD OK %s tzdata=%s boundaries=%s ref=%u crc32=0x%08lX\n",
+                       sd_path ? sd_path : "external",
+                       info.tzdata_ver, info.boundary_ver, info.reference_year,
+                       (unsigned long)info.payload_crc32);
+            } else {
+                tz_table_info_t info;
+                tz_get_table_info(&info);
+                printf("  TZ_RELOAD %s (active: %s, tzdata=%s, boundaries=%s, ref=%u)\n",
+                       err[0] ? err : "failed",
+                       info.is_external ? "external" : "builtin",
+                       info.tzdata_ver, info.boundary_ver, info.reference_year);
+            }
+        } else if (strcmp(arg1, "builtin") == 0) {
+            tz_use_builtin();
+            tz_table_info_t info;
+            tz_get_table_info(&info);
+            printf("  Reverted to built-in timezone table (tzdata %s, boundaries %s, ref %u)\n",
+                   info.tzdata_ver, info.boundary_ver, info.reference_year);
         } else if (strcmp(arg1, "auto") == 0) {
             g_settings.tz_auto = true;
             settings_apply_timezone();
