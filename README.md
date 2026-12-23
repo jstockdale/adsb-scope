@@ -639,6 +639,14 @@ idf.py -B build-plain -D SDKCONFIG=build-plain/sdkconfig \
        -D SDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.plain" build
 ```
 
+### Continuous integration
+
+`.github/workflows/ci.yml` runs on every pull request and every push to `main`:
+
+- **Host harness:** `make -C harness check`, with numpy, node 20, the sha256-pinned esptool-js bundle and ESP-IDF v5.4.1's own mbedTLS (for `test_meshy` and `test_meshcore`). A test the Makefile skips for a missing tool fails the job, as does a build product left untracked.
+- **Vendored components:** `.github/scripts/check_vendored.sh` rebuilds `components/esp_hosted` (registry 2.12.3) and `components/cpp_bus_driver` (upstream `158b9c3`) from upstream plus `patches/`, and fails on any difference. Run it locally the same way.
+- **Firmware:** in the `espressif/idf:v5.4.1` container, with `patches/esp-idf-v5.4.1-sd-coexistence.patch` applied to ESP-IDF, the build commands above for the default and the plain image. The job fails if the component manager changed `dependencies.lock`. The images are kept as artifacts for 14 days, with `idf.py size` in the job summary.
+
 ### C6 co-processor and SD card
 
 - The **C6 co-processor** must run the ESP-Hosted `network_adapter` SDIO slave, version **2.12.3** – the exact LilyGo build is committed at `firmware/c6/` (sha256 in `VENDOR.md`). Flash it per LilyGo's C6 flashing procedure. The host component is pinned to 2.12.3 in `main/idf_component.yml`; on first build, confirm the host↔slave version handshake in the boot log.

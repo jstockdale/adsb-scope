@@ -42,6 +42,10 @@ built over upstream's v2.x libraries, not as a merge into this baseline.
 The vendored cpp_bus_driver is byte-reconstructible: `git clone` the
 origin, `git checkout 158b9c3`, `git apply patches/cpp_bus_driver_adsb_scope.patch`.
 This was verified during the cut (patch applies cleanly at the pin).
+`.github/scripts/check_vendored.sh` checks it again on every pull request, and
+checks the vendored esp_hosted the same way: the registry's 2.12.3 zip (sha256
+pinned), host part, plus `patches/esp_hosted_adsb_scope.patch`, must equal
+`components/esp_hosted` file for file.
 
 ## Registry dependencies (main/idf_component.yml)
 
@@ -53,7 +57,7 @@ This was verified during the cut (patch applies cleanly at the pin).
 | espressif/esp_lcd_usb_display | ^1.0.0 | unchanged (match: ENABLE_USB_DISPLAY) |
 | espressif/esp_hosted | **2.12.3** (in-tree since after coh9: `components/esp_hosted`) | Pinned to match the C6 slave bin exactly.  The old yml comment said 2.0.17, but the known-good generated sdkconfig contains 2.12-era Kconfig keys (`ESP_HOSTED_CLI_ENABLED`, `ESP_HOSTED_ENABLE_ITWT`, `ESP_HOSTED_ENABLE_PEER_DATA_TRANSFER`), proving the real managed_components host was 2.12-era.  2.12.3 verified on the registry: requires idf >= 5.3 (v5.4.1 OK) and contains all three keys. |
 | espressif/esp_wifi_remote | ~1.1.6 | Matches the old yml intent (^1.1); 1.1.6 is the newest 1.1.x on the registry. |
-| espressif/esp-dl, eppp_link, esp_sccb_intf, tinyusb | 3.3.15, 1.1.6, 1.0.0, 0.21.0~4 (exact) | Transitive; pinned after coh9 to the versions `dependencies.lock` already had. Moving esp_hosted into `components/` made the component manager solve everything again, and it took the newest each loose constraint allowed (esp-dl 3.3.17, whose CMake esp-sr 2.x cannot include). The lock records the local esp_hosted by absolute path – the component manager's way with local dependencies – so a checkout elsewhere solves once more; the pins make it land on the same versions. |
+| espressif/esp-dl, eppp_link, esp_sccb_intf, tinyusb | 3.3.15, 1.1.6, 1.0.0, 0.21.0~4 (exact) | Transitive; pinned after coh9 to the versions `dependencies.lock` already had. Moving esp_hosted into `components/` made the component manager solve everything again, and it took the newest each loose constraint allowed (esp-dl 3.3.17, whose CMake esp-sr 2.x cannot include). The lock records the local esp_hosted by absolute path (the component manager writes local dependencies that way), but that path is not used to decide whether to solve again: a clone at another path builds with the lock as it is (checked 2026-12-22: `idf.py reconfigure` in a fresh clone elsewhere, `dependencies.lock` unchanged). CI fails if a build changes `dependencies.lock` (`.github/workflows/ci.yml`). |
 
 **First-build check:** confirm the ESP-Hosted host↔slave version
 handshake in the boot log shows 2.12.3 on both sides, and that
