@@ -36,3 +36,8 @@ target_compile_options(
     ${COMPONENT_LIB}
     PRIVATE -Wno-error=unused-const-variable -Wno-error=delete-non-virtual-dtor
             -Wno-error=implicit-function-declaration -fpermissive)
+
+# The console's `sdwrites` counts every write to the SD card (FatFs, USB mass
+# storage): sdmmc_write_sectors is wrapped by the link, and the wrapper in
+# serial_console.c calls the real one.
+target_link_libraries(${COMPONENT_LIB} INTERFACE "-Wl,--wrap=sdmmc_write_sectors")
