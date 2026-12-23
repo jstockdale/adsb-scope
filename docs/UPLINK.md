@@ -1093,6 +1093,23 @@ outage):
 - *`wifi cycle`:* restarted; the broker reached 20 s after the restart.
 The access point itself switched off is not tested yet.
 
+**No DHCP address with ADS-B on at boot (unit 2, 2026-12-22/23).** Unit 2
+associated, waited 15 s for an address, left, and did so again until the
+next boot - with ADS-B on at boot only, on coh9 too. The STA interface's
+MAC address was 00:00:00:00:00:00 (the radio's: cc:ba:97:f9:39:d4), so
+every DHCP DISCOVER carried a zero client address and no OFFER came back;
+data went both ways otherwise (ESP-Hosted's packet counters: frames in and
+out, no flow-control drops), and the DHCP client sat in SELECTING. The
+interface gets its MAC once, at STA_START, from an RPC to the C6
+(esp_wifi_get_mac); our own STA_START handler starts a scan at that
+moment, and when the scan request went out first - ADS-B starting up
+moves the timing that way - the interface got zeros with no error. A
+build that happened to time the other way got an address 12 times out of
+12, so the race is the cause and the timing is luck. The supervisor now
+compares the interface's MAC with the radio's before each connect and
+corrects it: forced to zeros on unit 2, the next connect logged the
+correction and had an address 1 s later, the broker 2.5 s after that.
+
 ### 9.11 Meshtastic direct messages in Meshtastic's own encryption (coh8)
 
 Not an uplink matter, but the series is recorded here.
