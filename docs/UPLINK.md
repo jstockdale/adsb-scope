@@ -1509,3 +1509,37 @@ misaligned one, after a read of other sectors: none differed from the
 reference. A read does not, by itself, return another sector's data; the
 damage on that card needs something more (concurrent writes, WiFi load,
 memory pressure). Next: the same under a WiFi flood with logging running.
+
+**Unit 2's 14 h soak (2026-12-23).** `main` as of 0de4569 (the SD DMA fix,
+before `sdreadcheck`), ADS-B and Meshy logging on, MQTTS on: a `sdtest`,
+`df` and listing of `/sdcard/logs` every 15 minutes, and a three-minute
+UDP flood of the WiFi link every hour. 54 of 54 checks clean, 13 floods,
+no reset, no SD error; MQTTS one connection for the whole 13.8 h, 18,075
+batches, none lost; the internal DMA heap's lowest point 13.6 kB, back to
+66.9 kB free (31.7 kB in one block) after each flood. ESP-Hosted dropped
+about 500 receive streams of 14-16 kB during floods for want of memory
+(counted, where it used to assert). The listing of `/sdcard/logs` (3,086
+entries) set off the task watchdog every time: console output waits for
+the UART in a loop, 4.5 ms a line, and `ls` held CPU 0 for 14 s; `ls` now
+pauses 5 ms in every 50 and no longer stats folders. Unit 2's card has
+3,024 `boot_*` folders in `/logs` too, numbered up to 3150 where its boot
+counter stands at 3201: written by a firmware before this repository.
+
+**Writing the card at every boot (2026-12-23).** `sd_config_init` rewrote
+`/sdcard/.adsb-scope.conf` with `"w"` at every boot, to count boots. The
+console's `sdwrites` (every `sdmmc_write_sectors`, wrapped at link time,
+listed by region) on unit 2, logging not yet started, two boots each:
+
+| | writes at boot | FAT1 | FAT2 | reserved (FSInfo) | data |
+|---|---|---|---|---|---|
+| `"w"` (up to now) | 8 | 2 (sector 0) | 2 (sector 0) | 1 | 3 |
+| in place (`"r+"`, same length) | 2 | 0 | 0 | 0 | 2 |
+
+Truncating frees the file's cluster and allocating takes one again, each a
+change to FAT sector 0 written to both FATs - the sector that also holds
+the root directory's chain. A supply that drops at boot (one unit's did,
+every few seconds) was a write to the FAT at every boot. The file is now
+written in place when its length does not change, the usual case (the
+counter is fixed width), and with `"w"` only when it does (a new device or
+a firmware name of another length): a boot writes the file's sector and
+its directory entry, nothing in the FATs.
