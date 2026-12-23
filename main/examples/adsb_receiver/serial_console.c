@@ -51,6 +51,7 @@
 #include "esp_random.h"
 #include "esp_system.h"
 #include "esp_heap_caps.h"
+#include "sdmmc_cmd.h"          // sdraw: sdmmc_read_sectors
 #include "esp_log.h"
 #include "esp_app_desc.h"
 
@@ -550,6 +551,7 @@ static void cmd_help(void) {
         "  \033[32mrmdir\033[0m <path>      remove empty directory\n"
         "  \033[32mdf\033[0m                show SD card free space\n"
         "  \033[32msdtest\033[0m [s]        write, read back and compare on the SD card for s seconds (60); error counters\n"
+        "  \033[32msdraw\033[0m <lba> [n]     n raw sectors of the card, read-only (forensics; adsb-sdimage.py)\n"
         "  \033[32mmount\033[0m             mount SD card\n"
         "  \033[32munmount\033[0m           safely unmount SD card\n"
         "\n"
@@ -2216,6 +2218,77 @@ static void cmd_recv(const char *path, const char *size_str) {
     }
 }
 
+// ── sdraw: read the card's raw sectors (read-only) ───────────────────
+// sdraw <lba> [count]   count sectors (512 bytes) from <lba>, at most 4096;
+// <lba> counts from the start of the card, not of the partition.
+// For forensics of a damaged card without a card reader: nothing is written,
+// FatFs is not used (sdmmc_read_sectors, under the SD lock, a chunk at a
+// time). Output, one line a sector, for a script (adsb-sdimage.py):
+//   SDRAW BEGIN <lba> <count>
+//   S <lba> <crc32> <base64 of the 512 bytes>    a sector with data
+//   Z <lba>                                     a sector of zeros
+//   E <lba> <esp_err>                           a sector that could not be read
+//   SDRAW END <lba> <count> <errors>
+// The CRC-32 (zlib's) is of the 512 bytes, so a garbled line is told from
+// what is on the card.
+extern sdmmc_card_t *sd_card_handle;
+static const char sdraw_b64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+static void sdraw_b64_line(const uint8_t *in, size_t n, char *out) {
+    size_t o = 0, i = 0;
+    for (; i + 2 < n; i += 3) {
+        uint32_t v = (uint32_t)in[i] << 16 | (uint32_t)in[i + 1] << 8 | in[i + 2];
+        out[o++] = sdraw_b64[v >> 18 & 63]; out[o++] = sdraw_b64[v >> 12 & 63];
+        out[o++] = sdraw_b64[v >> 6 & 63];  out[o++] = sdraw_b64[v & 63];
+    }
+    if (i < n) {
+        uint32_t v = (uint32_t)in[i] << 16 | (i + 1 < n ? (uint32_t)in[i + 1] << 8 : 0);
+        out[o++] = sdraw_b64[v >> 18 & 63]; out[o++] = sdraw_b64[v >> 12 & 63];
+        out[o++] = i + 1 < n ? sdraw_b64[v >> 6 & 63] : '=';
+        out[o++] = '=';
+    }
+    out[o] = '\0';
+}
+static void cmd_sdraw(const char *a_lba, const char *a_count) {
+    if (!a_lba) { printf("  usage: sdraw <lba> [count]   (read-only; see the source for the output)\n"); return; }
+    if (!sd_card_handle) { printf("  sdraw: no card mounted\n"); return; }
+    const uint32_t lba = (uint32_t)strtoul(a_lba, NULL, 0);
+    uint32_t count = a_count ? (uint32_t)strtoul(a_count, NULL, 0) : 1;
+    if (count == 0 || count > 4096) { printf("  sdraw: count is 1 to 4096\n"); return; }
+    const uint32_t card_sectors = (uint32_t)sd_card_handle->csd.capacity;
+    if (lba >= card_sectors || count > card_sectors - lba) {
+        printf("  sdraw: the card has %lu sectors\n", (unsigned long)card_sectors); return;
+    }
+    enum { CHUNK = 8 };
+    uint8_t *buf = heap_caps_malloc(CHUNK * 512, MALLOC_CAP_SPIRAM);
+    char *line = heap_caps_malloc(700, MALLOC_CAP_SPIRAM);
+    if (!buf || !line) { printf("  sdraw: no memory\n"); free(buf); free(line); return; }
+    printf("SDRAW BEGIN %lu %lu\n", (unsigned long)lba, (unsigned long)count);
+    uint32_t errors = 0;
+    for (uint32_t done = 0; done < count; ) {
+        const uint32_t n = count - done < CHUNK ? count - done : CHUNK;
+        esp_err_t err = ESP_ERR_TIMEOUT;
+        if (sd_io_take(5000)) {
+            err = sdmmc_read_sectors(sd_card_handle, buf, lba + done, n);
+            sd_io_give();
+        }
+        for (uint32_t k = 0; k < n; k++) {
+            const uint32_t at = lba + done + k;
+            if (err != ESP_OK) { printf("E %lu 0x%x\n", (unsigned long)at, err); errors++; continue; }
+            const uint8_t *sec = buf + k * 512;
+            bool zero = true;
+            for (int j = 0; j < 512; j++) if (sec[j]) { zero = false; break; }
+            if (zero) { printf("Z %lu\n", (unsigned long)at); continue; }
+            sdraw_b64_line(sec, 512, line);
+            printf("S %lu %08lx %s\n", (unsigned long)at,
+                   (unsigned long)CRC32_FINAL(crc32_update(CRC32_INIT, sec, 512)), line);
+        }
+        done += n;
+        if ((done & 63) == 0) vTaskDelay(1);     // the polling SD driver: let IDLE0 run
+    }
+    printf("SDRAW END %lu %lu %lu\n", (unsigned long)lba, (unsigned long)count, (unsigned long)errors);
+    free(buf); free(line);
+}
+
 // ── verify_crc32 command ─────────────────────────────────────────────
 
 static void cmd_verify_crc32(const char *path, const char *expected_hex) {
@@ -2548,6 +2621,8 @@ static void dispatch_command(char *line) {
         else printf("  SD card busy\n");
     } else if (strcmp(cmd, "sdtest") == 0) {
         cmd_sdtest(arg1);
+    } else if (strcmp(cmd, "sdraw") == 0) {
+        cmd_sdraw(arg1, arg2);
     } else if (strcmp(cmd, "cd") == 0) {
         if (arg1) {
             if (sd_io_take(5000)) { cmd_cd(arg1); sd_io_give(); }
