@@ -447,7 +447,7 @@ extern "C" void sd_config_init(void) {
         printf("[SD_CONFIG] Configuration too long - %s not written\n", SD_CONFIG_PATH);
     } else {
         struct stat st;
-        const bool same_size = stat(SD_CONFIG_PATH, &st) == 0 && st.st_size == len;
+        const bool same_size = stat(SD_CONFIG_PATH, &st) == 0 && S_ISREG(st.st_mode) && st.st_size == len;
         f = fopen(SD_CONFIG_PATH, same_size ? "r+" : "w");
         if (f) {
             const bool ok = fwrite(text, 1, (size_t)len, f) == (size_t)len;

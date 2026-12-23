@@ -2343,6 +2343,7 @@ static esp_err_t sd_layout_read(uint8_t *dma, sd_layout_t *L) {
     if (dma[510] != 0x55 || dma[511] != 0xAA || dma[13] == 0 || dma[16] == 0) return ESP_ERR_INVALID_RESPONSE;
     uint16_t rsv; memcpy(&rsv, dma + 14, 2);
     memcpy(&L->fatsz, dma + 36, 4); memcpy(&L->root, dma + 44, 4);
+    if (L->fatsz == 0) return ESP_ERR_INVALID_RESPONSE;   // FAT12/16: no 32-bit FAT size, no root cluster
     L->spc = dma[13]; L->nfats = dma[16];
     L->fat1 = L->part + rsv;
     L->data0 = L->fat1 + (uint32_t)L->nfats * L->fatsz;
@@ -2395,7 +2396,7 @@ static void cmd_sdwrites(const char *arg) {
     sd_io_give();
     printf("  sdwrites: %lu writes, %lu sectors, %lu failed, since %s\n", (unsigned long)calls,
            (unsigned long)sectors, (unsigned long)errors, "boot or the last `sdwrites reset`");
-    if (lerr != ESP_OK) printf("  (no FAT layout: 0x%x - regions not named)\n", lerr);
+    if (lerr != ESP_OK) printf("  (no FAT32 layout: 0x%x - regions not named)\n", lerr);
     else printf("  layout: boot sector %lu, FAT1 %lu, FAT2 %lu (%lu sectors each), cluster 2 at %lu, %u sectors a cluster\n",
                 (unsigned long)L.part, (unsigned long)L.fat1, (unsigned long)(L.fat1 + L.fatsz), (unsigned long)L.fatsz,
                 (unsigned long)L.data0, L.spc);
@@ -2405,6 +2406,7 @@ static void cmd_sdwrites(const char *arg) {
         const sdw_ent_t *e = &log[i];
         char where[64];
         if (lerr != ESP_OK) snprintf(where, sizeof(where), "-");
+        else if (e->lba < L.part) { snprintf(where, sizeof(where), "before the partition (MBR)"); n_rsv++; }
         else if (e->lba < L.fat1) { snprintf(where, sizeof(where), "reserved +%lu", (unsigned long)(e->lba - L.part)); n_rsv++; }
         else if (e->lba < L.data0) {
             const uint32_t k = (e->lba - L.fat1) / L.fatsz, off = (e->lba - L.fat1) % L.fatsz;
@@ -2459,7 +2461,7 @@ static void cmd_sdreadcheck(const char *a_secs) {
     if (!sd_io_take(5000)) { printf("  sdreadcheck: SD busy\n"); goto out; }
     esp_err_t err = sd_layout_read(dma, &L);
     sd_io_give();
-    if (err != ESP_OK) { printf("  sdreadcheck: no FAT boot sector (0x%x)\n", err); goto out; }
+    if (err != ESP_OK) { printf("  sdreadcheck: no FAT32 boot sector (0x%x)\n", err); goto out; }
     const uint32_t part = L.part, root = L.root, fat1 = L.fat1, data0 = L.data0;
     const uint8_t spc = L.spc;
     for (int i = 0; i < 256; i++) lba[i] = fat1 + (uint32_t)i;
