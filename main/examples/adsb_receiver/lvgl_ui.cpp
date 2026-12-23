@@ -3600,6 +3600,12 @@ namespace Lvgl_Ui
     // Meshy — Meshtastic mesh messaging app
     // ================================================================
 
+    static inline bool meshy_ui_is_mc(void)
+    {
+        meshy_stats_t st = meshy_get_stats();
+        return st.running ? meshy_mc_active() : (g_settings.meshy_protocol == 1);
+    }
+
     void System::init_win_meshy(void)
     {
         if (_win_meshy_status_callback)
@@ -3802,7 +3808,7 @@ namespace Lvgl_Ui
             if (!text || text[0] == '\0') return;
 
             uint32_t target = self->_registry.win.meshy.dm_target;
-            bool mc = meshy_mc_active();
+            bool mc = meshy_ui_is_mc();
             if (target == 0) {
                 if (meshy_send_text(text)) {
                     lv_textarea_set_text(ta, "");
@@ -3973,7 +3979,7 @@ namespace Lvgl_Ui
 
     void System::meshy_update_dm_ui(void)
     {
-        bool mc = meshy_mc_active();
+        bool mc = meshy_ui_is_mc();
         _registry.win.meshy.dm_last_mc = mc;
         uint32_t target = _registry.win.meshy.dm_target;
         bool is_dm = (target != 0);
@@ -4061,7 +4067,7 @@ namespace Lvgl_Ui
         lv_display_t *disp = lv_display_get_default();
         int32_t w = lv_display_get_horizontal_resolution(disp);
         int32_t h = lv_display_get_vertical_resolution(disp);
-        bool mc = meshy_mc_active();
+        bool mc = meshy_ui_is_mc();
 
         // Locked snapshot of heard nodes in PSRAM (never touch s_nodes directly, never on stack)
         meshy_node_t *nodes = (meshy_node_t *)heap_caps_malloc(
@@ -4322,7 +4328,7 @@ namespace Lvgl_Ui
                         MESHY_MAX_NODES * sizeof(meshy_node_t), MALLOC_CAP_DEFAULT);
                     if (snap) {
                         int n = meshy_get_nodes(snap, MESHY_MAX_NODES);
-                        meshy_dm_picker_find_badge(snap, n, chosen, meshy_mc_active(), badge, sizeof(badge));
+                        meshy_dm_picker_find_badge(snap, n, chosen, meshy_ui_is_mc(), badge, sizeof(badge));
                         heap_caps_free(snap);
                     }
                     self->meshy_select_dm_target(chosen, badge);
@@ -4335,7 +4341,7 @@ namespace Lvgl_Ui
 
     void System::win_meshy_update(const char *stats_text, const char *msg_text)
     {
-        if (meshy_mc_active() != _registry.win.meshy.dm_last_mc) {
+        if (meshy_ui_is_mc() != _registry.win.meshy.dm_last_mc) {
             _registry.win.meshy.dm_target = 0;
             _registry.win.meshy.dm_target_name[0] = '\0';
             meshy_close_dm_picker();
