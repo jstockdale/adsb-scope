@@ -16,6 +16,9 @@ git apply /path/to/adsb-scope/patches/esp-idf-v5.4.1-sd-coexistence.patch
 Validated 2026-07-29: applies cleanly to pristine `v5.4.1`
 (round-tripped: apply → diff → re-apply on fresh checkout).
 469 lines, 316 insertions / 4 deletions across three files.
+Extended 2026-12-22 (the SD path's own DMA buffers, below): five files;
+checked by applying it to pristine v5.4.1 copies of the five and comparing
+with the patched tree, and CI applies it before every firmware build.
 `sdmmc_ll_enable_dma()` confirmed present in v5.4.1's ESP32-P4 HAL
 (`hal/esp32p4/include/hal/sdmmc_ll.h:702`) and already included by
 `sdmmc_host.c`.
@@ -33,6 +36,42 @@ disrupts concurrent GP-SPI3 SD transactions two ways:
 - AXI-level interference corrupts bytes on the wire, surfacing as card
   CRC rejects (0x109), timeouts (0x107), or a **garbled data-response
   token** (e.g. `0x80` – not a legal SPI-mode response and not 0xFF).
+
+### The SD path's DMA buffers (added 2026-12-22)
+
+Found while soaking unit 2 with WiFi: every SD transfer took buffers from
+the internal DMA heap, so SD I/O failed with `ESP_ERR_NO_MEM` (0x101) when
+that heap was exhausted or fragmented – and WiFi exhausts it (ESP-Hosted
+keeps what a burst took; section 3).  Shown on the board: with the heap's
+largest block at 608 B (`dmahog`, a test-only command), `cat` and `ls`
+failed with `diskio_sdmmc: sdmmc_read_blocks failed (0x101)`; diskio does
+not retry 0x101, so a write would fail part-way through a FatFs update.
+Three places allocated per transfer; each now uses memory allocated once,
+when the card is mounted at start-up, and kept:
+
+- **`sdmmc/sdmmc_cmd.c`** – `sdmmc_read/write_sectors` bounced a buffer the
+  host cannot DMA (FatFs's buffers, in PSRAM by
+  `CONFIG_FATFS_ALLOC_PREFER_EXTRAM`) through `esp_dma_capable_malloc()`,
+  one sector at a time.  Now through one 4 kB, 64-byte-aligned buffer under
+  a mutex, eight sectors at a time (one multi-block command for a FatFs
+  sector); the heap only if that buffer could not be had.
+- **`esp_driver_spi/src/gpspi/spi_master.c`** – on the P4 a DMA buffer must
+  be aligned to the 64-byte cache line in address *and length*, so every
+  transaction of another length (every SD command, token, CRC and
+  response poll: about ten per sector) got a buffer from
+  `heap_caps_aligned_alloc(DMA)`, which also churned that heap.  Polling
+  transactions of up to 1 kB now use a tx/rx pair per SPI host, allocated
+  at the host's first init and kept across `spi_bus_free()` (the SD bus is
+  freed on every remount); claimed atomically, the heap as before when it
+  is busy or the transaction is longer.
+- **`esp_driver_sdspi/src/sdspi_host.c`** – the block buffer is allocated at
+  device init, cache-line aligned, and kept across remounts (it was
+  allocated on first use and freed on every remount).
+
+With them, on the board: with the heap's largest block at 120 B, `cat`,
+`ls` and `df` worked and read back correctly (only MQTT's TLS failed);
+`sdtest` clean afterwards.  Writes use the same three; they were not
+tested with the heap starved (the card held data worth keeping).
 
 ### What the patch changes, per file
 
@@ -173,4 +212,14 @@ it.
   Tested with the drop forced for every stream over 2 kB under a flood:
   310 streams (1.66 MB) dropped, no parser errors, WiFi stayed connected,
   pings answered throughout and all 20 after.
+- **What a burst takes, it gives back** (2026-12-22).  The buffer pool
+  (`host/drivers/mempool`) put every freed buffer on its free list, never
+  back on the heap, so a burst left its peak number of buffers – about 46
+  of 1.6 kB, internal DMA-capable RAM – held for good; with ADS-B logging
+  and one 3-minute flood the heap went from 95.9 kB free to 14.7 kB,
+  largest block 3,968 B, and stayed there (and the SD driver needed that
+  heap – section 1).  The list now keeps at most `MEMPOOL_KEEP_MAX` (16);
+  the rest are freed.  And the two receive-stream buffers, grown to the
+  largest stream seen, are given back (8 kB instead) at the next stream of
+  8 kB or less once they are over 16 kB.
 

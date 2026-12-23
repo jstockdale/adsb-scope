@@ -907,6 +907,9 @@ static int sdio_rx_drain(uint32_t len)
 	return ret;
 }
 
+#define SDIO_RX_BUF_KEEP_MAX   (16 * 1024)   /* adsb-scope: larger is given back ... */
+#define SDIO_RX_BUF_SHRINK_TO  (8 * 1024)    /* ... for this, at the next stream this small */
+
 // return a buffer big enough to contain the data
 static uint8_t * sdio_rx_get_buffer(uint32_t len)
 {
@@ -919,13 +922,18 @@ static uint8_t * sdio_rx_get_buffer(uint32_t len)
 	int index = double_buf.write_index;
 	uint8_t ** buf = &double_buf.buffer[index].buf;
 
-	if (len > double_buf.buffer[index].buf_size) {
+	/* adsb-scope: a buffer grown by a burst is given back when a small stream
+	 * comes: both halves of the double buffer could otherwise hold the largest
+	 * stream ever seen (27.6 kB measured), internal DMA-capable RAM, for good. */
+	const bool shrink = double_buf.buffer[index].buf_size > SDIO_RX_BUF_KEEP_MAX &&
+		len <= SDIO_RX_BUF_SHRINK_TO;
+	if (len > double_buf.buffer[index].buf_size || shrink) {
 		/* adsb-scope: grow in 4 kB steps (fewer reallocations, less
 		 * fragmentation of the internal DMA heap) and, when the allocation
 		 * fails, return NULL instead of asserting: the caller reads the data
 		 * out and drops it (PATCHES.md). Up to coh9 an inbound flood rebooted
 		 * the device here once that heap was too fragmented for one stream. */
-		uint32_t want = (len + 4095) & ~(uint32_t)4095;
+		uint32_t want = shrink ? SDIO_RX_BUF_SHRINK_TO : (len + 4095) & ~(uint32_t)4095;
 		if (*buf) {
 			// free already allocated memory
 			g_h.funcs->_h_free_align(*buf);

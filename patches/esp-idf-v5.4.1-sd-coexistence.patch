@@ -98,7 +98,7 @@ index ac8f00b..79f42cc 100644
 +}
 \ No newline at end of file
 diff --git a/components/esp_driver_sdspi/src/sdspi_host.c b/components/esp_driver_sdspi/src/sdspi_host.c
-index f532dd4..7f110e8 100644
+index f532dd4..cfb4d67 100644
 --- a/components/esp_driver_sdspi/src/sdspi_host.c
 +++ b/components/esp_driver_sdspi/src/sdspi_host.c
 @@ -67,6 +67,22 @@ static const char *TAG = "sdspi_host";
@@ -124,7 +124,63 @@ index f532dd4..7f110e8 100644
  /// Functions to send out different kinds of commands
  static esp_err_t start_command_read_blocks(slot_info_t *slot, sdspi_hw_cmd_t *cmd,
                                             uint8_t *data, uint32_t rx_length, bool need_stop_command);
-@@ -784,7 +800,8 @@ static esp_err_t start_command_read_blocks(slot_info_t *slot, sdspi_hw_cmd_t *cm
+@@ -154,12 +170,29 @@ static bool card_missing(slot_info_t *slot)
+     return gpio_get_level(slot->gpio_cd) == 1;
+ }
+ 
++// ADS-B Scope: the block buffer is allocated once, at the first device's
++// init (the mount, at start-up), aligned to the cache line so that the SPI
++// master can DMA it without a buffer of its own, and kept across remounts:
++// a remount follows an SD failure, when the internal DMA heap may be short.
++// A second slot at the same time gets one from the heap, as before.
++#define SDSPI_BLOCK_BUF_KEEP_SIZE ((SDSPI_BLOCK_BUF_SIZE + 63) & ~63)
++static uint8_t *s_block_buf_keep;
++static slot_info_t *s_block_buf_keep_owner;
++
+ /// Get pointer to a block of DMA memory, allocate if necessary.
+ /// This is used if the application provided buffer is not in DMA capable memory.
+ static esp_err_t get_block_buf(slot_info_t *slot, uint8_t **out_buf)
+ {
+     if (slot->block_buf == NULL) {
+-        slot->block_buf = heap_caps_malloc(SDSPI_BLOCK_BUF_SIZE, MALLOC_CAP_DMA);
++        if (!s_block_buf_keep) {
++            s_block_buf_keep = heap_caps_aligned_alloc(64, SDSPI_BLOCK_BUF_KEEP_SIZE, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
++        }
++        if (s_block_buf_keep && !s_block_buf_keep_owner) {
++            s_block_buf_keep_owner = slot;
++            slot->block_buf = s_block_buf_keep;
++        } else {
++            slot->block_buf = heap_caps_malloc(SDSPI_BLOCK_BUF_SIZE, MALLOC_CAP_DMA);
++        }
+         if (slot->block_buf == NULL) {
+             return ESP_ERR_NO_MEM;
+         }
+@@ -232,7 +265,11 @@ static esp_err_t deinit_slot(slot_info_t *slot)
+     if (slot->spi_handle) {
+         spi_bus_remove_device(slot->spi_handle);
+         slot->spi_handle = NULL;
+-        free(slot->block_buf);
++        if (slot->block_buf == s_block_buf_keep) {
++            s_block_buf_keep_owner = NULL;     // ADS-B Scope: kept, not freed
++        } else {
++            free(slot->block_buf);
++        }
+         slot->block_buf = NULL;
+     }
+ 
+@@ -436,6 +473,11 @@ esp_err_t sdspi_host_init_device(const sdspi_device_config_t* slot_config, sdspi
+     } else {
+         slot->gpio_int = GPIO_UNUSED;
+     }
++    // ADS-B Scope: take the block buffer now, while the heap is as it is at the mount
++    {
++        uint8_t *unused;
++        (void)get_block_buf(slot, &unused);
++    }
+     //Initialization finished, store the store information if possible
+     //Then return corresponding handle
+     *out_handle = store_slot_info(slot);
+@@ -784,7 +826,8 @@ static esp_err_t start_command_read_blocks(slot_info_t *slot, sdspi_hw_cmd_t *cm
              .tx_buffer = rx_data
          };
  
@@ -134,7 +190,7 @@ index f532dd4..7f110e8 100644
          if (ret != ESP_OK) {
              return ret;
          }
-@@ -845,6 +862,11 @@ static esp_err_t start_command_read_blocks(slot_info_t *slot, sdspi_hw_cmd_t *cm
+@@ -845,6 +888,11 @@ static esp_err_t start_command_read_blocks(slot_info_t *slot, sdspi_hw_cmd_t *cm
   * That's why we need ``multi_block``.
   * It's also different that stop transmission token is not needed in the SDIO mode.
   */
@@ -146,7 +202,7 @@ index f532dd4..7f110e8 100644
  static esp_err_t start_command_write_blocks(slot_info_t *slot, sdspi_hw_cmd_t *cmd,
                                              const uint8_t *data, uint32_t tx_length, bool multi_block, bool stop_trans)
  {
-@@ -852,6 +874,11 @@ static esp_err_t start_command_write_blocks(slot_info_t *slot, sdspi_hw_cmd_t *c
+@@ -852,6 +900,11 @@ static esp_err_t start_command_write_blocks(slot_info_t *slot, sdspi_hw_cmd_t *c
          ESP_LOGW(TAG, "%s: card write protected", __func__);
          return ESP_ERR_INVALID_STATE;
      }
@@ -158,7 +214,7 @@ index f532dd4..7f110e8 100644
      // Send the minimum length that is sure to get the complete response
      // SD cards always return R1 (1bytes), SDIO returns R5 (2 bytes)
      const int send_bytes = SDSPI_CMD_R5_SIZE + SDSPI_NCR_MAX_SIZE - SDSPI_NCR_MIN_SIZE;
-@@ -863,6 +890,12 @@ static esp_err_t start_command_write_blocks(slot_info_t *slot, sdspi_hw_cmd_t *c
+@@ -863,6 +916,12 @@ static esp_err_t start_command_write_blocks(slot_info_t *slot, sdspi_hw_cmd_t *c
      };
      esp_err_t ret = spi_device_polling_transmit(slot->spi_handle, &t_command);
      if (ret != ESP_OK) {
@@ -171,7 +227,7 @@ index f532dd4..7f110e8 100644
          return ret;
      }
  
-@@ -884,6 +917,12 @@ static esp_err_t start_command_write_blocks(slot_info_t *slot, sdspi_hw_cmd_t *c
+@@ -884,6 +943,12 @@ static esp_err_t start_command_write_blocks(slot_info_t *slot, sdspi_hw_cmd_t *c
          };
          ret = spi_device_polling_transmit(slot->spi_handle, &t_start_token);
          if (ret != ESP_OK) {
@@ -184,7 +240,7 @@ index f532dd4..7f110e8 100644
              return ret;
          }
  
-@@ -901,13 +940,22 @@ static esp_err_t start_command_write_blocks(slot_info_t *slot, sdspi_hw_cmd_t *c
+@@ -901,13 +966,22 @@ static esp_err_t start_command_write_blocks(slot_info_t *slot, sdspi_hw_cmd_t *c
              tx_data = tmp;
          }
  
@@ -209,7 +265,7 @@ index f532dd4..7f110e8 100644
              return ret;
          }
  
-@@ -924,27 +972,56 @@ static esp_err_t start_command_write_blocks(slot_info_t *slot, sdspi_hw_cmd_t *c
+@@ -924,27 +998,56 @@ static esp_err_t start_command_write_blocks(slot_info_t *slot, sdspi_hw_cmd_t *c
  
          ret = spi_device_polling_transmit(slot->spi_handle, &t_crc_rsp);
          if (ret != ESP_OK) {
@@ -266,6 +322,207 @@ index f532dd4..7f110e8 100644
              return ret;
          }
  
+diff --git a/components/esp_driver_spi/src/gpspi/spi_master.c b/components/esp_driver_spi/src/gpspi/spi_master.c
+index 47cd382..c55067c 100644
+--- a/components/esp_driver_spi/src/gpspi/spi_master.c
++++ b/components/esp_driver_spi/src/gpspi/spi_master.c
+@@ -231,6 +231,24 @@ struct spi_device_t {
+ 
+ static spi_host_t* bus_driver_ctx[SOC_SPI_PERIPH_NUM] = {};
+ 
++// ── ADS-B Scope: DMA scratch for polling transactions ────────────────
++// When the internal memory is behind the L1 cache (ESP32-P4), a DMA buffer
++// must be aligned to the cache line in address AND length, so every
++// transaction whose length is not a multiple of it (every SD command, token,
++// CRC and response poll) got a buffer from heap_caps_aligned_alloc(DMA) and
++// failed with ESP_ERR_NO_MEM when the internal DMA heap was exhausted or
++// fragmented - which WiFi traffic causes (ESP-Hosted keeps what a burst
++// took). Polling transactions of up to SPI_POLL_SCRATCH_BYTES now use one
++// tx/rx pair per host, allocated at the host's first init and kept (the SD
++// bus is freed and initialised again on each remount, when the heap may be
++// short). The pair is claimed atomically; if it is busy (two devices of one
++// host polling at once) or the transaction is longer, the heap is used as
++// before.
++#define SPI_POLL_SCRATCH_BYTES 1024
++static uint32_t *s_poll_scratch_tx[SOC_SPI_PERIPH_NUM];
++static uint32_t *s_poll_scratch_rx[SOC_SPI_PERIPH_NUM];
++static uint32_t s_poll_scratch_busy[SOC_SPI_PERIPH_NUM];
++
+ static void spi_intr(void *arg);
+ static void spi_bus_intr_enable(void *host);
+ static void spi_bus_intr_disable(void *host);
+@@ -290,6 +308,20 @@ static esp_err_t spi_master_init_driver(spi_host_device_t host_id)
+         .dma_ctx = dma_ctx,
+     };
+ 
++    if (bus_attr->dma_enabled && bus_attr->internal_mem_align_size > 4 && !s_poll_scratch_tx[host_id]) {
++        // ADS-B Scope: once per host id, kept for good (see SPI_POLL_SCRATCH_BYTES)
++        uint32_t *tx = heap_caps_aligned_alloc(bus_attr->internal_mem_align_size, SPI_POLL_SCRATCH_BYTES, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
++        uint32_t *rx = heap_caps_aligned_alloc(bus_attr->internal_mem_align_size, SPI_POLL_SCRATCH_BYTES, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
++        if (tx && rx) {
++            s_poll_scratch_tx[host_id] = tx;
++            s_poll_scratch_rx[host_id] = rx;
++        } else {
++            free(tx);
++            free(rx);
++            ESP_LOGW(SPI_TAG, "host %d: no DMA scratch for polling transactions; they use the heap", host_id);
++        }
++    }
++
+     // interrupts are not allowed on SPI1 bus
+     if (host_id != SPI1_HOST) {
+ #if (SOC_CPU_CORES_NUM > 1) && (!CONFIG_FREERTOS_UNICORE)
+@@ -1093,12 +1125,18 @@ static SPI_MASTER_ISR_ATTR esp_err_t check_trans_valid(spi_device_handle_t handl
+     return ESP_OK;
+ }
+ 
+-static SPI_MASTER_ISR_ATTR void uninstall_priv_desc(spi_trans_priv_t* trans_buf)
++static SPI_MASTER_ISR_ATTR void uninstall_priv_desc(spi_host_t *host, spi_trans_priv_t* trans_buf)
+ {
+     spi_transaction_t *trans_desc = trans_buf->trans;
++    const int id = host->id;
++    bool scratch = false;
+     if ((void *)trans_buf->buffer_to_send != &trans_desc->tx_data[0] &&
+             trans_buf->buffer_to_send != trans_desc->tx_buffer) {
+-        free((void *)trans_buf->buffer_to_send); //force free, ignore const
++        if (trans_buf->buffer_to_send == s_poll_scratch_tx[id]) {
++            scratch = true;
++        } else {
++            free((void *)trans_buf->buffer_to_send); //force free, ignore const
++        }
+     }
+     // copy data from temporary DMA-capable buffer back to IRAM buffer and free the temporary one.
+     if (trans_buf->buffer_to_rcv && (void *)trans_buf->buffer_to_rcv != &trans_desc->rx_data[0] && trans_buf->buffer_to_rcv != trans_desc->rx_buffer) { // NOLINT(clang-analyzer-unix.Malloc)
+@@ -1107,12 +1145,21 @@ static SPI_MASTER_ISR_ATTR void uninstall_priv_desc(spi_trans_priv_t* trans_buf)
+         } else {
+             memcpy(trans_desc->rx_buffer, trans_buf->buffer_to_rcv, (trans_desc->rxlength + 7) / 8);
+         }
+-        free(trans_buf->buffer_to_rcv);
++        if (trans_buf->buffer_to_rcv == s_poll_scratch_rx[id]) {
++            scratch = true;
++        } else {
++            free(trans_buf->buffer_to_rcv);
++        }
++    }
++    if (scratch) {
++        __atomic_store_n(&s_poll_scratch_busy[id], 0, __ATOMIC_RELEASE);
+     }
+ }
+ 
+-static SPI_MASTER_ISR_ATTR esp_err_t setup_priv_desc(spi_host_t *host, spi_trans_priv_t* priv_desc)
++static SPI_MASTER_ISR_ATTR esp_err_t setup_priv_desc(spi_host_t *host, spi_trans_priv_t* priv_desc, bool polling)
+ {
++    // ADS-B Scope: may this transaction bounce through the host's scratch pair?
++    bool scratch_mine = false;
+     spi_transaction_t *trans_desc = priv_desc->trans;
+     const spi_bus_attr_t *bus_attr = host->bus_attr;
+     uint16_t alignment = bus_attr->internal_mem_align_size;
+@@ -1151,7 +1198,14 @@ static SPI_MASTER_ISR_ATTR esp_err_t setup_priv_desc(spi_host_t *host, spi_trans
+             //if txbuf in the desc not DMA-capable, or not bytes aligned to alignment, malloc a new one
+             ESP_EARLY_LOGD(SPI_TAG, "Allocate TX buffer for DMA");
+             tx_byte_len = (tx_byte_len + alignment - 1) & (~(alignment - 1));   // up align alignment
+-            uint32_t *temp = heap_caps_aligned_alloc(alignment, tx_byte_len, MALLOC_CAP_DMA);
++            uint32_t *temp = NULL;
++            if (polling && s_poll_scratch_tx[host->id] && tx_byte_len <= SPI_POLL_SCRATCH_BYTES
++                    && (scratch_mine || __atomic_exchange_n(&s_poll_scratch_busy[host->id], 1, __ATOMIC_ACQUIRE) == 0)) {
++                scratch_mine = true;
++                temp = s_poll_scratch_tx[host->id];
++            } else {
++                temp = heap_caps_aligned_alloc(alignment, tx_byte_len, MALLOC_CAP_DMA);
++            }
+             if (temp == NULL) {
+                 goto clean_up;
+             }
+@@ -1171,7 +1225,13 @@ static SPI_MASTER_ISR_ATTR esp_err_t setup_priv_desc(spi_host_t *host, spi_trans
+             //if rxbuf in the desc not DMA-capable, or not aligned to alignment, malloc a new one
+             ESP_EARLY_LOGD(SPI_TAG, "Allocate RX buffer for DMA");
+             rx_byte_len = (rx_byte_len + alignment - 1) & (~(alignment - 1));   // up align alignment
+-            rcv_ptr = heap_caps_aligned_alloc(alignment, rx_byte_len, MALLOC_CAP_DMA);
++            if (polling && s_poll_scratch_rx[host->id] && rx_byte_len <= SPI_POLL_SCRATCH_BYTES
++                    && (scratch_mine || __atomic_exchange_n(&s_poll_scratch_busy[host->id], 1, __ATOMIC_ACQUIRE) == 0)) {
++                scratch_mine = true;
++                rcv_ptr = s_poll_scratch_rx[host->id];
++            } else {
++                rcv_ptr = heap_caps_aligned_alloc(alignment, rx_byte_len, MALLOC_CAP_DMA);
++            }
+             if (rcv_ptr == NULL) {
+                 goto clean_up;
+             }
+@@ -1187,7 +1247,10 @@ static SPI_MASTER_ISR_ATTR esp_err_t setup_priv_desc(spi_host_t *host, spi_trans
+     return ESP_OK;
+ 
+ clean_up:
+-    uninstall_priv_desc(priv_desc);
++    uninstall_priv_desc(host, priv_desc);
++    if (scratch_mine) {
++        __atomic_store_n(&s_poll_scratch_busy[host->id], 0, __ATOMIC_RELEASE);
++    }
+     return ESP_ERR_NO_MEM;
+ }
+ 
+@@ -1209,7 +1272,7 @@ esp_err_t SPI_MASTER_ATTR spi_device_queue_trans(spi_device_handle_t handle, spi
+     }
+ 
+     spi_trans_priv_t trans_buf = { .trans = trans_desc, };
+-    ret = setup_priv_desc(host, &trans_buf);
++    ret = setup_priv_desc(host, &trans_buf, false);
+     if (ret != ESP_OK) {
+         return ret;
+     }
+@@ -1239,7 +1302,7 @@ esp_err_t SPI_MASTER_ATTR spi_device_queue_trans(spi_device_handle_t handle, spi
+     return ESP_OK;
+ 
+ clean_up:
+-    uninstall_priv_desc(&trans_buf);
++    uninstall_priv_desc(host, &trans_buf);
+     return ret;
+ }
+ 
+@@ -1263,7 +1326,7 @@ esp_err_t SPI_MASTER_ATTR spi_device_get_trans_result(spi_device_handle_t handle
+     }
+     //release temporary buffers used by dma
+     if (use_dma) {
+-        uninstall_priv_desc(&trans_buf);
++        uninstall_priv_desc(handle->host, &trans_buf);
+     }
+     (*trans_desc) = trans_buf.trans;
+ 
+@@ -1366,7 +1429,7 @@ esp_err_t SPI_MASTER_ISR_ATTR spi_device_polling_start(spi_device_handle_t handl
+ 
+     spi_host_t *host = handle->host;
+     spi_trans_priv_t priv_polling_trans = { .trans = trans_desc, };
+-    ret = setup_priv_desc(host, &priv_polling_trans);
++    ret = setup_priv_desc(host, &priv_polling_trans, true);
+     if (ret != ESP_OK) {
+         return ret;
+     }
+@@ -1385,7 +1448,7 @@ esp_err_t SPI_MASTER_ISR_ATTR spi_device_polling_start(spi_device_handle_t handl
+         ret = spi_bus_lock_wait_bg_done(handle->dev_lock, ticks_to_wait);
+     }
+     if (ret != ESP_OK) {
+-        uninstall_priv_desc(&priv_polling_trans);
++        uninstall_priv_desc(host, &priv_polling_trans);
+         ESP_LOGE(SPI_TAG, "polling can't get buslock");
+         return ret;
+     }
+@@ -1434,7 +1497,7 @@ esp_err_t SPI_MASTER_ISR_ATTR spi_device_polling_end(spi_device_handle_t handle,
+     //deal with the in-flight transaction
+     spi_post_trans(host);
+     //release temporary buffers
+-    uninstall_priv_desc(&host->cur_trans_buf);
++    uninstall_priv_desc(host, &host->cur_trans_buf);
+ 
+     host->polling = false;
+     /* Once again here, if device_acquiring_lock is set to `handle`, it means that the user has already
+@@ -1680,7 +1743,7 @@ esp_err_t spi_bus_multi_trans_mode_enable(spi_device_handle_t handle, bool enabl
+         spi_hal_context_t *hal = &handle->host->hal;
+         spi_hal_dev_config_t *hal_dev = &handle->hal_dev;
+         //As we know the `fake_trans` are internal, so no need to `uninstall_priv_desc`
+-        ret = setup_priv_desc(host, &trans_buf);
++        ret = setup_priv_desc(host, &trans_buf, false);
+         if (ret != ESP_OK) {
+             return ret;
+         }
 diff --git a/components/fatfs/diskio/diskio_sdmmc.c b/components/fatfs/diskio/diskio_sdmmc.c
 index 5bf9dd2..92ab1d2 100644
 --- a/components/fatfs/diskio/diskio_sdmmc.c
@@ -467,3 +724,123 @@ index 5bf9dd2..92ab1d2 100644
      return RES_OK;
  }
  
+diff --git a/components/sdmmc/sdmmc_cmd.c b/components/sdmmc/sdmmc_cmd.c
+index 71f23ec..ab0d782 100644
+--- a/components/sdmmc/sdmmc_cmd.c
++++ b/components/sdmmc/sdmmc_cmd.c
+@@ -6,9 +6,65 @@
+ 
+ #include <inttypes.h>
+ #include "esp_private/sdmmc_common.h"
++#include <sys/param.h>
++#include "freertos/semphr.h"
++#include "esp_heap_caps.h"
+ 
+ static const char* TAG = "sdmmc_cmd";
+ 
++// ── ADS-B Scope: one bounce buffer for sector transfers ──────────────
++// A transfer from or to a buffer the host cannot DMA (FatFs's buffers, which
++// CONFIG_FATFS_ALLOC_PREFER_EXTRAM puts in PSRAM) went through a buffer from
++// esp_dma_capable_malloc() on every call, so it failed with ESP_ERR_NO_MEM
++// whenever the internal DMA heap was exhausted or fragmented - which WiFi
++// traffic causes (ESP-Hosted keeps what a burst took) - and FatFs then failed
++// part-way through an update. Now one buffer of SDMMC_BOUNCE_BYTES, allocated
++// at the first such transfer (the mount, at start-up) and kept, serves every
++// transfer, several sectors at a time, under a mutex; the heap is used as
++// before only if that buffer could not be had or does not suit the host.
++#define SDMMC_BOUNCE_BYTES 4096
++static uint8_t *s_bounce;
++static SemaphoreHandle_t s_bounce_lock;
++
++static bool sdmmc_bounce_take(const esp_dma_mem_info_t *info, size_t block_size,
++                              uint8_t **buf, size_t *blocks)
++{
++    if (block_size == 0 || block_size > SDMMC_BOUNCE_BYTES) {
++        return false;
++    }
++    if (!s_bounce_lock) {
++        SemaphoreHandle_t m = xSemaphoreCreateMutex();
++        SemaphoreHandle_t expected = NULL;
++        if (m && !__atomic_compare_exchange_n(&s_bounce_lock, &expected, m, false,
++                                              __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
++            vSemaphoreDelete(m);              // another task made it first
++        }
++        if (!s_bounce_lock) {
++            return false;
++        }
++    }
++    xSemaphoreTake(s_bounce_lock, portMAX_DELAY);
++    if (!s_bounce) {
++        s_bounce = heap_caps_aligned_alloc(64, SDMMC_BOUNCE_BYTES, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
++        if (!s_bounce) {
++            ESP_LOGW(TAG, "no %d-byte DMA bounce buffer: transfers use the heap", SDMMC_BOUNCE_BYTES);
++        }
++    }
++    const size_t n = SDMMC_BOUNCE_BYTES / block_size;
++    if (s_bounce && esp_dma_is_buffer_alignment_satisfied(s_bounce, n * block_size, *info)) {
++        *buf = s_bounce;
++        *blocks = n;
++        return true;
++    }
++    xSemaphoreGive(s_bounce_lock);
++    return false;
++}
++
++static void sdmmc_bounce_give(void)
++{
++    xSemaphoreGive(s_bounce_lock);
++}
++
+ 
+ esp_err_t sdmmc_send_cmd(sdmmc_card_t* card, sdmmc_command_t* cmd)
+ {
+@@ -466,6 +522,24 @@ esp_err_t sdmmc_write_sectors(sdmmc_card_t* card, const void* src,
+     ) {
+         err = sdmmc_write_sectors_dma(card, src, start_block, block_count, block_size * block_count);
+     } else {
++        // ADS-B Scope: through the bounce buffer, several blocks at a time
++        uint8_t *bb = NULL;
++        size_t bb_blocks = 0;
++        if (sdmmc_bounce_take(&dma_mem_info, block_size, &bb, &bb_blocks)) {
++            const uint8_t* cur_src = (const uint8_t*) src;
++            for (size_t i = 0; i < block_count; i += bb_blocks) {
++                const size_t n = MIN(bb_blocks, block_count - i);
++                memcpy(bb, cur_src, n * block_size);
++                err = sdmmc_write_sectors_dma(card, bb, start_block + i, n, n * block_size);
++                if (err != ESP_OK) {
++                    ESP_LOGD(TAG, "%s: error 0x%x writing blocks %d+%d", __func__, err, start_block, i);
++                    break;
++                }
++                cur_src += n * block_size;
++            }
++            sdmmc_bounce_give();
++            return err;
++        }
+         // SDMMC peripheral needs DMA-capable buffers. Split the write into
+         // separate single block writes, if needed, and allocate a temporary
+         // DMA-capable buffer.
+@@ -603,6 +677,24 @@ esp_err_t sdmmc_read_sectors(sdmmc_card_t* card, void* dst,
+     ) {
+         err = sdmmc_read_sectors_dma(card, dst, start_block, block_count, block_size * block_count);
+     } else {
++        // ADS-B Scope: through the bounce buffer, several blocks at a time
++        uint8_t *bb = NULL;
++        size_t bb_blocks = 0;
++        if (sdmmc_bounce_take(&dma_mem_info, block_size, &bb, &bb_blocks)) {
++            uint8_t* cur_dst = (uint8_t*) dst;
++            for (size_t i = 0; i < block_count; i += bb_blocks) {
++                const size_t n = MIN(bb_blocks, block_count - i);
++                err = sdmmc_read_sectors_dma(card, bb, start_block + i, n, n * block_size);
++                if (err != ESP_OK) {
++                    ESP_LOGD(TAG, "%s: error 0x%x reading blocks %d+%d", __func__, err, start_block, i);
++                    break;
++                }
++                memcpy(cur_dst, bb, n * block_size);
++                cur_dst += n * block_size;
++            }
++            sdmmc_bounce_give();
++            return err;
++        }
+         // SDMMC peripheral needs DMA-capable buffers. Split the read into
+         // separate single block reads, if needed, and allocate a temporary
+         // DMA-capable buffer.

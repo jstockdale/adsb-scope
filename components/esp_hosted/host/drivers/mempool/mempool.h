@@ -43,7 +43,14 @@ struct mempool {
 	uint32_t block_size;
 	uint32_t alloc_count;  /* Total allocations */
 	uint32_t free_count;   /* Total frees */
+	uint32_t list_len;     /* adsb-scope: buffers on the free list now */
 };
+
+/* adsb-scope: at most this many freed buffers are kept on a pool's free list;
+ * the rest go back to the heap. Without a limit a burst of traffic left its
+ * peak number of buffers (internal, DMA-capable RAM) on the list for good,
+ * and the SD card's driver, which needs that RAM, then failed. */
+#define MEMPOOL_KEEP_MAX                 16
 #endif
 
 struct mempool * mempool_create(uint32_t block_size);

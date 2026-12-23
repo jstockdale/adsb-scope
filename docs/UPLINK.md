@@ -1445,3 +1445,24 @@ there, its largest block 31.7 kB, while single streams reached 27.6 kB.
 
 Still open: whether the corruption reports came from units on marginal
 power; and the corruption itself has not been reproduced here.
+
+**The SD driver ran out of DMA memory (2026-12-22; PATCHES.md 1 and 3).**
+A soak with ADS-B and Meshy logging and an hourly WiFi flood stopped at
+1.1 h: `sdtest` could not get its buffers. One 3-minute flood had taken the
+internal DMA heap from 95.9 kB free to 14.7 kB, largest block 3,968 B, and
+it never came back: ESP-Hosted's buffer pool kept every buffer the burst
+had needed, and its two receive buffers stayed at the largest stream seen.
+The SD path took its buffers from that same heap on every transfer – a
+bounce buffer per sector (FatFs's buffers are in PSRAM) and, because a DMA
+buffer on the P4 must be cache-line aligned in length too, one or two per
+SPI command – and diskio does not retry `ESP_ERR_NO_MEM`. With the heap's
+largest block held at 608 B by a test-only command, SD reads failed with
+0x101. A write failing that way, part-way through a FatFs update, followed
+by the application's power-cycle-and-remount recovery, would corrupt the
+card – only with WiFi, at a time set by the traffic: the pattern reported.
+Not yet shown with writes on a real failure (the card held data worth
+keeping), but every allocation is now gone from the path: the SD driver
+uses buffers allocated once at mount and kept (reads then worked with the
+largest block at 120 B), and ESP-Hosted gives back what a burst took (at
+most 16 pool buffers kept; receive buffers shrink back to 8 kB). A soak on
+that build follows.
