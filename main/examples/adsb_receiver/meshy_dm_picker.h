@@ -249,6 +249,83 @@ static inline const char *meshy_dm_picker_result_text(meshy_dm_result_t r, bool 
     }
 }
 
+/**
+ * Format MeshCore RF parameters (frequency, bandwidth, spreading factor) using
+ * pure ASCII so LVGL's built-in Montserrat fonts render every glyph cleanly.
+ */
+static inline void meshy_format_mc_rf_summary(uint32_t freq_hz, uint32_t bw_hz, uint8_t sf,
+                                              char *buf, size_t buf_sz) {
+    if (!buf || buf_sz == 0) return;
+    if (bw_hz % 1000u == 0u) {
+        snprintf(buf, buf_sz, "%.3f MHz  %luk  SF%u",
+                 (double)freq_hz / 1e6, (unsigned long)(bw_hz / 1000u), (unsigned)sf);
+    } else {
+        snprintf(buf, buf_sz, "%.3f MHz  %.1fk  SF%u",
+                 (double)freq_hz / 1e6, (double)bw_hz / 1e3, (unsigned)sf);
+    }
+}
+
+typedef struct {
+    bool        mc_mode;
+    bool        running;
+    float       freq_mhz;
+    uint32_t    rx_decoded;
+    uint32_t    known_nodes;
+    uint32_t    tx_packets;
+    uint8_t     tx_power;
+    // MeshCore fields (used when mc_mode == true)
+    const char *mc_net_name;
+    uint32_t    mc_freq_hz;
+    uint32_t    mc_bw_hz;
+    uint8_t     mc_sf;
+    // Meshtastic fields (used when mc_mode == false)
+    const char *mt_region;
+    const char *mt_preset;
+    const char *mt_role;
+    uint8_t     mt_freq_slot;
+    int         mt_extra_channels;
+} meshy_ui_stats_info_t;
+
+/**
+ * Format the 3-line Meshy screen stats header for either MeshCore or Meshtastic mode.
+ */
+static inline int meshy_format_ui_stats(const meshy_ui_stats_info_t *info, char *buf, size_t buf_sz) {
+    if (!info || !buf || buf_sz == 0) return 0;
+    const char *state = info->running ? "ACTIVE" : "STOPPED";
+    if (info->mc_mode) {
+        const char *net = (info->mc_net_name && info->mc_net_name[0]) ? info->mc_net_name : "us-ca";
+        double f_mhz = info->freq_mhz > 0.0f ? (double)info->freq_mhz : ((double)info->mc_freq_hz / 1e6);
+        char bw_buf[16];
+        if (info->mc_bw_hz % 1000u == 0u) {
+            snprintf(bw_buf, sizeof(bw_buf), "%luk", (unsigned long)(info->mc_bw_hz / 1000u));
+        } else {
+            snprintf(bw_buf, sizeof(bw_buf), "%.1fk", (double)info->mc_bw_hz / 1e3);
+        }
+        return snprintf(buf, buf_sz,
+            "MeshCore | %s | %udBm\n%.3f MHz  %s SF%u  %s\nRX: %lu  Contacts: %lu  TX: %lu",
+            net, (unsigned)info->tx_power,
+            f_mhz, bw_buf, (unsigned)info->mc_sf, state,
+            (unsigned long)info->rx_decoded,
+            (unsigned long)info->known_nodes,
+            (unsigned long)info->tx_packets);
+    }
+
+    const char *reg = (info->mt_region && info->mt_region[0]) ? info->mt_region : "US";
+    const char *pre = (info->mt_preset && info->mt_preset[0]) ? info->mt_preset : "LongFast";
+    const char *rol = (info->mt_role   && info->mt_role[0])   ? info->mt_role   : "CLIENT";
+    char slot_buf[16] = "";
+    if (info->mt_freq_slot > 0) {
+        snprintf(slot_buf, sizeof(slot_buf), " slot:%u", (unsigned)info->mt_freq_slot);
+    }
+    return snprintf(buf, buf_sz,
+        "Meshtastic | %s %s %s %udBm%s\n%.3f MHz  %s  +%d ch\nRX: %lu  Nodes: %lu  TX: %lu",
+        reg, pre, rol, (unsigned)info->tx_power, slot_buf,
+        (double)info->freq_mhz, state, info->mt_extra_channels,
+        (unsigned long)info->rx_decoded,
+        (unsigned long)info->known_nodes,
+        (unsigned long)info->tx_packets);
+}
+
 #ifdef __cplusplus
 }
 #endif

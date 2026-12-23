@@ -3630,6 +3630,7 @@ namespace Lvgl_Ui
         // Title bar
         int32_t title_h = 80;
         lv_obj_t *title_bar = lv_obj_create(_registry.win.meshy.root);
+        _registry.win.meshy.title_bar = title_bar;
         lv_obj_set_size(title_bar, w, title_h);
         lv_obj_set_pos(title_bar, 0, status_h);
         lv_obj_set_style_bg_color(title_bar, lv_color_hex(0x2D8C3A), (lv_style_selector_t)LV_PART_MAIN);
@@ -3650,6 +3651,26 @@ namespace Lvgl_Ui
         lv_obj_set_style_text_font(title_label, &lv_font_montserrat_28, (lv_style_selector_t)LV_PART_MAIN);
         lv_obj_set_style_text_color(title_label, lv_color_white(), (lv_style_selector_t)LV_PART_MAIN);
         lv_obj_align_to(title_label, title_icon, LV_ALIGN_OUT_RIGHT_MID, 4, 0);
+
+        // Protocol mode badge pill (MESHCORE vs MESHTASTIC)
+        lv_obj_t *mode_badge = lv_obj_create(title_bar);
+        _registry.win.meshy.mode_badge = mode_badge;
+        lv_obj_set_size(mode_badge, LV_SIZE_CONTENT, 34);
+        lv_obj_set_style_bg_color(mode_badge, lv_color_hex(0x144A22), (lv_style_selector_t)LV_PART_MAIN);
+        lv_obj_set_style_bg_opa(mode_badge, LV_OPA_COVER, (lv_style_selector_t)LV_PART_MAIN);
+        lv_obj_set_style_border_color(mode_badge, lv_color_hex(0x88DDAA), (lv_style_selector_t)LV_PART_MAIN);
+        lv_obj_set_style_border_width(mode_badge, 1, (lv_style_selector_t)LV_PART_MAIN);
+        lv_obj_set_style_radius(mode_badge, 12, (lv_style_selector_t)LV_PART_MAIN);
+        lv_obj_set_style_pad_hor(mode_badge, 10, (lv_style_selector_t)LV_PART_MAIN);
+        lv_obj_set_style_pad_ver(mode_badge, 4, (lv_style_selector_t)LV_PART_MAIN);
+        lv_obj_remove_flag(mode_badge, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_t *mode_lbl = lv_label_create(mode_badge);
+        _registry.win.meshy.mode_badge_label = mode_lbl;
+        lv_label_set_text(mode_lbl, "MESHTASTIC");
+        lv_obj_set_style_text_font(mode_lbl, &lv_font_montserrat_16, (lv_style_selector_t)LV_PART_MAIN);
+        lv_obj_set_style_text_color(mode_lbl, lv_color_hex(0x88DDAA), (lv_style_selector_t)LV_PART_MAIN);
+        lv_obj_center(mode_lbl);
+        lv_obj_align_to(mode_badge, title_label, LV_ALIGN_OUT_RIGHT_MID, 12, 0);
 
         // Close button
         lv_obj_t *close_btn = lv_button_create(title_bar);
@@ -3956,6 +3977,20 @@ namespace Lvgl_Ui
         _registry.win.meshy.dm_last_mc = mc;
         uint32_t target = _registry.win.meshy.dm_target;
         bool is_dm = (target != 0);
+
+        if (_registry.win.meshy.title_bar) {
+            lv_obj_set_style_bg_color(_registry.win.meshy.title_bar,
+                lv_color_hex(mc ? 0x165E73 : 0x2D8C3A), (lv_style_selector_t)LV_PART_MAIN);
+        }
+        if (_registry.win.meshy.mode_badge && _registry.win.meshy.mode_badge_label) {
+            lv_label_set_text(_registry.win.meshy.mode_badge_label, mc ? "MESHCORE" : "MESHTASTIC");
+            lv_obj_set_style_bg_color(_registry.win.meshy.mode_badge,
+                lv_color_hex(mc ? 0x0B2E3B : 0x144A22), (lv_style_selector_t)LV_PART_MAIN);
+            lv_obj_set_style_border_color(_registry.win.meshy.mode_badge,
+                lv_color_hex(mc ? 0x38BDF8 : 0x88DDAA), (lv_style_selector_t)LV_PART_MAIN);
+            lv_obj_set_style_text_color(_registry.win.meshy.mode_badge_label,
+                lv_color_hex(mc ? 0x38BDF8 : 0x88DDAA), (lv_style_selector_t)LV_PART_MAIN);
+        }
 
         if (_registry.win.meshy.dm_btn && _registry.win.meshy.dm_btn_label) {
             char btn_txt[28];
@@ -5568,14 +5603,61 @@ namespace Lvgl_Ui
     // ================================================================
     // Settings — Device configuration
     // ================================================================
+    void System::settings_update_meshy_rows(void)
+    {
+        bool mc = (g_settings.meshy_protocol == 1);
+
+        if (_registry.win.settings.meshy_proto_btn) {
+            lv_obj_set_style_border_color(_registry.win.settings.meshy_proto_btn,
+                lv_color_hex(mc ? 0x38BDF8 : 0x2A4A56), (lv_style_selector_t)LV_PART_MAIN);
+            lv_obj_t *lbl = lv_obj_get_child(_registry.win.settings.meshy_proto_btn, 0);
+            if (lbl) {
+                lv_obj_set_style_text_color(lbl,
+                    lv_color_hex(mc ? 0x38BDF8 : 0x00E5A0), (lv_style_selector_t)LV_PART_MAIN);
+            }
+        }
+
+        if (_registry.win.settings.meshy_mc_net_row) {
+            if (mc) lv_obj_remove_flag(_registry.win.settings.meshy_mc_net_row, LV_OBJ_FLAG_HIDDEN);
+            else    lv_obj_add_flag(_registry.win.settings.meshy_mc_net_row, LV_OBJ_FLAG_HIDDEN);
+        }
+        if (_registry.win.settings.meshy_mc_rf_row) {
+            if (mc) lv_obj_remove_flag(_registry.win.settings.meshy_mc_rf_row, LV_OBJ_FLAG_HIDDEN);
+            else    lv_obj_add_flag(_registry.win.settings.meshy_mc_rf_row, LV_OBJ_FLAG_HIDDEN);
+        }
+        if (_registry.win.settings.meshy_mc_rf_label) {
+            uint32_t f_hz = 0, bw_hz = 0;
+            uint8_t sf = 0;
+            meshy_mc_preset_info(g_settings.meshcore_preset, &f_hz, &bw_hz, &sf);
+            char rf_buf[48];
+            meshy_format_mc_rf_summary(f_hz, bw_hz, sf, rf_buf, sizeof(rf_buf));
+            lv_label_set_text(_registry.win.settings.meshy_mc_rf_label, rf_buf);
+        }
+
+        for (size_t i = 0; i < sizeof(_registry.win.settings.meshy_mt_rows) / sizeof(_registry.win.settings.meshy_mt_rows[0]); i++) {
+            lv_obj_t *r = _registry.win.settings.meshy_mt_rows[i];
+            if (!r) continue;
+            if (mc) lv_obj_add_flag(r, LV_OBJ_FLAG_HIDDEN);
+            else    lv_obj_remove_flag(r, LV_OBJ_FLAG_HIDDEN);
+        }
+    }
+
     void System::init_win_settings(void)
     {
         lv_display_t *disp = lv_display_get_default();
         int32_t w = lv_display_get_horizontal_resolution(disp);
         int32_t h = lv_display_get_vertical_resolution(disp);
 
+        // Reset settings registry pointers cleanly for this visit
+        memset(&_registry.win.settings, 0, sizeof(_registry.win.settings));
+
         // Root screen
         _registry.win.settings.root = lv_obj_create(NULL);
+        lv_obj_add_event_cb(_registry.win.settings.root, [](lv_event_t *e) {
+            System *self = static_cast<System *>(lv_event_get_user_data(e));
+            if (self->_registry.win.settings.root == lv_event_get_target_obj(e))
+                memset(&self->_registry.win.settings, 0, sizeof(self->_registry.win.settings));
+        }, LV_EVENT_DELETE, this);
         lv_obj_set_style_bg_color(_registry.win.settings.root, lv_color_hex(0x0A0E14), (lv_style_selector_t)LV_PART_MAIN);
         lv_obj_set_size(_registry.win.settings.root, w, h);
         lv_obj_set_scrollbar_mode(_registry.win.settings.root, LV_SCROLLBAR_MODE_OFF);
@@ -6270,70 +6352,91 @@ namespace Lvgl_Ui
             add_toggle(row, &g_settings.meshy_sd_logging);
         }
 
-        // Protocol: which mesh the radio speaks
+        // Protocol: which mesh the radio speaks (swaps protocol-specific rows live)
         {
             lv_obj_t *row = add_row();
             add_row_label(row, "Protocol");
             lv_obj_t *btn = add_value_btn(row, g_settings.meshy_protocol == 1 ? "MeshCore" : "Meshtastic");
+            _registry.win.settings.meshy_proto_btn = btn;
             lv_obj_add_event_cb(btn, [](lv_event_t *e) {
                 if (lv_event_get_code(e) != LV_EVENT_CLICKED) return;
+                System *self = static_cast<System *>(lv_event_get_user_data(e));
                 g_settings.meshy_protocol = g_settings.meshy_protocol == 1 ? 0 : 1;
-                lv_obj_t *lbl = lv_obj_get_child(lv_event_get_target_obj(e), 0);
+                lv_obj_t *lbl = lv_obj_get_child(lv_event_get_current_target_obj(e), 0);
                 if (lbl) lv_label_set_text(lbl, g_settings.meshy_protocol == 1 ? "MeshCore" : "Meshtastic");
+                self->settings_update_meshy_rows();
                 settings_save();
                 if (g_settings.meshy_enabled) meshy_restart();
-            }, LV_EVENT_ALL, nullptr);
+            }, LV_EVENT_ALL, this);
         }
 
-        // MeshCore network (used in MeshCore mode; Region, Preset and Freq
-        // Slot below are Meshtastic's)
+        // MeshCore network (shown only in MeshCore mode)
         {
             lv_obj_t *row = add_row();
+            _registry.win.settings.meshy_mc_net_row = row;
             add_row_label(row, "MeshCore Net");
             lv_obj_t *btn = add_value_btn(row, meshy_mc_preset_name(g_settings.meshcore_preset));
             lv_obj_add_event_cb(btn, [](lv_event_t *e) {
                 if (lv_event_get_code(e) != LV_EVENT_CLICKED) return;
+                System *self = static_cast<System *>(lv_event_get_user_data(e));
                 g_settings.meshcore_preset = (uint8_t)((g_settings.meshcore_preset + 1) % meshy_mc_preset_count());
-                lv_obj_t *lbl = lv_obj_get_child(lv_event_get_target_obj(e), 0);
+                lv_obj_t *lbl = lv_obj_get_child(lv_event_get_current_target_obj(e), 0);
                 if (lbl) lv_label_set_text(lbl, meshy_mc_preset_name(g_settings.meshcore_preset));
+                self->settings_update_meshy_rows();
                 settings_save();
                 if (g_settings.meshy_enabled && g_settings.meshy_protocol == 1) meshy_restart();
-            }, LV_EVENT_ALL, nullptr);
+            }, LV_EVENT_ALL, this);
         }
 
-        // Region
+        // MeshCore RF summary (read-only live readout of active MeshCore preset params)
         {
             lv_obj_t *row = add_row();
+            _registry.win.settings.meshy_mc_rf_row = row;
+            add_row_label(row, "MeshCore RF");
+            lv_obj_t *rf_lbl = lv_label_create(row);
+            _registry.win.settings.meshy_mc_rf_label = rf_lbl;
+            lv_obj_set_style_text_color(rf_lbl, lv_color_hex(0x38BDF8), (lv_style_selector_t)LV_PART_MAIN);
+            lv_obj_set_style_text_font(rf_lbl, &lv_font_montserrat_16, (lv_style_selector_t)LV_PART_MAIN);
+            lv_obj_align(rf_lbl, LV_ALIGN_RIGHT_MID, -4, 0);
+            lv_label_set_text(rf_lbl, "");
+        }
+
+        // Region (Meshtastic only)
+        {
+            lv_obj_t *row = add_row();
+            _registry.win.settings.meshy_mt_rows[0] = row;
             add_row_label(row, "Region");
             lv_obj_t *btn = add_value_btn(row, settings_region_name(g_settings.meshy_region));
             lv_obj_add_event_cb(btn, [](lv_event_t *e) {
                 if (lv_event_get_code(e) != LV_EVENT_CLICKED) return;
                 g_settings.meshy_region = (g_settings.meshy_region + 1) % 15;
-                lv_obj_t *lbl = lv_obj_get_child(lv_event_get_target_obj(e), 0);
+                lv_obj_t *lbl = lv_obj_get_child(lv_event_get_current_target_obj(e), 0);
                 if (lbl) lv_label_set_text(lbl, settings_region_name(g_settings.meshy_region));
                 settings_save();
-                if (g_settings.meshy_enabled) meshy_restart();
+                if (g_settings.meshy_enabled && g_settings.meshy_protocol == 0) meshy_restart();
             }, LV_EVENT_ALL, nullptr);
         }
 
-        // Channel preset
+        // Channel preset (Meshtastic only)
         {
             lv_obj_t *row = add_row();
+            _registry.win.settings.meshy_mt_rows[1] = row;
             add_row_label(row, "Preset");
             lv_obj_t *btn = add_value_btn(row, settings_preset_name(g_settings.meshy_preset));
             lv_obj_add_event_cb(btn, [](lv_event_t *e) {
                 if (lv_event_get_code(e) != LV_EVENT_CLICKED) return;
                 g_settings.meshy_preset = (g_settings.meshy_preset + 1) % 6;
-                lv_obj_t *lbl = lv_obj_get_child(lv_event_get_target_obj(e), 0);
+                lv_obj_t *lbl = lv_obj_get_child(lv_event_get_current_target_obj(e), 0);
                 if (lbl) lv_label_set_text(lbl, settings_preset_name(g_settings.meshy_preset));
                 settings_save();
-                if (g_settings.meshy_enabled) meshy_restart();
+                if (g_settings.meshy_enabled && g_settings.meshy_protocol == 0) meshy_restart();
             }, LV_EVENT_ALL, nullptr);
         }
 
-        // Frequency slot override
+        // Frequency slot override (Meshtastic only)
         {
             lv_obj_t *row = add_row();
+            _registry.win.settings.meshy_mt_rows[2] = row;
             add_row_label(row, "Freq Slot");
             static char slot_buf[8];
             if (g_settings.meshy_freq_slot == 0)
@@ -6350,23 +6453,25 @@ namespace Lvgl_Ui
                     snprintf(buf, sizeof(buf), "Auto");
                 else
                     snprintf(buf, sizeof(buf), "%d", g_settings.meshy_freq_slot);
-                lv_obj_t *lbl = lv_obj_get_child(lv_event_get_target_obj(e), 0);
+                lv_obj_t *lbl = lv_obj_get_child(lv_event_get_current_target_obj(e), 0);
                 if (lbl) lv_label_set_text(lbl, buf);
                 settings_save();
-                if (g_settings.meshy_enabled) meshy_restart();
+                if (g_settings.meshy_enabled && g_settings.meshy_protocol == 0) meshy_restart();
             }, LV_EVENT_ALL, nullptr);
         }
 
-        // OK to MQTT
+        // OK to MQTT (Meshtastic only)
         {
             lv_obj_t *row = add_row();
+            _registry.win.settings.meshy_mt_rows[3] = row;
             add_row_label(row, "OK to MQTT");
             add_toggle(row, &g_settings.meshy_ok_to_mqtt);
         }
 
-        // Hop Limit
+        // Hop Limit (Meshtastic only)
         {
             lv_obj_t *row = add_row();
+            _registry.win.settings.meshy_mt_rows[4] = row;
             add_row_label(row, "Hop Limit");
             static char hop_buf[4];
             snprintf(hop_buf, sizeof(hop_buf), "%d", g_settings.meshy_hop_limit);
@@ -6378,13 +6483,13 @@ namespace Lvgl_Ui
                 g_settings.meshy_hop_limit = h;
                 static char buf[4];
                 snprintf(buf, sizeof(buf), "%d", h);
-                lv_obj_t *lbl = lv_obj_get_child(lv_event_get_target_obj(e), 0);
+                lv_obj_t *lbl = lv_obj_get_child(lv_event_get_current_target_obj(e), 0);
                 if (lbl) lv_label_set_text(lbl, buf);
                 settings_save();
             }, LV_EVENT_ALL, nullptr);
         }
 
-        // TX power
+        // TX power (shared: applies to both Meshtastic and MeshCore)
         {
             lv_obj_t *row = add_row();
             add_row_label(row, "TX Power");
@@ -6400,31 +6505,33 @@ namespace Lvgl_Ui
                 g_settings.meshy_tx_power = powers[cur];
                 static char buf[8];
                 snprintf(buf, sizeof(buf), "%ddBm", g_settings.meshy_tx_power);
-                lv_obj_t *lbl = lv_obj_get_child(lv_event_get_target_obj(e), 0);
+                lv_obj_t *lbl = lv_obj_get_child(lv_event_get_current_target_obj(e), 0);
                 if (lbl) lv_label_set_text(lbl, buf);
                 settings_save();
                 if (g_settings.meshy_enabled) meshy_restart();
             }, LV_EVENT_ALL, nullptr);
         }
 
-        // Role
+        // Role (Meshtastic only)
         {
             lv_obj_t *row = add_row();
+            _registry.win.settings.meshy_mt_rows[5] = row;
             add_row_label(row, "Role");
             lv_obj_t *btn = add_value_btn(row, settings_role_name(g_settings.meshy_role));
             lv_obj_add_event_cb(btn, [](lv_event_t *e) {
                 if (lv_event_get_code(e) != LV_EVENT_CLICKED) return;
                 g_settings.meshy_role = (g_settings.meshy_role + 1) % 3;
-                lv_obj_t *lbl = lv_obj_get_child(lv_event_get_target_obj(e), 0);
+                lv_obj_t *lbl = lv_obj_get_child(lv_event_get_current_target_obj(e), 0);
                 if (lbl) lv_label_set_text(lbl, settings_role_name(g_settings.meshy_role));
                 settings_save();
-                if (g_settings.meshy_enabled) meshy_restart();
+                if (g_settings.meshy_enabled && g_settings.meshy_protocol == 0) meshy_restart();
             }, LV_EVENT_ALL, nullptr);
         }
 
-        // NODEINFO Period
+        // NODEINFO Period (Meshtastic only)
         {
             lv_obj_t *row = add_row();
+            _registry.win.settings.meshy_mt_rows[6] = row;
             add_row_label(row, "NODEINFO");
             static const uint16_t ni_vals[] = {15, 30, 60, 120, 240, 480, 1440};
             static const char *ni_labels[] = {"15m", "30m", "1h", "2h", "4h", "8h", "24h"};
@@ -6439,11 +6546,14 @@ namespace Lvgl_Ui
                 for (int i = 0; i < 7; i++) if (g_settings.meshy_nodeinfo_period_m == vals[i]) { cur = i; break; }
                 cur = (cur + 1) % 7;
                 g_settings.meshy_nodeinfo_period_m = vals[cur];
-                lv_obj_t *lbl = lv_obj_get_child(lv_event_get_target_obj(e), 0);
+                lv_obj_t *lbl = lv_obj_get_child(lv_event_get_current_target_obj(e), 0);
                 if (lbl) lv_label_set_text(lbl, labels[cur]);
                 settings_save();
             }, LV_EVENT_ALL, nullptr);
         }
+
+        // Apply initial protocol visibility (hide Meshtastic-only rows in MeshCore mode and vice versa)
+        settings_update_meshy_rows();
 
         // ═══════════════════════════════════════════════════════════════
         // GPS

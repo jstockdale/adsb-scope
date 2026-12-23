@@ -54,6 +54,7 @@
 #include "New Notification 010_c2_b16_s44100.h"
 #include "ICM20948_WE.h"
 #include "meshtastic_task.h"
+#include "meshy_dm_picker.h"
 #include "esp_netif.h"
 #include "esp_eth.h"
 #include "esp_event.h"
@@ -2040,27 +2041,31 @@ void device_meshy_app_task(void *arg)
             if (System_Ui->get_current_win() == Lvgl_Ui::System::Current_Win::MESHY)
             {
                 meshy_stats_t stats = meshy_get_stats();
+                bool mc = meshy_mc_active();
+                uint32_t mc_freq_hz = 0, mc_bw_hz = 0;
+                uint8_t mc_sf = 0;
+                if (mc) {
+                    meshy_mc_preset_info(g_settings.meshcore_preset, &mc_freq_hz, &mc_bw_hz, &mc_sf);
+                }
 
-                int pos = 0;
-                pos += snprintf(stats_buf + pos, sizeof(stats_buf) - pos,
-                    "%s %s  %s  %ddBm",
-                    settings_region_name(g_settings.meshy_region),
-                    settings_preset_name(g_settings.meshy_preset),
-                    settings_role_name(g_settings.meshy_role),
-                    g_settings.meshy_tx_power);
-                if (g_settings.meshy_freq_slot > 0)
-                    pos += snprintf(stats_buf + pos, sizeof(stats_buf) - pos,
-                        "  slot:%d", g_settings.meshy_freq_slot);
-                pos += snprintf(stats_buf + pos, sizeof(stats_buf) - pos,
-                    "\n%.3f MHz  %s  +%d ch",
-                    stats.freq_mhz,
-                    stats.running ? "ACTIVE" : "STOPPED",
-                    meshy_channels_count());
-                pos += snprintf(stats_buf + pos, sizeof(stats_buf) - pos,
-                    "\nRX: %lu  Nodes: %lu  TX: %lu",
-                    (unsigned long)stats.rx_decoded,
-                    (unsigned long)stats.known_nodes,
-                    (unsigned long)stats.tx_packets);
+                meshy_ui_stats_info_t ui_info = {};
+                ui_info.mc_mode           = mc;
+                ui_info.running           = stats.running;
+                ui_info.freq_mhz          = stats.freq_mhz;
+                ui_info.rx_decoded        = stats.rx_decoded;
+                ui_info.known_nodes       = stats.known_nodes;
+                ui_info.tx_packets        = stats.tx_packets;
+                ui_info.tx_power          = g_settings.meshy_tx_power;
+                ui_info.mc_net_name       = mc ? meshy_mc_preset_name(g_settings.meshcore_preset) : nullptr;
+                ui_info.mc_freq_hz        = mc_freq_hz;
+                ui_info.mc_bw_hz          = mc_bw_hz;
+                ui_info.mc_sf             = mc_sf;
+                ui_info.mt_region         = settings_region_name(g_settings.meshy_region);
+                ui_info.mt_preset         = settings_preset_name(g_settings.meshy_preset);
+                ui_info.mt_role           = settings_role_name(g_settings.meshy_role);
+                ui_info.mt_freq_slot      = g_settings.meshy_freq_slot;
+                ui_info.mt_extra_channels = meshy_channels_count();
+                meshy_format_ui_stats(&ui_info, stats_buf, sizeof(stats_buf));
 
                 meshy_format_messages(msg_buf, MSG_BUF_SIZE);
 

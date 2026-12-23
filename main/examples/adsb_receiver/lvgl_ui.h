@@ -299,6 +299,9 @@ namespace Lvgl_Ui
                 struct
                 {
                     lv_obj_t *root;
+                    lv_obj_t *title_bar;
+                    lv_obj_t *mode_badge;
+                    lv_obj_t *mode_badge_label;
                     lv_obj_t *stats_label;
                     lv_obj_t *list_label;
                     bool rotated = false;
@@ -320,6 +323,9 @@ namespace Lvgl_Ui
                 struct
                 {
                     lv_obj_t *root;
+                    lv_obj_t *title_bar;
+                    lv_obj_t *mode_badge;
+                    lv_obj_t *mode_badge_label;
                     lv_obj_t *stats_label;
                     lv_obj_t *tx_textarea;
                     lv_obj_t *kb;
@@ -343,6 +349,11 @@ namespace Lvgl_Ui
                 {
                     lv_obj_t *root;
                     lv_obj_t *scroll_container;
+                    lv_obj_t *meshy_proto_btn;
+                    lv_obj_t *meshy_mc_net_row;
+                    lv_obj_t *meshy_mc_rf_row;
+                    lv_obj_t *meshy_mc_rf_label;
+                    lv_obj_t *meshy_mt_rows[7]; // Region, Preset, Freq Slot, OK to MQTT, Hop Limit, Role, NODEINFO
                 } settings;
 
                 struct
@@ -839,6 +850,7 @@ namespace Lvgl_Ui
         void meshy_select_dm_target(uint32_t node_num, const char *badge_name);
         void init_win_scope(void);
         void init_win_settings(void);
+        void settings_update_meshy_rows(void);
         void win_scope_redraw(void);
 
         void init_win_rf(void);
