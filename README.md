@@ -170,6 +170,7 @@ meshy relay [on|off]             retransmit received packets by the rules of the
 meshy undecoded [on|off]         print packets that could not be decoded, header fields and all bytes
 usb [status]                     USB host status
 wifi [on|off|status|list|scan|cycle]      WiFi control and state
+wifi blackhole <s>                        test aid: for s seconds the gateway is the device itself, so traffic beyond the LAN goes nowhere without an error (a half-open connection); the link, the address and open connections stay up; 0 ends it   (after coh9)
 wifi add <name> [pw] | remove <n> | prio <n> <pos> | use <n>   saved networks, in priority order (up to 5)
 wifi ssid <n> | pass <pw>                 network 1, as before
 mqtt [on|off|status|server <h>|port <n>|user <u>|pass <p>|id <id>]   MQTT config

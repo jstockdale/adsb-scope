@@ -69,6 +69,8 @@
 #include "console_link.h"
 #include "wifi_hosted_api.h"
 #include "sdkconfig.h"
+#include "lwip/tcpip.h"     // wifi blackhole: the test aid below
+#include "lwip/netif.h"
 #if CONFIG_ESP_CONSOLE_UART
 #include "hal/uart_ll.h"
 #include "esp_private/periph_ctrl.h"
@@ -609,6 +611,55 @@ static void cmd_help(void) {
         "  Relative paths resolve from cwd (default: /sdcard)\n"
         "\n"
     );
+}
+
+// ── wifi blackhole: a test aid for the MQTT link ────────────────────
+// For s seconds the station's gateway is its own address: what it sends
+// beyond the LAN waits for an ARP answer that never comes and is dropped,
+// and nothing comes back, but the WiFi link, the IP address and every TCP
+// connection stay up and no error reaches a socket - the connection that
+// went dead without a FIN or a RST (a NAT that forgot it, an upstream
+// outage), which the client can only find out from its own keepalive.
+// (A gateway of 0.0.0.0, tried first, is not that: lwIP fails each send at
+// once with a routing error, which the client sees at its next write.)
+// Nothing outside the device changes, and the gateway comes back after s
+// seconds (or `wifi blackhole 0`; a reboot or a new DHCP lease also
+// restores it). Setting the gateway raises a GOT_IP event both ways, which
+// makes the MQTT feeder resume - a real outage has no such event.
+static ip4_addr_t s_bh_gw;
+static struct netif *s_bh_netif;
+static esp_timer_handle_t s_bh_timer;
+static void bh_set(void *on) {      // in the TCP/IP thread
+    if (on) {
+        struct netif *n = netif_default;
+        if (!n || s_bh_netif) return;
+        s_bh_netif = n;
+        s_bh_gw = *netif_ip4_gw(n);
+        netif_set_gw(n, netif_ip4_addr(n));
+    } else if (s_bh_netif) {
+        // unless DHCP has set a gateway of its own meanwhile
+        if (ip4_addr_cmp(netif_ip4_gw(s_bh_netif), netif_ip4_addr(s_bh_netif))) netif_set_gw(s_bh_netif, &s_bh_gw);
+        s_bh_netif = NULL;
+    }
+}
+static void bh_end(void *arg) {
+    (void)arg;
+    tcpip_callback(bh_set, NULL);
+    ESP_LOGW(CONSOLE_TAG, "wifi blackhole: the gateway is back");
+}
+static void cmd_wifi_blackhole(const char *a_secs) {
+    const int secs = a_secs ? atoi(a_secs) : -1;
+    if (secs < 0 || secs > 3600) { printf("  usage: wifi blackhole <seconds>     (0 ends it now; at most 3600)\n"); return; }
+    if (!s_bh_timer) {
+        const esp_timer_create_args_t a = { .callback = bh_end, .name = "wifi_bh" };
+        if (esp_timer_create(&a, &s_bh_timer) != ESP_OK) { printf("  wifi blackhole: no timer\n"); return; }
+    }
+    esp_timer_stop(s_bh_timer);
+    if (secs == 0) { bh_end(NULL); printf("  wifi blackhole: ended\n"); return; }
+    if (!netif_default) { printf("  wifi blackhole: no network interface up\n"); return; }
+    tcpip_callback(bh_set, (void *)1);
+    esp_timer_start_once(s_bh_timer, (uint64_t)secs * 1000000ULL);
+    ESP_LOGW(CONSOLE_TAG, "wifi blackhole: for %d s the gateway is this device - traffic beyond the LAN goes nowhere, silently", secs);
 }
 
 // For a command that prints for seconds: console output waits for the UART
@@ -3317,9 +3368,12 @@ static void dispatch_command(char *line) {
             }
         } else if (strcmp(arg1, "cycle") == 0) {
             if (!g_settings.wifi_enabled) printf("  WiFi is disabled.\n");
-            else { printf("  Power-cycling the WiFi radio (C6)...\n"); wifi_hosted_cycle(); }
+            else { printf("  Power-cycling the WiFi radio (C6): an orderly restart of the device...\n"); fflush(stdout); wifi_hosted_cycle(); }
+        } else if (strcmp(arg1, "blackhole") == 0) {
+            cmd_wifi_blackhole(arg2);
         } else {
             printf("  usage: wifi [on|off|status|list|scan|cycle]\n"
+                   "         wifi blackhole <s>    test: s seconds of a dead route beyond the LAN, the link and connections left up\n"
                    "         wifi add <name> [password] | remove <n> | prio <n> <position> | use <n>\n"
                    "         wifi ssid <name> | pass <password>      (network 1, as before)\n");
         }
