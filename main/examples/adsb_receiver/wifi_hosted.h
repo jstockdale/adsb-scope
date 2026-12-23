@@ -121,6 +121,7 @@ static inline void wifi_post(wifi_ev_t ev, int arg) {
 #define WIFI_SAY(fmt, ...) do { char _ts[32]; log_format_timestamp(_ts, sizeof(_ts)); serial_console_print("%sWIFI: " fmt "\n", _ts, ##__VA_ARGS__); } while (0)
 
 // Carry out one decision. Returns what follows from it when it fails on the spot.
+static void wifi_power_cycle_by_restart(const char *why);
 static ws_cmd_t wifi_sup_exec(ws_cmd_t c) {
     ws_cmd_t next = { WA_NONE, -1 };
     switch (c.act) {
@@ -159,10 +160,8 @@ static ws_cmd_t wifi_sup_exec(ws_cmd_t c) {
     case WA_DISCONNECT:
         esp_wifi_disconnect();                 // the event that follows (or wifi_sup's 3 s) moves things on
         break;
-    case WA_POWER_CYCLE:
-        WIFI_SAY("Down for a long time - power-cycling the radio");
-        wifi_hosted_pause();
-        wifi_hosted_resume();                  // STA_START follows and starts the supervisor again
+    case WA_POWER_CYCLE:                       // (off: cycle_after_ms is 0)
+        wifi_power_cycle_by_restart("Down for a long time - power-cycling the radio");
         break;
     default: break;
     }
@@ -514,9 +513,14 @@ fail_c6:
 }
 
 /**
- * Pause WiFi — graceful teardown for SD SDMMC mode swap.
- * Disconnects, stops WiFi, powers down C6.
- * Call wifi_hosted_resume() to restart.
+ * Pause WiFi ("wifi off"): disconnect and stop the radio. The C6 stays
+ * powered: ESP-Hosted (2.12.3) has no way back to a C6 that restarted - its
+ * SDIO link is set up once, at boot, and a C6 powered down and up again
+ * answers nothing on it ("Unrecoverable host sdio state"). Up to now pause
+ * powered the C6 down and resume powered it up, and WiFi stayed dead until
+ * the next boot (seen on unit 2, 2026-12-23, after `wifi cycle` and after
+ * `wifi off` + `wifi on`). esp_wifi_stop() turns the radio off.
+ * Call wifi_hosted_resume() to start again.
  */
 extern "C" void wifi_hosted_pause(void) {
     if (!s_wifi_initialized || s_wifi_paused) return;
@@ -529,31 +533,37 @@ extern "C" void wifi_hosted_pause(void) {
     esp_wifi_disconnect();
     esp_wifi_stop();
 
-    // Power down C6 to fully release SDIO bus
-    xl9535_c6_enable(false);
-    vTaskDelay(pdMS_TO_TICKS(50));
-
     s_wifi_connected = false;
-    ESP_LOGI(WIFI_TAG, "WiFi paused, C6 powered down");
+    ESP_LOGI(WIFI_TAG, "WiFi paused, radio stopped");
 }
 
 /**
- * Resume WiFi after a pause.
- * Powers on C6 and reconnects.
+ * Resume WiFi after a pause: start the radio again; STA_START follows and
+ * the supervisor connects.
  */
 extern "C" void wifi_hosted_resume(void) {
     if (!s_wifi_initialized || !s_wifi_paused) return;
 
     ESP_LOGI(WIFI_TAG, "Resuming WiFi...");
-
-    // Power on C6
-    xl9535_c6_enable(true);
-    vTaskDelay(pdMS_TO_TICKS(200));  // C6 boot time
-
     s_wifi_paused = false;
 
-    esp_wifi_start();  // will trigger STA_START → connect
+    esp_err_t e = esp_wifi_start();  // will trigger STA_START → connect
+    if (e != ESP_OK) ESP_LOGW(WIFI_TAG, "esp_wifi_start: %s", esp_err_to_name(e));
     ESP_LOGI(WIFI_TAG, "WiFi resuming, reconnecting...");
+}
+
+/**
+ * Power-cycle the radio. The C6 can only be talked to again after it
+ * restarts if this side starts again too (see wifi_hosted_pause), so this
+ * is an orderly restart of the device: the shutdown handlers close the log
+ * files and unmount the card, and the boot resets the C6 and sets the link
+ * up from the start.
+ */
+static void wifi_power_cycle_by_restart(const char *why) {
+    ESP_LOGW(WIFI_TAG, "%s: restarting the device (the C6 cannot be power-cycled on its own)", why);
+    WIFI_SAY("%s - restarting the device in 1 s", why);
+    vTaskDelay(pdMS_TO_TICKS(1000));
+    esp_restart();
 }
 
 /**
@@ -668,6 +678,5 @@ extern "C" int wifi_hosted_scan_results(ws_ap_t *out, int max, uint32_t *seq) {
 }
 extern "C" void wifi_hosted_cycle(void) {
     if (!s_wifi_initialized) return;
-    if (!s_wifi_paused) wifi_hosted_pause();
-    wifi_hosted_resume();
+    wifi_power_cycle_by_restart("WiFi radio power cycle asked for");
 }

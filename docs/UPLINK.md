@@ -1030,7 +1030,8 @@ could be stored.
   level in the last scan), `wifi add <name> [password]` (quotes around a
   name with spaces; no password: open network), `wifi remove <n>`,
   `wifi prio <n> <position>`, `wifi use <n>` (switch now; kept until that
-  link is lost), `wifi scan`, `wifi cycle` (power the C6 down and up).
+  link is lost), `wifi scan`, `wifi cycle` (power-cycle the C6: since
+  2026-12-23 an orderly restart of the device, see below).
   `wifi ssid` / `wifi pass` still set network 1. Log lines: `WIFI: Connecting to <name> (-61
   dBm)`, `WIFI: Connected, IP: ...` (unchanged), `WIFI: Connection lost
   (reason N)`, `WIFI: No saved network could be joined - next try in 60 s
@@ -1061,6 +1062,36 @@ esp_wifi does natively (`esp_wifi_scan_start` with hidden networks,
 screen. First things to look at on a device: the `WIFI:` lines after
 boot, `wifi list`, and what happens when the access point is switched
 off for a few minutes and on again.
+
+**A C6 power cycle does not come back (2026-12-23, unit 2).** `wifi cycle`
+powered the C6 down and up, and `wifi off` / `wifi on` did the same:
+afterwards every write on the SDIO link timed out (`sdmmc_send_cmd
+returned 0x107`, `Unrecoverable host sdio state`), `Req_WifiStart` got no
+answer, and WiFi stayed dead until the next boot. ESP-Hosted 2.12.3 sets
+the SDIO link up once, at boot (card init, then the C6's INIT event); a
+C6 that restarts is not met again. So `wifi off` now stops the radio and
+leaves the C6 powered (`wifi on` starts it again over the same link), and
+`wifi cycle` - and the automatic cycle, still off - is an orderly restart
+of the device (shutdown handlers close the logs and unmount the card; the
+boot resets the C6).
+
+**MQTTS through outages (2026-12-23, unit 2, ADS-B on).** With
+`wifi blackhole <s>` (a console test aid: for s seconds the gateway is
+the device itself, so what goes beyond the LAN is dropped without an
+error - a half-open connection, as after a NAT forgets it or an upstream
+outage):
+- *4 minutes of a dead route:* the client found out after 13.5 s (a write
+  that did not finish within its 10 s network timeout), tried again at
+  once, after 5 s twice, then every 30 s; it was connected again 5 s after
+  the route came back (a GOT_IP event that setting the gateway raises
+  made it try at once; after a real outage it is the next try, at most
+  30 s). The batches of those 13.5 s were lost: aircraft are QoS 0, and a
+  publish into a dead connection succeeds. Nothing else lost, no error
+  beyond the transport's, heap flat.
+- *`wifi off` for 2 minutes, `wifi on`:* associated 3.5 s after `on`,
+  connected to the broker 2 s after the address.
+- *`wifi cycle`:* restarted; the broker reached 20 s after the restart.
+The access point itself switched off is not tested yet.
 
 ### 9.11 Meshtastic direct messages in Meshtastic's own encryption (coh8)
 
