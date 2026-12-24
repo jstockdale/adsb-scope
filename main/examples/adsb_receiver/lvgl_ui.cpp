@@ -6203,7 +6203,10 @@ namespace Lvgl_Ui
         // Auto Gain toggle + manual gain slider
         {
             // The tuner's gain steps in tenths of dB (class_driver.c: the
-            // R820T's until a dongle is opened, the E4000's 13 with one)
+            // R820T's 29 until a dongle is opened, the E4000's 13 with one).
+            // This screen is built once; when a dongle of another kind is
+            // opened later, the slider takes its range from the table again
+            // when it is moved and when manual gain is switched on.
             const uint16_t *gain_steps;
             const int gain_count = adsb_gain_steps(&gain_steps, nullptr);
 
@@ -6256,6 +6259,8 @@ namespace Lvgl_Ui
                 const uint16_t *gains;
                 const int n = adsb_gain_steps(&gains, nullptr);
                 lv_obj_t *slider = lv_event_get_target_obj(e);
+                if (lv_slider_get_max_value(slider) != n - 1)
+                    lv_slider_set_range(slider, 0, n - 1);   // another tuner since the screen was built
                 int idx = lv_slider_get_value(slider);
                 if (idx < 0) idx = 0;
                 if (idx > n - 1) idx = n - 1;
@@ -6307,9 +6312,15 @@ namespace Lvgl_Ui
                     // Switch to manual — show slider, apply current slider value
                     const uint16_t *gains;
                     const int n = adsb_gain_steps(&gains, nullptr);
+                    if (lv_slider_get_max_value(ctx->gain_slider) != n - 1)
+                        lv_slider_set_range(ctx->gain_slider, 0, n - 1);   // another tuner since the screen was built
                     int idx = lv_slider_get_value(ctx->gain_slider);
                     if (idx < 0) idx = 0;
                     if (idx > n - 1) idx = n - 1;
+                    lv_slider_set_value(ctx->gain_slider, idx, LV_ANIM_OFF);
+                    char txt[16];
+                    snprintf(txt, sizeof(txt), "%.1f dB", gains[idx] / 10.0);
+                    lv_label_set_text(ctx->gain_lbl, txt);
                     adsb_set_gain(1, gains[idx]);
                     lv_obj_remove_flag(ctx->row_gain, LV_OBJ_FLAG_HIDDEN);
                 }

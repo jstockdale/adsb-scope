@@ -718,8 +718,9 @@ adsb_stats_t adsb_get_stats(void) {
 
 // ── Gain control ──────────────────────────────────────────────────────────
 
-// Take the gain steps from the tuner just opened (the E4000 has 13 from 0
-// dB, the R820T/R828D 29). Called by the reader task before any gain is
+// Take the gain steps from the tuner just opened (the E4000 has 13 from 1.5
+// to 42 dB once its -1 dB step is left out, floor 21.5 dB; the R820T/R828D
+// 29). Called by the reader task before any gain is
 // applied. Returns true when the table changed (another kind of tuner), so
 // the gain loops must start over with it.
 static bool gain_table_load(rtlsdr_dev_t *dev) {
@@ -745,13 +746,19 @@ static bool gain_table_load(rtlsdr_dev_t *dev) {
              n, g[0] / 10.0, g[n - 1] / 10.0, g[floor_idx] / 10.0);
     if (n == s_gain_count && memcmp(g, s_gains, (size_t)n * sizeof(g[0])) == 0)
         return false;
-    // Every index in use stays inside both tables while they change over.
+    // Every index in use stays inside both tables while they change over:
+    // a shorter table's count goes down first, so that another task (the
+    // console's `gain auto` sets the top step) can no longer pick a step
+    // past its end; a longer one's goes up only once its steps are there.
+    if (n < s_gain_count) s_gain_count = n;
+    if (s_gain_floor_idx > n - 1) s_gain_floor_idx = floor_idx;
     if (s_gain_idx > n - 1) s_gain_idx = n - 1;
     if (s_gain_ceiling > n) s_gain_ceiling = n;
     if (s_gain_floor > n - 1) s_gain_floor = -1;
     memcpy(s_gains, g, (size_t)n * sizeof(g[0]));
     s_gain_count = n;
     s_gain_floor_idx = floor_idx;
+    if (s_gain_idx > n - 1) s_gain_idx = n - 1;
     memset((void *)s_gain_profile, 0, sizeof(s_gain_profile));
     memset((void *)s_gain_profile_samples, 0, sizeof(s_gain_profile_samples));
     return true;
