@@ -6202,18 +6202,16 @@ namespace Lvgl_Ui
 
         // Auto Gain toggle + manual gain slider
         {
-            // R820T gain steps in tenths of dB (must match class_driver.c)
-            static const uint16_t r820t_gains[] = {
-                0, 9, 14, 27, 37, 77, 87, 125, 144, 157,
-                166, 197, 207, 229, 254, 280, 297, 328, 338,
-                364, 372, 386, 402, 421, 434, 439, 445, 480, 496
-            };
-            static const int r820t_count = sizeof(r820t_gains) / sizeof(r820t_gains[0]);
+            // The tuner's gain steps in tenths of dB (class_driver.c: the
+            // R820T's until a dongle is opened, the E4000's 13 with one)
+            const uint16_t *gain_steps;
+            const int gain_count = adsb_gain_steps(&gain_steps, nullptr);
 
-            // Find current gain index
-            static int cur_idx = r820t_count - 1;
-            for (int i = 0; i < r820t_count; i++) {
-                if (r820t_gains[i] == g_settings.adsb_gain_tenths) { cur_idx = i; break; }
+            // The step nearest the saved gain
+            int cur_idx = gain_count - 1;
+            for (int i = 0; i < gain_count; i++) {
+                if (abs((int)gain_steps[i] - (int)g_settings.adsb_gain_tenths) <
+                    abs((int)gain_steps[cur_idx] - (int)g_settings.adsb_gain_tenths)) cur_idx = i;
             }
 
             // Auto Gain toggle row
@@ -6233,17 +6231,17 @@ namespace Lvgl_Ui
             // Value label on right showing current dB
             lv_obj_t *gain_lbl = lv_label_create(row_gain);
             char gain_txt[16];
-            snprintf(gain_txt, sizeof(gain_txt), "%.1f dB", r820t_gains[cur_idx] / 10.0);
+            snprintf(gain_txt, sizeof(gain_txt), "%.1f dB", gain_steps[cur_idx] / 10.0);
             lv_label_set_text(gain_lbl, gain_txt);
             lv_obj_set_style_text_color(gain_lbl, col_value, (lv_style_selector_t)LV_PART_MAIN);
             lv_obj_set_style_text_font(gain_lbl, &lv_font_montserrat_16, (lv_style_selector_t)LV_PART_MAIN);
             lv_obj_align(gain_lbl, LV_ALIGN_RIGHT_MID, 0, 0);
 
-            // Slider (index 0–28, maps to R820T gain steps)
+            // Slider (index 0 to gain_count - 1, one per tuner gain step)
             lv_obj_t *gain_slider = lv_slider_create(row_gain);
             lv_obj_set_size(gain_slider, 140, 20);
             lv_obj_align(gain_slider, LV_ALIGN_RIGHT_MID, -70, 0);
-            lv_slider_set_range(gain_slider, 0, r820t_count - 1);
+            lv_slider_set_range(gain_slider, 0, gain_count - 1);
             lv_slider_set_value(gain_slider, cur_idx, LV_ANIM_OFF);
             lv_obj_set_style_bg_color(gain_slider, lv_color_hex(0x2a3a46), (lv_style_selector_t)LV_PART_MAIN);
             lv_obj_set_style_bg_color(gain_slider, lv_color_hex(0x00e5a0), (lv_style_selector_t)LV_PART_INDICATOR);
@@ -6255,15 +6253,12 @@ namespace Lvgl_Ui
             // Slider value change — update label and apply gain live
             lv_obj_add_event_cb(gain_slider, [](lv_event_t *e) {
                 if (lv_event_get_code(e) != LV_EVENT_VALUE_CHANGED) return;
-                static const uint16_t gains[] = {
-                    0, 9, 14, 27, 37, 77, 87, 125, 144, 157,
-                    166, 197, 207, 229, 254, 280, 297, 328, 338,
-                    364, 372, 386, 402, 421, 434, 439, 445, 480, 496
-                };
+                const uint16_t *gains;
+                const int n = adsb_gain_steps(&gains, nullptr);
                 lv_obj_t *slider = lv_event_get_target_obj(e);
                 int idx = lv_slider_get_value(slider);
                 if (idx < 0) idx = 0;
-                if (idx > 28) idx = 28;
+                if (idx > n - 1) idx = n - 1;
                 // Update label
                 lv_obj_t *lbl = (lv_obj_t *)lv_obj_get_user_data(slider);
                 if (lbl) {
@@ -6310,14 +6305,11 @@ namespace Lvgl_Ui
                     lv_obj_add_flag(ctx->row_gain, LV_OBJ_FLAG_HIDDEN);
                 } else {
                     // Switch to manual — show slider, apply current slider value
-                    static const uint16_t gains[] = {
-                        0, 9, 14, 27, 37, 77, 87, 125, 144, 157,
-                        166, 197, 207, 229, 254, 280, 297, 328, 338,
-                        364, 372, 386, 402, 421, 434, 439, 445, 480, 496
-                    };
+                    const uint16_t *gains;
+                    const int n = adsb_gain_steps(&gains, nullptr);
                     int idx = lv_slider_get_value(ctx->gain_slider);
                     if (idx < 0) idx = 0;
-                    if (idx > 28) idx = 28;
+                    if (idx > n - 1) idx = n - 1;
                     adsb_set_gain(1, gains[idx]);
                     lv_obj_remove_flag(ctx->row_gain, LV_OBJ_FLAG_HIDDEN);
                 }
