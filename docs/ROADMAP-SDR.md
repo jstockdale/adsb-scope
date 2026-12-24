@@ -74,9 +74,9 @@ four concrete gaps block XTR bring-up:
 2. **Hardcoded R820T gain table (`class_driver.c`, `gain_ctl.c`):**
    `R820T_GAINS[]` (29 steps, 0.0–49.6 dB) is assumed everywhere—adaptive
    steps, NVS settings, and console output. The E4000 has 14 hardware steps
-   (−1.0 to 42.0 dB), or **13 non-negative steps from 0.0 to 42.0 dB** (dropping
-   −1.0 dB keeps unsigned tenths in settings/logs clean and is well below the
-   ~20 dB adaptive floor). Query `rtlsdr_get_tuner_gains()` dynamically and
+   (−1.0 to 42.0 dB), or **13 non-negative steps from 1.5 to 42.0 dB** (floor
+   21.5 dB; dropping −1.0 dB keeps unsigned tenths in settings/logs clean and
+   is well below the ~20 dB adaptive floor). Query `rtlsdr_get_tuner_gains()` dynamically and
    report the active tuner name in console status; firmware snaps any requested
    value to the nearest valid step, so the web app's existing 0–49.6 dB slider
    keeps working until Phase 1 makes it follow the active tuner dynamically.
@@ -325,7 +325,7 @@ unmeasured work on hardware without host-harness proof first.
 
 | Phase | Scope | Host / Hardware gate |
 | --- | --- | --- |
-| **Phase 0 — Nooelec & E4000 Bring-Up** *(in progress)* | Bench-test SMArt v5, SMArTee v5, Nano 3, and SMArTee XTR on unit 2. Re-enable E4000 probe (`librtlsdr.c`), switch `class_driver.c` / `gain_ctl.c` to dynamic `rtlsdr_get_tuner_gains()` (0.0–42.0 dB on E4000), log 1090 MHz PLL lock & bias-T capability, and show tuner model in console status. Publish the Nooelec compatibility matrix in `README.md` and `adsb-scope.offx1.com`. | Side-by-side 10-min decode & gain comparison on unit 2; zero regression on Blog V3/V4; E4000 verified at 1694.1 MHz and characterized at 1090 MHz. |
+| **Phase 0 — Nooelec & E4000 Bring-Up** *(in progress)* | Bench-test SMArt v5, SMArTee v5, Nano 3, and SMArTee XTR on unit 2. Re-enable E4000 probe (`librtlsdr.c`), switch `class_driver.c` / `gain_ctl.c` to dynamic `rtlsdr_get_tuner_gains()` (1.5–42.0 dB on E4000), log 1090 MHz PLL lock & bias-T capability, and show tuner model in console status. Publish the Nooelec compatibility matrix in `README.md` and `adsb-scope.offx1.com`. | Side-by-side 10-min decode & gain comparison on unit 2; zero regression on Blog V3/V4; E4000 verified at 1694.1 MHz and characterized at 1090 MHz. |
 | **Phase 1 — Multi-Mode & Dual-Dongle Core** | Extract `sdr_dev_t` + `sdr_profile` switcher (`mode` CLI / LVGL / webapp) and adapt the web app's gain slider to the active tuner's bounds. Enable `CONFIG_USB_HOST_HUBS_SUPPORTED` and measure dual **NESDR Nano 3** power draw, internal DMA RAM, and USB transfer stability. | Clean profile switching without reboot; 1-hour dual-Nano-3 stability run with measured 5 V draw and zero USB drops. |
 | **Phase 2 — Bay Area Narrowband Modes** | **AIS (162 MHz dual-ch)**, **Radiosondes (LMS6-403 / RS41, 400–406 MHz)**, **ACARS (129–131 MHz)**, **VDL2 (136.65–136.975 MHz)**, and **NOAA Weather Radio + SAME (162.4–162.55 MHz)**. Wire vessel/sonde/ACARS layers into Leaflet, Three.js 3D view, and LVGL; test **dual Nano 3 (ADS-B + ACARS)** live. | Each decoder has a `harness/` IQ regression fixture before device testing; live Oakland reception verified for AIS, KOAK sonde, ACARS, and NWR. |
 | **Phase 3 — Shared CCSDS DSP → GOES-18/19 HRIT** | Build `dsp_ccsds` in `harness/` and step up symbol rate on real hardware: **1) Inmarsat STD-C** (1.2 ksym/s on XTR + patch), **2) METEOR-M LRPT** (72 ksym/s on V-dipole + SD JPEG viewer), **3) GOES-18/19 HRIT** (927 ksym/s on XTR + SAWbird+ GOES + grid dish) with P4 PIE SIMD Viterbi, dish-aiming screen, EMWIN alerts, and full-disk image viewer. | Host harness proves BER/sync vs reference IQ; P4 benchmark measures exact Core 1 % at 927 ksym/s with < 80% ceiling before enabling SD image assembly. |
