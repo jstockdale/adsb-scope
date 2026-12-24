@@ -1437,8 +1437,18 @@ int rtlsdr_open(rtlsdr_dev_t **out_dev, uint8_t index, usb_host_client_handle_t 
     dev->manufact[0] = '\0';
     dev->product[0] = '\0';
     dev->force_bt = 0;
-    rtlsdr_get_usb_strings(dev, dev->manufact, dev->product, NULL);
-    ESP_LOGI(TAG_ADSB, "USB: manufact=\"%s\" product=\"%s\"", dev->manufact, dev->product);
+    {
+        /* The serial too: dongles of different makes often carry the same
+         * Realtek strings (a NESDR SMArt reads exactly like a Blog V3), and
+         * the serial is what a compatibility test can tell them apart by.
+         * Static: rtlsdr_get_usb_strings() clears 256 bytes, too many for
+         * the reader task's stack, and only one dongle is opened at a time. */
+        static char serial[256];
+        serial[0] = '\0';
+        rtlsdr_get_usb_strings(dev, dev->manufact, dev->product, serial);
+        ESP_LOGI(TAG_ADSB, "USB: manufact=\"%s\" product=\"%s\" serial=\"%s\"",
+                 dev->manufact, dev->product, serial);
+    }
 
     /* Probe tuners */
     rtlsdr_set_i2c_repeater(dev, 1);
