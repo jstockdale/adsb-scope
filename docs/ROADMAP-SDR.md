@@ -40,11 +40,11 @@ decode it standalone in the field with no laptop required.
 | Resource | Available | Current ADS-B baseline (2.4 MS/s) | Implication for new modes |
 | --- | --- | --- | --- |
 | CPU | Dual-core 360 MHz RV32IMAFC + PIE 128-bit SIMD | Core 1 dedicated to 2.4 MS/s Mode-S decode; Core 0 runs USB Host, LVGL, Wi-Fi/MQTT, LoRa, SD | Narrowband modes (≤ 256 ksps) need < 10% of one core. GOES HRIT (927 ksym/s BPSK + Viterbi) will need Core 1 + PIE SIMD for Viterbi. |
-| Internal SRAM | ~445 kB usable heap (*measured* in `ROADMAP-AVIATION.md` A3) | ~73% committed before allocations (66.5 kB magnitude LUT + USB/Wi-Fi DMA) | **All new decoder tables, FIR state, and frame/image assembly buffers must live in PSRAM.** Only USB DMA transfer rings (~16–32 kB per dongle) need internal DMA RAM. |
+| Internal SRAM | 445.4 kB total, ~122 kB free (*measured* in `ROADMAP-AVIATION.md` A3: 323.6 kB committed, incl. 66.5 kB magnitude LUT + USB/Wi-Fi DMA) | ~73% committed before allocations | **All new decoder tables, FIR state, and frame/image assembly buffers must live in PSRAM.** Only USB DMA transfer rings (~16–32 kB per dongle) need internal DMA RAM. |
 | PSRAM | 32 MB | Ample headroom (LVGL framebuffers, aircraft DB cache, replay buffer, TZ table) | Easily holds multi-megabyte GOES HRIT / LRPT image assembly buffers and dual-dongle sample rings. |
-| USB Host | USB 2.0 High-Speed (480 Mbps raw; ~35–40 MB/s practical) | 2.4 MS/s × 2 B = **4.8 MB/s** (~12% of bus) | Bus bandwidth easily accommodates **two simultaneous dongles** (~5.3–6.8 MB/s for 1090 MHz + VHF). |
+| USB Host | USB 2.0 High-Speed (480 Mbps raw; ~35–40 MB/s practical) | 2.4 MS/s × 2 B = **4.8 MB/s** (~12% of bus) | Bus bandwidth accommodates **two simultaneous dongles**: ~5.3 MB/s for 1090 MHz + single-ch VHF (256 ksps), or ~9.8 MB/s for 1090 MHz + full-band ACARS (2.5 MS/s). |
 | USB VBUS 5 V | Board 5 V rail / battery boost | 1× RTL-SDR ≈ 250–300 mA | **Power, not USB bandwidth, is the constraint** for dual dongles or always-on bias-T + external LNA. Must be measured on battery and USB-C power. |
-| SD card (SPI) | FAT32, mutex-serialized (`sd_io_take`) | Lightweight text/JSONL logs; boot is read-only after PR #11 | GOES HRIT (~50 kB/s sustained, bursty image files) is well within SD SPI write throughput; keep writes batched to avoid FAT churn. |
+| SD card (SPI) | FAT32, mutex-serialized (`sd_io_take`) | Lightweight text/JSONL logs; boot updates config in place without FAT writes after PR #11 | GOES HRIT (~50 kB/s sustained, bursty image files) is well within SD SPI write throughput; keep writes batched to avoid FAT churn. |
 
 ### 1.2 Dongle & tuner compatibility matrix
 
@@ -59,7 +59,7 @@ power draw) is a core deliverable alongside the code.
 | **Nooelec NESDR SMArt v5** | R820T2 (0.5 ppm TCXO) | 25–1750 MHz | None | **Bench test in progress** | Same R820T2 family as V3; first Nooelec baseline row (10-min side-by-side vs V4 on unit 2). |
 | **Nooelec NESDR SMArTee v5** | R820T2 (0.5 ppm TCXO) | 25–1750 MHz | **Always-on** 4.5 V (hardware) | **Queued** | Characterize USB Host VBUS inrush/droop at enumeration and with an LNA attached; UI/console must report bias-T as hardware always-on rather than toggleable. |
 | **Nooelec NESDR Nano 3 (×2)** | R820T2 (0.5 ppm TCXO) | 25–1750 MHz | None | **Queued** | Target for **dual-dongle** concurrent 1090 MHz + VHF ACARS via USB hub; characterize combined 5 V draw and thermal drift. |
-| **Nooelec NESDR SMArTee XTR** | **Elonics E4000** | 55–2300 MHz (**gap ~1100–1250 MHz**) | **Always-on** 4.5 V (hardware) | **Bring-up in progress** | Target for **GOES-18/19 HRIT (1694.1 MHz)** and **Inmarsat STD-C (1545 MHz)**. Needs driver work below before it will run. |
+| **Nooelec NESDR SMArTee XTR** | **Elonics E4000** | ~65–2300 MHz (**gap ~1100–1250 MHz**) | **Always-on** 4.5 V (hardware) | **Bring-up in progress** | Target for **GOES-18/19 HRIT (1694.1 MHz)** and **Inmarsat STD-C (1545 MHz)**. Needs driver work below before it will run. |
 
 ### 1.3 What the NESDR SMArTee XTR (E4000) needs right now
 
@@ -71,12 +71,15 @@ four concrete gaps block XTR bring-up:
    probed today; an E4000 falls through to `"No supported tuner found"` and
    direct sampling. Re-enable the E4000 I2C probe (`E4K_I2C_ADDR` /
    `E4K_CHECK_ADDR`).
-2. **Hardcoded R820T gain table (`class_driver.c`, `gain_ctl.c`,
-   `adsb_scope.htm`):** `R820T_GAINS[]` (29 steps, 0.0–49.6 dB) is assumed
-   everywhere—adaptive steps, NVS settings, console output, and the web app's
-   `0..496` gain slider. The E4000 has **14 steps from −1.0 to 42.0 dB**. Query
-   `rtlsdr_get_tuner_gains()` dynamically and publish the active tuner name and
-   gain bounds to the console and web app.
+2. **Hardcoded R820T gain table (`class_driver.c`, `gain_ctl.c`):**
+   `R820T_GAINS[]` (29 steps, 0.0–49.6 dB) is assumed everywhere—adaptive
+   steps, NVS settings, and console output. The E4000 has 14 hardware steps
+   (−1.0 to 42.0 dB), or **13 non-negative steps from 0.0 to 42.0 dB** (dropping
+   −1.0 dB keeps unsigned tenths in settings/logs clean and is well below the
+   ~20 dB adaptive floor). Query `rtlsdr_get_tuner_gains()` dynamically and
+   report the active tuner name in console status; firmware snaps any requested
+   value to the nearest valid step, so the web app's existing 0–49.6 dB slider
+   keeps working until Phase 1 makes it follow the active tuner dynamically.
 3. **Zero-IF and 1090 MHz gap-edge check:** Unlike the low-IF R820T/R828D, the
    E4000 is Zero-IF (DC offset spike at center frequency; check `e4k_dc_offset`
    / offset tuning) and its PLL gap begins near **~1100 MHz** depending on
@@ -84,8 +87,9 @@ four concrete gaps block XTR bring-up:
    benchmark decode rate against a V4, while keeping in mind the XTR's primary
    strength is **L-band (1500–1700 MHz)** well clear of the gap.
 4. **Hardware always-on bias-T:** Report bias-T status accurately so users
-   know the console `biast off` command cannot switch off a SMArTee's hardware
-   bias-T (important when attaching DC-shorted antennas without a DC block!).
+   know the on-screen Settings bias-T switch (`adsb_set_bias_tee`) cannot turn
+   off a SMArTee's hardware bias-T (important when attaching DC-shorted
+   antennas without a DC block!).
 
 ---
 
@@ -98,10 +102,12 @@ four concrete gaps block XTR bring-up:
 > 75.2° W)** and **GOES-18 (GOES-West, 137.2° W)**—the latter sits right over
 > the Pacific for Oakland/West Coast reception.
 
-- **Signal:** 1694.1 MHz RHCP, BPSK, **400 kbps** net data rate, **927.27 ksym/s**
-  channel symbol rate after rate-1/2 `k=7` convolutional coding (`G1=171₈`,
-  `G2=133₈`), CCSDS CADU framing (`0x1ACFFC1D` ASM, 1020-byte frame), CCSDS PN
-  descrambler, and interleaved Reed-Solomon `RS(255,223)` (interleave depth 4).
+- **Signal:** 1694.1 MHz, **linear polarization** (typically vertical on ground
+  dish feeds—unlike GRB/CDA which are RHCP), BPSK, **400 kbps** net data rate,
+  **927.27 ksym/s** channel symbol rate after rate-1/2 `k=7` convolutional
+  coding (`G1=171₈`, `G2=133₈`), CCSDS CADU framing (`0x1ACFFC1D` ASM,
+  1024-byte CADU including 4-byte ASM), CCSDS PN descrambler, and interleaved
+  Reed-Solomon `RS(255,223)` (interleave depth 4).
 - **Sample rate:** ~1.024–2.048 MS/s IQ (2.048 MS/s gives ~2.21 samples/symbol,
   clean for RRC matched filtering and Gardner timing recovery, and is still
   slower than ADS-B's 2.4 MS/s).
@@ -113,8 +119,8 @@ four concrete gaps block XTR bring-up:
     takes ~140–210 MHz (**40–60% of one core**). Using **ESP32-P4 PIE 128-bit
     SIMD** (16 parallel 8-bit ACS butterflies per instruction) cuts Viterbi to
     an estimated **~15–25% of one core**, leaving generous margin.
-  - **CADU sync + descrambler + `RS(255,223)`:** ~454 CADUs/s → ~5–10% of a
-    core.
+  - **CADU sync + descrambler + `RS(255,223)`:** 463.6 kbit/s ÷ 8192 bits per
+    1024-byte CADU ≈ **57 CADUs/s** (~226 RS blocks/s) → **~1–2% of a core**.
   - **VCDU / LRIT-HRIT file assembly:** Low CPU; uses PSRAM buffers to assemble
     compressed ABI full-disk / mesoscale images, NWS charts, and EMWIN text
     alerts, then writes completed products to SD.
@@ -136,7 +142,8 @@ four concrete gaps block XTR bring-up:
 ### 2.2 Dual-dongle concurrent operation (`NESDR Nano 3 ×2`: ADS-B + ACARS)
 
 - **Target pair:** Dongle 0 on **1090 MHz (2.4 MS/s ADS-B)** + Dongle 1 on
-  **131.550 / 129.125 MHz (256 ksps ACARS)** (or 978 MHz UAT later).
+  **VHF ACARS** (single-channel 256 ksps on `131.550 MHz`, or full-band 2.5 MS/s
+  covering all US channels from `129.125–131.550 MHz`—or 978 MHz UAT later).
 - **USB & software path:**
   - Enable `CONFIG_USB_HOST_HUBS_SUPPORTED=y` in ESP-IDF v5.4.1 so a compact
     USB 2.0 hub enumerates both dongles.
@@ -144,7 +151,9 @@ four concrete gaps block XTR bring-up:
     (`rtldev`, gain state, USB transfer handles) into per-device `sdr_dev_t`
     instances, routed by USB serial string (e.g. `adsb` / `acars` programmed in
     RTL2832U EEPROM) or port order.
-  - Combined USB bandwidth: 4.8 + 0.5 = **5.3 MB/s** (trivial on USB 2.0 HS).
+  - Combined USB bandwidth: **5.3 MB/s** for 1090 MHz + single-channel ACARS
+    (256 ksps), or **~9.8 MB/s** for 1090 MHz + full-band ACARS (2.5 MS/s)—both
+    well under USB 2.0 HS limits.
 - **Real risks to measure early:**
   1. **5 V rail budget:** Two Nano 3s draw ~500–600 mA steady (higher at
      plug-in). Test on both USB-C wall power and internal battery; document
@@ -159,14 +168,20 @@ four concrete gaps block XTR bring-up:
 
 *(Cross-linked with [`docs/ROADMAP-AVIATION.md`](ROADMAP-AVIATION.md) Phase 5.)*
 
-- **ACARS:** AM-MSK, 2400 bps on 131.550 / 131.725 / 129.125 MHz (North
-  America). A single 256 ksps capture can monitor multiple VHF channels via a
-  lightweight NCO + decimate channelizer. **CPU estimate: ~3–6% of one core.**
+- **ACARS:** AM-MSK, 2400 bps. US channels are `131.550` (primary), `130.025`,
+  `129.125`, `130.450`, and `131.125 MHz` (`131.725 MHz` is Europe's primary).
+  Because `129.125–131.550 MHz` spans **2.425 MHz**, there are two clean tiers:
+  - *Single-channel (256 ksps, e.g. `131.550 MHz`):* **~3–5% of one core**,
+    0.5 MB/s USB—easiest starting point for dual-Nano-3 alongside ADS-B.
+  - *Full US multi-channel (~2.5 MS/s + channelizer, `acarsdec`-style):*
+    **~15–25% of one core**, 5.0 MB/s USB—covers all US channels simultaneously.
   Antenna: basic VHF telescopic whip or discone.
-- **VDL2:** D8PSK, 31.5 kbps on 136.975 MHz (primary US) plus 136.650 /
-  136.800 MHz. Carries far more modern airline/ATC traffic (including CPDLC
-  and ADS-C) than legacy VHF ACARS. **CPU estimate: ~10–15% of one core** at
-  256 ksps.
+- **VDL2:** D8PSK, 31.5 kbps on US channels `136.650`, `136.800`, and
+  `136.975 MHz` (primary). Carries far more modern airline/ATC traffic
+  (including CPDLC and ADS-C) than legacy VHF ACARS. Watching the primary
+  channel alone fits in 256 ksps (**~10–15% of one core**); covering all three
+  US channels (`325 kHz` span) requires **~500 ksps–1.024 MS/s** (**~15–25% of
+  one core**).
 - **UI synergy:** Match ACARS/VDL2 registration & flight numbers directly to
   tracked aircraft in the ADS-B table—clicking an aircraft in the web app or on
   the touchscreen shows its live ACARS/VDL2 messages alongside altitude/track.
@@ -196,11 +211,15 @@ four concrete gaps block XTR bring-up:
 - **UI synergy:** Directly reuses the Leaflet map, tactical scope, and
   sortable target table (vessel name, MMSI, type, SOG/COG, draught, CPA).
 
-### 2.6 Radiosondes (400–406 MHz — RS41, DFM, M20)
+### 2.6 Radiosondes (400–406 MHz — LMS6-403, RS41, DFM, M20)
 
-- **Signal:** Primarily Vaisala **RS41** in North America (4800 bps GFSK,
-  `RS(255,231)` FEC; Oakland/KOAK launches twice daily at 00:00 and 12:00 UTC),
-  plus DFM-09/17 and Meteomodem M20.
+- **Signal:** US NWS upper-air sites fly both Lockheed Martin **LMS6-403**
+  (4800 bps GFSK, `k=7, r=1/2` convolutional + `RS(255,223)`—reusing the same
+  FEC blocks as GOES/LRPT!) and Vaisala **RS41** (4800 bps GFSK, `RS(255,231)`
+  FEC); Oakland (`KOAK` / WMO `72493`) launches twice daily at 00:00 and 12:00
+  UTC—verify SondeHub's recent KOAK launch history before choosing whether LMS6
+  or RS41 lands first. DFM-09/17 and Meteomodem M20 are primarily European and
+  belong as secondary profiles.
 - **Sample rate & CPU:** 250 ksps (or stepped scan across 400–406 MHz to auto-
   lock active sondes); **< 5% of one core**.
 - **Hardware:** Any R820T2/R828D/E4000 + UHF whip or 403 MHz dipole/Yagi.
@@ -224,14 +243,16 @@ four concrete gaps block XTR bring-up:
 
 ### 2.8 Inmarsat STD-C / EGC (1535–1546 MHz, on NESDR SMArTee XTR)
 
-- **Signal:** 1200 sym/s BPSK + rate-1/2 `k=7` Viterbi + block deinterleaver +
-  CCSDS/Inmarsat framing (maritime SafetyNET, weather warnings, SAR alerts,
-  navigational warnings).
+- **Signal:** 1200 sym/s BPSK + rate-1/2 `k=7` Viterbi + Inmarsat-specific
+  unique word, descrambler, and block deinterleaver (not CCSDS framing; shares
+  the BPSK demodulator and Viterbi core, with a small dedicated deframer) for
+  maritime SafetyNET, weather warnings, SAR alerts, and navigational warnings.
 - **Sample rate & CPU:** 250 ksps IQ (or narrowband AFC tracking); **< 3% of
   one core**.
 - **Hardware:** **NESDR SMArTee XTR** (1545 MHz is dead-center in E4000's
-  L-band range) + compact active L-band GPS/Inmarsat patch antenna powered
-  directly by the SMArTee's bias-T.
+  L-band range) + an **L-band active patch covering 1525–1559 MHz** powered
+  directly by the SMArTee's bias-T (note: a standard 1575 MHz GPS patch's
+  narrow SAW filter rejects 1545 MHz).
 - **Why it fits:** A super-low-symbol-rate (1.2 ksym/s) real L-band test for
   the XTR + bias-T + Viterbi chain—portable enough to run on a windowsill or
   park bench without a dish!
@@ -269,7 +290,7 @@ roadmap and will not be added to the firmware.
 ## 3. Shared architecture implied by multi-mode SDR
 
 Adding modes one by one directly into `class_driver.c` would quickly become
-unmaintainable (`class_driver.c` is already ~2,750 lines). Three small
+unmaintainable (`class_driver.c` is already ~4,147 lines). Three small
 structural seams make every mode cleaner, smaller, and host-testable:
 
 1. **Multi-instance SDR driver + dynamic tuner capabilities (`sdr_driver`):**
@@ -304,9 +325,9 @@ unmeasured work on hardware without host-harness proof first.
 
 | Phase | Scope | Host / Hardware gate |
 | --- | --- | --- |
-| **Phase 0 — Nooelec & E4000 Bring-Up** *(in progress)* | Bench-test SMArt v5, SMArTee v5, Nano 3, and SMArTee XTR on unit 2. Re-enable E4000 probe (`librtlsdr.c`), switch `class_driver.c` / `gain_ctl.c` / `adsb_scope.htm` to dynamic `rtlsdr_get_tuner_gains()`, log 1090 MHz PLL lock & bias-T capability. Publish the Nooelec compatibility matrix in `README.md` and `adsb-scope.offx1.com`. | Side-by-side 10-min decode & gain comparison on unit 2; zero regression on Blog V3/V4; E4000 verified at 1694.1 MHz and characterized at 1090 MHz. |
-| **Phase 1 — Multi-Mode & Dual-Dongle Core** | Extract `sdr_dev_t` + `sdr_profile` switcher (`mode` CLI / LVGL / webapp). Enable `CONFIG_USB_HOST_HUBS_SUPPORTED` and measure dual **NESDR Nano 3** power draw, internal DMA RAM, and USB transfer stability. | Clean profile switching without reboot; 1-hour dual-Nano-3 stability run with measured 5 V draw and zero USB drops. |
-| **Phase 2 — Bay Area Narrowband Modes** | **AIS (162 MHz dual-ch)**, **Radiosonde RS41 (400–406 MHz)**, **ACARS (131 MHz)**, **VDL2 (136.975 MHz)**, and **NOAA Weather Radio + SAME (162.4–162.55 MHz)**. Wire vessel/sonde/ACARS layers into Leaflet, Three.js 3D view, and LVGL; test **dual Nano 3 (ADS-B + ACARS)** live. | Each decoder has a `harness/` IQ regression fixture before device testing; live Oakland reception verified for AIS, KOAK sonde, ACARS, and NWR. |
+| **Phase 0 — Nooelec & E4000 Bring-Up** *(in progress)* | Bench-test SMArt v5, SMArTee v5, Nano 3, and SMArTee XTR on unit 2. Re-enable E4000 probe (`librtlsdr.c`), switch `class_driver.c` / `gain_ctl.c` to dynamic `rtlsdr_get_tuner_gains()` (0.0–42.0 dB on E4000), log 1090 MHz PLL lock & bias-T capability, and show tuner model in console status. Publish the Nooelec compatibility matrix in `README.md` and `adsb-scope.offx1.com`. | Side-by-side 10-min decode & gain comparison on unit 2; zero regression on Blog V3/V4; E4000 verified at 1694.1 MHz and characterized at 1090 MHz. |
+| **Phase 1 — Multi-Mode & Dual-Dongle Core** | Extract `sdr_dev_t` + `sdr_profile` switcher (`mode` CLI / LVGL / webapp) and adapt the web app's gain slider to the active tuner's bounds. Enable `CONFIG_USB_HOST_HUBS_SUPPORTED` and measure dual **NESDR Nano 3** power draw, internal DMA RAM, and USB transfer stability. | Clean profile switching without reboot; 1-hour dual-Nano-3 stability run with measured 5 V draw and zero USB drops. |
+| **Phase 2 — Bay Area Narrowband Modes** | **AIS (162 MHz dual-ch)**, **Radiosondes (LMS6-403 / RS41, 400–406 MHz)**, **ACARS (129–131 MHz)**, **VDL2 (136.65–136.975 MHz)**, and **NOAA Weather Radio + SAME (162.4–162.55 MHz)**. Wire vessel/sonde/ACARS layers into Leaflet, Three.js 3D view, and LVGL; test **dual Nano 3 (ADS-B + ACARS)** live. | Each decoder has a `harness/` IQ regression fixture before device testing; live Oakland reception verified for AIS, KOAK sonde, ACARS, and NWR. |
 | **Phase 3 — Shared CCSDS DSP → GOES-18/19 HRIT** | Build `dsp_ccsds` in `harness/` and step up symbol rate on real hardware: **1) Inmarsat STD-C** (1.2 ksym/s on XTR + patch), **2) METEOR-M LRPT** (72 ksym/s on V-dipole + SD JPEG viewer), **3) GOES-18/19 HRIT** (927 ksym/s on XTR + SAWbird+ GOES + grid dish) with P4 PIE SIMD Viterbi, dish-aiming screen, EMWIN alerts, and full-disk image viewer. | Host harness proves BER/sync vs reference IQ; P4 benchmark measures exact Core 1 % at 927 ksym/s with < 80% ceiling before enabling SD image assembly. |
 | **Phase 4 — Aviation & Utility Synergies** | **UAT 978 MHz (FIS-B / TIS-B)** (feeding NEXRAD/METAR/TFRs into `ROADMAP-AVIATION.md`), **APRS (144.39 MHz)** on the Meshy map, and **433 MHz ISM** weather/TPMS sensors. | Host harness fixtures for UAT/APRS/ISM; UAT FIS-B validated against live US ground tower reception. |
 
