@@ -273,10 +273,10 @@ void adsb_decoder_describe(const adsb_decoder_opts_t *opts, char *buf, size_t le
 // Set tuner gain: mode 0=auto (adaptive), mode 1=manual at gain_tenths
 extern void adsb_set_gain(int mode, uint16_t gain_tenths);
 // The tuner's gain steps in tenths of dB, ascending (the R820T's 29 until a
-// dongle has been opened; the E4000 has 13). Returns how many; *steps, if
-// given, points at them; *floor_idx, if given, is the lowest step the adaptive
-// loops and the sweep go down to. Changes only when a dongle of another kind
-// is opened.
+// dongle has been opened; the E4000 has 13, 1.5 to 42 dB). Returns how many;
+// *steps, if given, points at them; *floor_idx, if given, is the lowest step
+// the adaptive loops and the sweep go down to. Changes only when a dongle of
+// another kind is opened.
 extern int adsb_gain_steps(const uint16_t **steps, int *floor_idx);
 
 // Restart adaptive gain from current level — re-enters P1 without resetting to max.
