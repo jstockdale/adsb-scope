@@ -1437,19 +1437,21 @@ int rtlsdr_open(rtlsdr_dev_t **out_dev, uint8_t index, usb_host_client_handle_t 
     dev->manufact[0] = '\0';
     dev->product[0] = '\0';
     dev->force_bt = 0;
-    rtlsdr_get_usb_strings(dev, dev->manufact, dev->product, NULL);
-    ESP_LOGI(TAG_ADSB, "USB: manufact=\"%s\" product=\"%s\"", dev->manufact, dev->product);
+    {
+        /* The serial too: dongles of different makes often carry the same
+         * Realtek strings (a NESDR SMArt reads exactly like a Blog V3), and
+         * the serial is what a compatibility test can tell them apart by.
+         * Static: rtlsdr_get_usb_strings() clears 256 bytes, too many for
+         * the reader task's stack, and only one dongle is opened at a time. */
+        static char serial[256];
+        serial[0] = '\0';
+        rtlsdr_get_usb_strings(dev, dev->manufact, dev->product, serial);
+        ESP_LOGI(TAG_ADSB, "USB: manufact=\"%s\" product=\"%s\" serial=\"%s\"",
+                 dev->manufact, dev->product, serial);
+    }
 
     /* Probe tuners */
     rtlsdr_set_i2c_repeater(dev, 1);
-
-    // reg = rtlsdr_i2c_read_reg(dev, E4K_I2C_ADDR, E4K_CHECK_ADDR);
-    // if (reg == E4K_CHECK_VAL)
-    // {
-    //     fprintf(stderr, "Found Elonics E4000 tuner\n");
-    //     dev->tuner_type = RTLSDR_TUNER_E4000;
-    //     goto found;
-    // }
 
     // reg = rtlsdr_i2c_read_reg(dev, FC0013_I2C_ADDR, FC0013_CHECK_ADDR);
     // if (reg == FC0013_CHECK_VAL)
@@ -1476,6 +1478,22 @@ int rtlsdr_open(rtlsdr_dev_t **out_dev, uint8_t index, usb_host_client_handle_t 
         if (rtlsdr_check_dongle_model(dev, "RTLSDRBlog", "Blog V4"))
             ESP_LOGI(TAG_ADSB, "RTL-SDR Blog V4 detected");
         dev->tuner_type = RTLSDR_TUNER_R828D;
+        goto found;
+    }
+
+    /* Elonics E4000 (Nooelec NESDR SMArTee XTR and the first generation of
+     * dongles). librtlsdr probes it first; here it comes after the R82xx so
+     * that the dongles already in use see exactly the probes they did. Its
+     * PLL covers roughly 52-2200 MHz with a gap near 1100-1250 MHz that
+     * varies from chip to chip: whether a given unit locks at 1090 MHz shows
+     * at tuning ("[E4K] PLL not locked", then "Failed to set center freq").
+     * The FC0012/FC0013/FC2580 probes stay off: no such dongle has been
+     * tried here. */
+    reg = rtlsdr_i2c_read_reg(dev, E4K_I2C_ADDR, E4K_CHECK_ADDR);
+    if (reg == E4K_CHECK_VAL)
+    {
+        ESP_LOGI(TAG_ADSB, "Found Elonics E4000 tuner (I2C 0x%02x)", E4K_I2C_ADDR);
+        dev->tuner_type = RTLSDR_TUNER_E4000;
         goto found;
     }
 

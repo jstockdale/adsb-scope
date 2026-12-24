@@ -257,14 +257,21 @@ static volatile bool     s_rtlsdr_error = false;  // device seen but transfer bu
 // ============================================================
 // Adaptive tuner gain — throughput-optimized two-phase
 // ============================================================
-// R820T valid gain steps in tenths of dB (from datasheet)
-static const uint16_t R820T_GAINS[] = {
+// The tuner's gain steps in tenths of dB, ascending: the R820T/R828D's
+// until a dongle is opened, then whatever its tuner reports
+// (gain_table_load()). Only steps of 0 dB and up are kept: settings and the
+// log carry gain as unsigned tenths, and below 0 dB is no use here (the
+// adaptive loops never go under the floor step, about 20 dB).
+#define GAIN_TABLE_MAX      32     // = GAIN_CTL_MAX_STEPS
+#define R820T_GAIN_STEPS    29
+#define GAIN_FLOOR_TENTHS   197    // the floor step: the lowest at or above 19.7 dB — never go below it
+static uint16_t s_gains[GAIN_TABLE_MAX] = {
     0, 9, 14, 27, 37, 77, 87, 125, 144, 157,
     166, 197, 207, 229, 254, 280, 297, 328, 338,
     364, 372, 386, 402, 421, 434, 439, 445, 480, 496
 };
-#define R820T_GAIN_COUNT (sizeof(R820T_GAINS) / sizeof(R820T_GAINS[0]))
-#define GAIN_FLOOR_IDX      11     // 19.7 dB — never go below this
+static volatile int s_gain_count = R820T_GAIN_STEPS;
+static volatile int s_gain_floor_idx = 11;   // 19.7 dB on the R820T
 #define GAIN_MIN_SAMPLES    10     // need enough decoded messages to evaluate
 
 // Phase 1 (fast convergence): eval every 10s or 200 msgs
@@ -309,7 +316,7 @@ static inline float gain_err_very_low(void)  { return gain_err_low() - 0.20f; } 
 #define GAIN_FLOOR_STRIKES     2   // require 2 failed probes before setting floor
 
 // ── Core state ──
-static volatile int      s_gain_idx = R820T_GAIN_COUNT - 1;
+static volatile int      s_gain_idx = R820T_GAIN_STEPS - 1;
 static volatile bool     s_gain_pending = false;  // deferred gain apply — set by external callers
 static volatile bool     s_gain_auto = true;
 static volatile int64_t  s_gain_last_eval = 0;
@@ -343,13 +350,13 @@ static volatile int      s_gain_step_dir = 0;  // +1=stepped up, -1=stepped down
 #define GAIN_P2_SIG_CHANGE_THRESH 0.40f // >40% signal change = traffic shifted, not gain damage
 
 // ── Soft ceiling ──
-static volatile int      s_gain_ceiling = R820T_GAIN_COUNT; // one past max = no ceiling
+static volatile int      s_gain_ceiling = R820T_GAIN_STEPS; // one past max = no ceiling
 static volatile int      s_gain_low_err_count = 0;
 static volatile int      s_gain_ceiling_strikes = 0;  // failed probes since last ceiling clear
 static volatile int      s_gain_ceiling_age = 0;       // windows since ceiling was set
 
 // ── Soft floor ──
-static volatile int      s_gain_floor = -1;            // -1 = no floor (GAIN_FLOOR_IDX is hard limit)
+static volatile int      s_gain_floor = -1;            // -1 = no floor (s_gain_floor_idx is hard limit)
 static volatile int      s_gain_high_err_count = 0;
 static volatile int      s_gain_floor_strikes = 0;     // failed probes since last floor clear
 static volatile int      s_gain_floor_age = 0;          // windows since floor was set
@@ -358,8 +365,8 @@ static volatile int      s_gain_floor_age = 0;          // windows since floor w
 #define GAIN_PROFILE_ALPHA    0.1f  // slow EMA — profile reflects hours, not minutes
 #define GAIN_PROFILE_MIN_WIN  3     // need at least 3 windows before trusting a profile entry
 #define GAIN_PROFILE_MIN_DELTA 0.25f // profile must be at least 0.25/s better (prevents noise probes)
-static float    s_gain_profile[R820T_GAIN_COUNT];      // EMA pos_rate at each level
-static uint16_t s_gain_profile_samples[R820T_GAIN_COUNT]; // windows observed at each level
+static float    s_gain_profile[GAIN_TABLE_MAX];      // EMA pos_rate at each level
+static uint16_t s_gain_profile_samples[GAIN_TABLE_MAX]; // windows observed at each level
 
 // ── Gain from levels and yield (gain_ctl.c) – the loop used with the 2.4 Msps
 // demodulator, for which the error rate above carries no information about
@@ -653,7 +660,7 @@ adsb_stats_t adsb_get_stats(void) {
         stats.farthest_dist_nm = km * 0.539957f;
     }
 
-    stats.gain_tenths = R820T_GAINS[s_gain_idx];
+    stats.gain_tenths = s_gains[s_gain_idx];
     stats.gain_auto = s_gain_auto;
     stats.gain_phase = s_gain_phase;
     stats.crc_error_rate = s_gain_error_rate;
@@ -711,12 +718,65 @@ adsb_stats_t adsb_get_stats(void) {
 
 // ── Gain control ──────────────────────────────────────────────────────────
 
-// Find the closest valid R820T gain index for a given tenths-of-dB value
+// Take the gain steps from the tuner just opened (the E4000 has 13 from 1.5
+// to 42 dB once its -1 dB step is left out, floor 21.5 dB; the R820T/R828D
+// 29). Called by the reader task before any gain is
+// applied. Returns true when the table changed (another kind of tuner), so
+// the gain loops must start over with it.
+static bool gain_table_load(rtlsdr_dev_t *dev) {
+    int tab[64];
+    const int n_all = rtlsdr_get_tuner_gains(dev, NULL);
+    if (n_all <= 0 || n_all > (int)(sizeof(tab) / sizeof(tab[0]))) {
+        ESP_LOGW(TAG, "tuner reports %d gain steps - keeping the table in use", n_all);
+        return false;
+    }
+    rtlsdr_get_tuner_gains(dev, tab);
+    uint16_t g[GAIN_TABLE_MAX];
+    int n = 0;
+    for (int i = 0; i < n_all && n < GAIN_TABLE_MAX; i++)
+        if (tab[i] >= 0 && (n == 0 || tab[i] > g[n - 1])) g[n++] = (uint16_t)tab[i];
+    if (n < 2) {
+        ESP_LOGW(TAG, "tuner has %d usable gain steps - keeping the table in use", n);
+        return false;
+    }
+    int floor_idx = n - 1;
+    for (int i = 0; i < n; i++)
+        if (g[i] >= GAIN_FLOOR_TENTHS) { floor_idx = i; break; }
+    ESP_LOGI(TAG, "Gain table: %d steps, %.1f to %.1f dB, floor %.1f dB",
+             n, g[0] / 10.0, g[n - 1] / 10.0, g[floor_idx] / 10.0);
+    if (n == s_gain_count && memcmp(g, s_gains, (size_t)n * sizeof(g[0])) == 0)
+        return false;
+    // Every index in use stays inside both tables while they change over:
+    // a shorter table's count goes down first, so that another task (the
+    // console's `gain auto` sets the top step) can no longer pick a step
+    // past its end; a longer one's goes up only once its steps are there.
+    if (n < s_gain_count) s_gain_count = n;
+    if (s_gain_floor_idx > n - 1) s_gain_floor_idx = floor_idx;
+    if (s_gain_idx > n - 1) s_gain_idx = n - 1;
+    if (s_gain_ceiling > n) s_gain_ceiling = n;
+    if (s_gain_floor > n - 1) s_gain_floor = -1;
+    memcpy(s_gains, g, (size_t)n * sizeof(g[0]));
+    s_gain_count = n;
+    s_gain_floor_idx = floor_idx;
+    if (s_gain_idx > n - 1) s_gain_idx = n - 1;
+    memset((void *)s_gain_profile, 0, sizeof(s_gain_profile));
+    memset((void *)s_gain_profile_samples, 0, sizeof(s_gain_profile_samples));
+    return true;
+}
+
+// See class_driver.h.
+int adsb_gain_steps(const uint16_t **steps, int *floor_idx) {
+    if (steps) *steps = s_gains;
+    if (floor_idx) *floor_idx = s_gain_floor_idx;
+    return s_gain_count;
+}
+
+// Find the closest valid gain index for a given tenths-of-dB value
 static int gain_find_idx(uint16_t tenths) {
     int best = 0;
-    int best_diff = abs((int)tenths - (int)R820T_GAINS[0]);
-    for (int i = 1; i < (int)R820T_GAIN_COUNT; i++) {
-        int diff = abs((int)tenths - (int)R820T_GAINS[i]);
+    int best_diff = abs((int)tenths - (int)s_gains[0]);
+    for (int i = 1; i < (int)s_gain_count; i++) {
+        int diff = abs((int)tenths - (int)s_gains[i]);
         if (diff < best_diff) { best_diff = diff; best = i; }
     }
     return best;
@@ -725,7 +785,7 @@ static int gain_find_idx(uint16_t tenths) {
 // Apply the current gain index to the hardware
 static void gain_apply_now(void) {
     if (rtldev) {
-        rtlsdr_set_tuner_gain(rtldev, R820T_GAINS[s_gain_idx]);
+        rtlsdr_set_tuner_gain(rtldev, s_gains[s_gain_idx]);
     }
 }
 
@@ -757,7 +817,7 @@ void adsb_set_gain(int mode, uint16_t gain_tenths) {
         s_gain_pos_rate_ema = 0.0f;
         s_gain_cooldown = 0;
         s_gain_step_dir = 0;
-        s_gain_ceiling = R820T_GAIN_COUNT;
+        s_gain_ceiling = s_gain_count;
         s_gain_low_err_count = 0;
         s_gain_ceiling_strikes = 0;
         s_gain_ceiling_age = 0;
@@ -768,14 +828,14 @@ void adsb_set_gain(int mode, uint16_t gain_tenths) {
         s_gain_win_pos = 0;
         memset((void *)s_gain_profile, 0, sizeof(s_gain_profile));
         memset((void *)s_gain_profile_samples, 0, sizeof(s_gain_profile_samples));
-        s_gain_idx = R820T_GAIN_COUNT - 1; // start at max
+        s_gain_idx = s_gain_count - 1; // start at max
         s_gain_pending = true;  // deferred — USB task will apply
         s_gl_req = GL_REQ_RESTART_MAX;
         if (s_sweep_running) s_sweep_req = -2;
         g_settings.adsb_gain_mode = 0;
         char _ts[32]; log_format_timestamp(_ts, sizeof(_ts));
         serial_console_print("%sGAIN: Switched to adaptive gain (starting at %.1f dB, phase 1)\n",
-                             _ts, R820T_GAINS[s_gain_idx] / 10.0);
+                             _ts, s_gains[s_gain_idx] / 10.0);
     } else {
         // Manual (fixed)
         s_gain_auto = false;
@@ -783,12 +843,12 @@ void adsb_set_gain(int mode, uint16_t gain_tenths) {
         s_gl_req = GL_REQ_RESTART_KEEP;   // a fresh window at the new gain
         if (s_sweep_running) s_sweep_req = -2;
         g_settings.adsb_gain_mode = 1;
-        g_settings.adsb_gain_tenths = R820T_GAINS[s_gain_idx];
+        g_settings.adsb_gain_tenths = s_gains[s_gain_idx];
         s_gain_pending = true;  // deferred — USB task will apply
         char _ts[32]; log_format_timestamp(_ts, sizeof(_ts));
         serial_console_print("%sGAIN: Set manual gain: %.1f dB (step %d/%d)\n",
-                             _ts, R820T_GAINS[s_gain_idx] / 10.0,
-                             s_gain_idx, (int)R820T_GAIN_COUNT - 1);
+                             _ts, s_gains[s_gain_idx] / 10.0,
+                             s_gain_idx, (int)s_gain_count - 1);
     }
     g_settings_save_pending = true;
 }
@@ -823,7 +883,7 @@ void adsb_gain_restart(void) {
     s_gain_pos_rate_ema = 0.0f;
     s_gain_cooldown = 0;
     s_gain_step_dir = 0;
-    s_gain_ceiling = R820T_GAIN_COUNT;
+    s_gain_ceiling = s_gain_count;
     s_gain_low_err_count = 0;
     s_gain_ceiling_strikes = 0;
     s_gain_ceiling_age = 0;
@@ -838,7 +898,7 @@ void adsb_gain_restart(void) {
 
     char _ts[32]; log_format_timestamp(_ts, sizeof(_ts));
     serial_console_print("%sGAIN: Restart from %.1f dB — re-entering phase 1\n",
-                         _ts, R820T_GAINS[old_idx] / 10.0);
+                         _ts, s_gains[old_idx] / 10.0);
 }
 
 // Target dB reductions for phase 1 proportional response (in tenths of dB).
@@ -857,22 +917,22 @@ void adsb_gain_restart(void) {
 
 // Find the gain index closest to (current - reduction_tenths), clamped to floor.
 // Returns the index whose gain value is nearest to the target without going
-// below GAIN_FLOOR_IDX.  Always moves at least 1 step if above floor.
+// below s_gain_floor_idx.  Always moves at least 1 step if above floor.
 static int gain_idx_for_db_drop(int current_idx, int reduction_tenths) {
-    int target_val = R820T_GAINS[current_idx] - reduction_tenths;
-    if (target_val < (int)R820T_GAINS[GAIN_FLOOR_IDX]) target_val = R820T_GAINS[GAIN_FLOOR_IDX];
+    int target_val = s_gains[current_idx] - reduction_tenths;
+    if (target_val < (int)s_gains[s_gain_floor_idx]) target_val = s_gains[s_gain_floor_idx];
 
-    int best_idx = GAIN_FLOOR_IDX;
-    int best_dist = abs((int)R820T_GAINS[GAIN_FLOOR_IDX] - target_val);
-    for (int i = GAIN_FLOOR_IDX + 1; i < current_idx; i++) {
-        int dist = abs((int)R820T_GAINS[i] - target_val);
+    int best_idx = s_gain_floor_idx;
+    int best_dist = abs((int)s_gains[s_gain_floor_idx] - target_val);
+    for (int i = s_gain_floor_idx + 1; i < current_idx; i++) {
+        int dist = abs((int)s_gains[i] - target_val);
         if (dist < best_dist) {
             best_dist = dist;
             best_idx = i;
         }
     }
     // Ensure we always move at least 1 step
-    if (best_idx >= current_idx && current_idx > GAIN_FLOOR_IDX) {
+    if (best_idx >= current_idx && current_idx > s_gain_floor_idx) {
         best_idx = current_idx - 1;
     }
     return best_idx;
@@ -880,16 +940,16 @@ static int gain_idx_for_db_drop(int current_idx, int reduction_tenths) {
 
 // Find the gain index closest to (current + raise_tenths), clamped to max.
 // Returns the index whose gain value is nearest to the target without going
-// above R820T_GAIN_COUNT-1.  Always moves at least 1 step if below max.
+// above s_gain_count-1.  Always moves at least 1 step if below max.
 static int gain_idx_for_db_raise(int current_idx, int raise_tenths) {
-    int max_idx = (int)R820T_GAIN_COUNT - 1;
-    int target_val = R820T_GAINS[current_idx] + raise_tenths;
-    if (target_val > (int)R820T_GAINS[max_idx]) target_val = R820T_GAINS[max_idx];
+    int max_idx = (int)s_gain_count - 1;
+    int target_val = s_gains[current_idx] + raise_tenths;
+    if (target_val > (int)s_gains[max_idx]) target_val = s_gains[max_idx];
 
     int best_idx = max_idx;
-    int best_dist = abs((int)R820T_GAINS[max_idx] - target_val);
+    int best_dist = abs((int)s_gains[max_idx] - target_val);
     for (int i = current_idx + 1; i < max_idx; i++) {
-        int dist = abs((int)R820T_GAINS[i] - target_val);
+        int dist = abs((int)s_gains[i] - target_val);
         if (dist < best_dist) {
             best_dist = dist;
             best_idx = i;
@@ -931,14 +991,14 @@ static void gain_evaluate(mode_s_t *st) {
     if (total == 0) {
         // Zero messages: might be deaf, or just no traffic.
         // P1: step up — try to find signal. P2: hold — we were working, wait it out.
-        if (s_gain_phase == 1 && s_gain_idx + 1 < (int)R820T_GAIN_COUNT
+        if (s_gain_phase == 1 && s_gain_idx + 1 < (int)s_gain_count
             && s_gain_idx + 1 < s_gain_ceiling) {
             s_gain_idx++;
             s_gain_stable_count = 0;
             gain_apply();
             char _ts[32]; log_format_timestamp(_ts, sizeof(_ts));
             serial_console_print("%sGAIN: [P1] Up: %.1f dB (no messages — increasing sensitivity)\n",
-                                 _ts, R820T_GAINS[s_gain_idx] / 10.0);
+                                 _ts, s_gains[s_gain_idx] / 10.0);
         }
         return;
     }
@@ -981,7 +1041,7 @@ static void gain_evaluate(mode_s_t *st) {
         bool can_reduce = (ok >= GAIN_MIN_OK_FOR_STATS
                            && avg_signal >= GAIN_MIN_SIG_FOR_DOWN);
 
-        if (err_rate > 0.90f && s_gain_idx > GAIN_FLOOR_IDX && can_reduce) {
+        if (err_rate > 0.90f && s_gain_idx > s_gain_floor_idx && can_reduce) {
             // Near-total garbage — drop ~6 dB (power ÷ 4)
             int new_idx = gain_idx_for_db_drop(s_gain_idx, GAIN_DB_DROP_EXTREME);
             s_gain_idx = new_idx;
@@ -991,11 +1051,11 @@ static void gain_evaluate(mode_s_t *st) {
             gain_apply();
             char _ts[32]; log_format_timestamp(_ts, sizeof(_ts));
             serial_console_print("%sGAIN: [P1] Down: %.1f → %.1f dB (−%.1f dB, err=%.0f%%, pos=%.1f/s, ok=%lu, sig=%lu delta=%lu)\n",
-                                 _ts, R820T_GAINS[old_idx] / 10.0, R820T_GAINS[s_gain_idx] / 10.0,
-                                 (R820T_GAINS[old_idx] - R820T_GAINS[s_gain_idx]) / 10.0,
+                                 _ts, s_gains[old_idx] / 10.0, s_gains[s_gain_idx] / 10.0,
+                                 (s_gains[old_idx] - s_gains[s_gain_idx]) / 10.0,
                                  err_rate * 100, pos_rate, (unsigned long)ok,
                                  (unsigned long)avg_signal, (unsigned long)avg_delta);
-        } else if (err_rate > 0.80f && s_gain_idx > GAIN_FLOOR_IDX && can_reduce) {
+        } else if (err_rate > 0.80f && s_gain_idx > s_gain_floor_idx && can_reduce) {
             // Severe clipping — drop ~4.5 dB (power ÷ 2.8)
             int new_idx = gain_idx_for_db_drop(s_gain_idx, GAIN_DB_DROP_SEVERE);
             s_gain_idx = new_idx;
@@ -1005,11 +1065,11 @@ static void gain_evaluate(mode_s_t *st) {
             gain_apply();
             char _ts[32]; log_format_timestamp(_ts, sizeof(_ts));
             serial_console_print("%sGAIN: [P1] Down: %.1f → %.1f dB (−%.1f dB, err=%.0f%%, pos=%.1f/s, ok=%lu, sig=%lu delta=%lu)\n",
-                                 _ts, R820T_GAINS[old_idx] / 10.0, R820T_GAINS[s_gain_idx] / 10.0,
-                                 (R820T_GAINS[old_idx] - R820T_GAINS[s_gain_idx]) / 10.0,
+                                 _ts, s_gains[old_idx] / 10.0, s_gains[s_gain_idx] / 10.0,
+                                 (s_gains[old_idx] - s_gains[s_gain_idx]) / 10.0,
                                  err_rate * 100, pos_rate, (unsigned long)ok,
                                  (unsigned long)avg_signal, (unsigned long)avg_delta);
-        } else if (err_rate > GAIN_ERR_SEVERE && s_gain_idx > GAIN_FLOOR_IDX && can_reduce) {
+        } else if (err_rate > GAIN_ERR_SEVERE && s_gain_idx > s_gain_floor_idx && can_reduce) {
             // Significant clipping (67-80%) — drop ~3 dB
             int new_idx = gain_idx_for_db_drop(s_gain_idx, GAIN_DB_DROP_MODERATE);
             s_gain_idx = new_idx;
@@ -1019,11 +1079,11 @@ static void gain_evaluate(mode_s_t *st) {
             gain_apply();
             char _ts[32]; log_format_timestamp(_ts, sizeof(_ts));
             serial_console_print("%sGAIN: [P1] Down: %.1f → %.1f dB (−%.1f dB, err=%.0f%%, pos=%.1f/s, ok=%lu, sig=%lu delta=%lu)\n",
-                                 _ts, R820T_GAINS[old_idx] / 10.0, R820T_GAINS[s_gain_idx] / 10.0,
-                                 (R820T_GAINS[old_idx] - R820T_GAINS[s_gain_idx]) / 10.0,
+                                 _ts, s_gains[old_idx] / 10.0, s_gains[s_gain_idx] / 10.0,
+                                 (s_gains[old_idx] - s_gains[s_gain_idx]) / 10.0,
                                  err_rate * 100, pos_rate, (unsigned long)ok,
                                  (unsigned long)avg_signal, (unsigned long)avg_delta);
-        } else if (err_rate > gain_err_high() && s_gain_idx > GAIN_FLOOR_IDX && can_reduce) {
+        } else if (err_rate > gain_err_high() && s_gain_idx > s_gain_floor_idx && can_reduce) {
             // Saturation starting (50-67%) — drop ~1.5 dB only if good message count holds
             // Fix: use ok count (good CRC messages) not pos_rate — pos_rate is confounded
             // by traffic changes (aircraft entering/leaving range between windows).
@@ -1036,20 +1096,20 @@ static void gain_evaluate(mode_s_t *st) {
                 gain_apply();
                 char _ts[32]; log_format_timestamp(_ts, sizeof(_ts));
                 serial_console_print("%sGAIN: [P1] Down: %.1f → %.1f dB (−%.1f dB, err=%.0f%%, ok=%lu, prev_ok=%lu, pos=%.1f/s, sig=%lu delta=%lu)\n",
-                                     _ts, R820T_GAINS[old_idx] / 10.0, R820T_GAINS[s_gain_idx] / 10.0,
-                                     (R820T_GAINS[old_idx] - R820T_GAINS[s_gain_idx]) / 10.0,
+                                     _ts, s_gains[old_idx] / 10.0, s_gains[s_gain_idx] / 10.0,
+                                     (s_gains[old_idx] - s_gains[s_gain_idx]) / 10.0,
                                      err_rate * 100, (unsigned long)ok, (unsigned long)s_gain_p1_prev_ok, pos_rate,
                                      (unsigned long)avg_signal, (unsigned long)avg_delta);
             } else {
                 // Good messages dropped >20% — we're losing real aircraft, hold
                 char _ts[32]; log_format_timestamp(_ts, sizeof(_ts));
                 serial_console_print("%sGAIN: [P1] Holding %.1f dB — ok dropped (err=%.0f%%, ok=%lu, prev_ok=%lu, pos=%.1f/s, sig=%lu delta=%lu)\n",
-                                     _ts, R820T_GAINS[s_gain_idx] / 10.0, err_rate * 100,
+                                     _ts, s_gains[s_gain_idx] / 10.0, err_rate * 100,
                                      (unsigned long)ok, (unsigned long)s_gain_p1_prev_ok, pos_rate,
                                      (unsigned long)avg_signal, (unsigned long)avg_delta);
                 s_gain_p1_last_was_up = false;
             }
-        } else if (err_rate < gain_err_low() && s_gain_idx < (int)R820T_GAIN_COUNT - 1
+        } else if (err_rate < gain_err_low() && s_gain_idx < (int)s_gain_count - 1
                    && s_gain_p1_up_suppress == 0) {
             // Low error (<40%) — we're deaf to distant aircraft, step up
             // If last action was also a step-up that improved ok count and
@@ -1065,8 +1125,8 @@ static void gain_evaluate(mode_s_t *st) {
                 gain_apply();
                 char _ts[32]; log_format_timestamp(_ts, sizeof(_ts));
                 serial_console_print("%sGAIN: [P1] Up (accel): %.1f → %.1f dB (+%.1f dB, err=%.0f%%, ok=%lu, prev_ok=%lu, pos=%.1f/s, sig=%lu delta=%lu)\n",
-                                     _ts, R820T_GAINS[old_idx] / 10.0, R820T_GAINS[s_gain_idx] / 10.0,
-                                     (R820T_GAINS[s_gain_idx] - R820T_GAINS[old_idx]) / 10.0,
+                                     _ts, s_gains[old_idx] / 10.0, s_gains[s_gain_idx] / 10.0,
+                                     (s_gains[s_gain_idx] - s_gains[old_idx]) / 10.0,
                                      err_rate * 100, (unsigned long)ok, (unsigned long)s_gain_p1_prev_ok, pos_rate,
                                      (unsigned long)avg_signal, (unsigned long)avg_delta);
             } else if (s_gain_p1_last_was_up && s_gain_p1_prev_ok > 0
@@ -1087,8 +1147,8 @@ static void gain_evaluate(mode_s_t *st) {
                 gain_apply();
                 char _ts[32]; log_format_timestamp(_ts, sizeof(_ts));
                 serial_console_print("%sGAIN: [P1] Up: %.1f → %.1f dB (+%.1f dB, err=%.0f%%, ok=%lu, prev_ok=%lu, pos=%.1f/s, sig=%lu delta=%lu)\n",
-                                     _ts, R820T_GAINS[old_idx] / 10.0, R820T_GAINS[s_gain_idx] / 10.0,
-                                     (R820T_GAINS[s_gain_idx] - R820T_GAINS[old_idx]) / 10.0,
+                                     _ts, s_gains[old_idx] / 10.0, s_gains[s_gain_idx] / 10.0,
+                                     (s_gains[s_gain_idx] - s_gains[old_idx]) / 10.0,
                                      err_rate * 100, (unsigned long)ok, (unsigned long)s_gain_p1_prev_ok, pos_rate,
                                      (unsigned long)avg_signal, (unsigned long)avg_delta);
             }
@@ -1097,10 +1157,10 @@ static void gain_evaluate(mode_s_t *st) {
 
         // Log when high error was blocked by weak signal gate
         if (!changed && !can_reduce && err_rate > gain_err_high()
-            && s_gain_idx > GAIN_FLOOR_IDX) {
+            && s_gain_idx > s_gain_floor_idx) {
             char _ts[32]; log_format_timestamp(_ts, sizeof(_ts));
             serial_console_print("%sGAIN: [P1] Holding %.1f dB — err=%.0f%% but weak signals (ok=%lu, sig=%lu delta=%lu)\n",
-                                 _ts, R820T_GAINS[s_gain_idx] / 10.0, err_rate * 100,
+                                 _ts, s_gains[s_gain_idx] / 10.0, err_rate * 100,
                                  (unsigned long)ok, (unsigned long)avg_signal, (unsigned long)avg_delta);
         }
 
@@ -1119,7 +1179,7 @@ static void gain_evaluate(mode_s_t *st) {
                 s_gain_pos_rate_ema = pos_rate;
                 s_gain_cooldown = 0;
                 s_gain_step_dir = 0;
-                s_gain_ceiling = R820T_GAIN_COUNT;
+                s_gain_ceiling = s_gain_count;
                 s_gain_low_err_count = 0;
                 s_gain_ceiling_strikes = 0;
                 s_gain_ceiling_age = 0;
@@ -1129,7 +1189,7 @@ static void gain_evaluate(mode_s_t *st) {
                 s_gain_floor_age = 0;
                 char _ts[32]; log_format_timestamp(_ts, sizeof(_ts));
                 serial_console_print("%sGAIN: Converged at %.1f dB (err=%.0f%%, pos=%.1f/s, range=%.0fnm, sig=%lu delta=%lu) → steady-state\n",
-                                     _ts, R820T_GAINS[s_gain_idx] / 10.0, err_rate * 100, pos_rate, s_max_range_nm,
+                                     _ts, s_gains[s_gain_idx] / 10.0, err_rate * 100, pos_rate, s_max_range_nm,
                                      (unsigned long)avg_signal, (unsigned long)avg_delta);
             }
         }
@@ -1156,7 +1216,7 @@ static void gain_evaluate(mode_s_t *st) {
         // Gate on ok count: don't teach the profile "this gain produces nothing"
         // when there's simply no traffic.
         int gi = s_gain_idx;
-        if (ok >= GAIN_MIN_OK_FOR_STATS && gi >= 0 && gi < (int)R820T_GAIN_COUNT) {
+        if (ok >= GAIN_MIN_OK_FOR_STATS && gi >= 0 && gi < (int)s_gain_count) {
             if (s_gain_profile_samples[gi] == 0) {
                 s_gain_profile[gi] = pos_rate; // seed
             } else {
@@ -1186,7 +1246,7 @@ static void gain_evaluate(mode_s_t *st) {
                 s_gain_p1_prev_ok = 0;
                 s_gain_p1_last_was_up = false;
                 s_gain_p1_up_suppress = 0;
-                s_gain_ceiling = R820T_GAIN_COUNT;
+                s_gain_ceiling = s_gain_count;
                 s_gain_low_err_count = 0;
                 s_gain_ceiling_strikes = 0;
                 s_gain_ceiling_age = 0;
@@ -1202,12 +1262,12 @@ static void gain_evaluate(mode_s_t *st) {
         }
 
         // ── Soft ceiling expiry: sustained low error OR hard time cap ──
-        if (s_gain_ceiling < (int)R820T_GAIN_COUNT) {
+        if (s_gain_ceiling < (int)s_gain_count) {
             s_gain_ceiling_age++;
 
             // Hard time cap — always retry after 20 minutes regardless
             if (s_gain_ceiling_age >= GAIN_CEILING_MAX_WIN) {
-                s_gain_ceiling = R820T_GAIN_COUNT;
+                s_gain_ceiling = s_gain_count;
                 s_gain_low_err_count = 0;
                 s_gain_ceiling_strikes = 0;
                 s_gain_ceiling_age = 0;
@@ -1220,8 +1280,8 @@ static void gain_evaluate(mode_s_t *st) {
         if (s_gain_err_ema < gain_err_very_low()) {
             s_gain_low_err_count++;
             if (s_gain_low_err_count >= GAIN_CEILING_CLEAR_WIN &&
-                s_gain_ceiling < (int)R820T_GAIN_COUNT) {
-                s_gain_ceiling = R820T_GAIN_COUNT;
+                s_gain_ceiling < (int)s_gain_count) {
+                s_gain_ceiling = s_gain_count;
                 s_gain_low_err_count = 0;
                 s_gain_ceiling_strikes = 0;
                 s_gain_ceiling_age = 0;
@@ -1270,7 +1330,7 @@ static void gain_evaluate(mode_s_t *st) {
             s_gain_cooldown--;
             char _ts[32]; log_format_timestamp(_ts, sizeof(_ts));
             serial_console_print("%sGAIN: [P2] Settling: %.1f dB, EMA err=%.0f%%, pos=%.1f/s, range=%.0fnm, sig=%lu delta=%lu (cooldown %d)\n",
-                                 _ts, R820T_GAINS[s_gain_idx] / 10.0,
+                                 _ts, s_gains[s_gain_idx] / 10.0,
                                  s_gain_err_ema * 100, s_gain_pos_rate_ema,
                                  s_max_range_nm, (unsigned long)avg_signal, (unsigned long)avg_delta,
                                  s_gain_cooldown);
@@ -1300,7 +1360,7 @@ static void gain_evaluate(mode_s_t *st) {
                     s_gain_cooldown = GAIN_P2_COOLDOWN;
                     char _ts[32]; log_format_timestamp(_ts, sizeof(_ts));
                     serial_console_print("%sGAIN: [P2] Holding %.1f dB — throughput %+.0f%% but traffic shifted (sig %lu → %lu, no strike)\n",
-                                         _ts, R820T_GAINS[s_gain_idx] / 10.0, change * 100,
+                                         _ts, s_gains[s_gain_idx] / 10.0, change * 100,
                                          (unsigned long)s_gain_pre_step_signal, (unsigned long)avg_signal);
                     return;
                 }
@@ -1322,20 +1382,20 @@ static void gain_evaluate(mode_s_t *st) {
                         s_gain_floor = s_gain_idx;
                         s_gain_floor_age = 0;
                     }
-                    if (s_gain_idx < (int)R820T_GAIN_COUNT - 1) s_gain_idx++;
+                    if (s_gain_idx < (int)s_gain_count - 1) s_gain_idx++;
                 }
                 s_gain_cooldown = GAIN_P2_COOLDOWN;
                 s_gain_step_dir = 0;
                 gain_apply();
                 // Build status suffix
                 const char *sfx = "";
-                if (s_gain_ceiling < (int)R820T_GAIN_COUNT) sfx = ", ceiling set";
+                if (s_gain_ceiling < (int)s_gain_count) sfx = ", ceiling set";
                 else if (s_gain_ceiling_strikes > 0) sfx = ", ceiling strike";
                 else if (s_gain_floor >= 0) sfx = ", floor set";
                 else if (s_gain_floor_strikes > 0) sfx = ", floor strike";
                 char _ts[32]; log_format_timestamp(_ts, sizeof(_ts));
                 serial_console_print("%sGAIN: [P2] Reverted: %.1f → %.1f dB (throughput %+.0f%%, pos=%.1f/s, range=%.0fnm, sig=%lu delta=%lu%s)\n",
-                                     _ts, R820T_GAINS[bad_idx] / 10.0, R820T_GAINS[s_gain_idx] / 10.0,
+                                     _ts, s_gains[bad_idx] / 10.0, s_gains[s_gain_idx] / 10.0,
                                      change * 100, s_gain_pos_rate_ema, s_max_range_nm,
                                      (unsigned long)avg_signal, (unsigned long)avg_delta, sfx);
                 return;
@@ -1345,7 +1405,7 @@ static void gain_evaluate(mode_s_t *st) {
                 s_gain_floor_strikes = 0;
                 char _ts[32]; log_format_timestamp(_ts, sizeof(_ts));
                 serial_console_print("%sGAIN: [P2] Confirmed: %.1f dB (throughput %+.0f%%, pos=%.1f/s, range=%.0fnm, sig=%lu delta=%lu)\n",
-                                     _ts, R820T_GAINS[s_gain_idx] / 10.0, change * 100, s_gain_pos_rate_ema, s_max_range_nm,
+                                     _ts, s_gains[s_gain_idx] / 10.0, change * 100, s_gain_pos_rate_ema, s_max_range_nm,
                                      (unsigned long)avg_signal, (unsigned long)avg_delta);
                 s_gain_step_dir = 0;
                 // Let the new level settle before profile gets a vote
@@ -1365,7 +1425,7 @@ static void gain_evaluate(mode_s_t *st) {
             prof_threshold = best_rate + GAIN_PROFILE_MIN_DELTA;
 
         // Look one step up (if below ceiling and not at max)
-        if (s_gain_idx + 1 < (int)R820T_GAIN_COUNT && s_gain_idx + 1 < s_gain_ceiling) {
+        if (s_gain_idx + 1 < (int)s_gain_count && s_gain_idx + 1 < s_gain_ceiling) {
             int up = s_gain_idx + 1;
             if (s_gain_profile_samples[up] >= GAIN_PROFILE_MIN_WIN
                 && s_gain_profile[up] > prof_threshold) {
@@ -1374,7 +1434,7 @@ static void gain_evaluate(mode_s_t *st) {
             }
         }
         // Look one step down (if above hard floor and soft floor)
-        if (s_gain_idx - 1 >= GAIN_FLOOR_IDX && s_gain_idx - 1 > s_gain_floor) {
+        if (s_gain_idx - 1 >= s_gain_floor_idx && s_gain_idx - 1 > s_gain_floor) {
             int dn = s_gain_idx - 1;
             if (s_gain_profile_samples[dn] >= GAIN_PROFILE_MIN_WIN
                 && s_gain_profile[dn] > prof_threshold) {
@@ -1393,14 +1453,14 @@ static void gain_evaluate(mode_s_t *st) {
             gain_apply();
             char _ts[32]; log_format_timestamp(_ts, sizeof(_ts));
             serial_console_print("%sGAIN: [P2] Probing: %.1f → %.1f dB (profile: %.1f/s vs current %.1f/s, sig=%lu delta=%lu)\n",
-                                 _ts, R820T_GAINS[old_idx] / 10.0, R820T_GAINS[s_gain_idx] / 10.0,
+                                 _ts, s_gains[old_idx] / 10.0, s_gains[s_gain_idx] / 10.0,
                                  best_rate, s_gain_pos_rate_ema,
                                  (unsigned long)avg_signal, (unsigned long)avg_delta);
             return;
         }
 
         // No profile hint — use error rate heuristics for exploration
-        if (s_gain_err_ema > gain_err_high() && s_gain_idx > GAIN_FLOOR_IDX
+        if (s_gain_err_ema > gain_err_high() && s_gain_idx > s_gain_floor_idx
             && s_gain_idx - 1 > s_gain_floor
             && ok >= GAIN_MIN_OK_FOR_STATS && avg_signal >= GAIN_MIN_SIG_FOR_DOWN) {
             // Saturating (>50%) with strong signals — try stepping down
@@ -1412,11 +1472,11 @@ static void gain_evaluate(mode_s_t *st) {
             gain_apply();
             char _ts[32]; log_format_timestamp(_ts, sizeof(_ts));
             serial_console_print("%sGAIN: [P2] Exploring down: %.1f → %.1f dB (EMA err=%.0f%%, pos=%.1f/s, range=%.0fnm, sig=%lu delta=%lu)\n",
-                                 _ts, R820T_GAINS[old_idx] / 10.0, R820T_GAINS[s_gain_idx] / 10.0,
+                                 _ts, s_gains[old_idx] / 10.0, s_gains[s_gain_idx] / 10.0,
                                  s_gain_err_ema * 100, s_gain_pos_rate_ema, s_max_range_nm,
                                  (unsigned long)avg_signal, (unsigned long)avg_delta);
         } else if (s_gain_err_ema < gain_err_low()
-                   && s_gain_idx < (int)R820T_GAIN_COUNT - 1
+                   && s_gain_idx < (int)s_gain_count - 1
                    && s_gain_idx + 1 < s_gain_ceiling) {
             // Below target band — graduated step-up based on how far below
             int raise_tenths;
@@ -1433,7 +1493,7 @@ static void gain_evaluate(mode_s_t *st) {
             // Clamp to ceiling
             if (new_idx >= s_gain_ceiling) new_idx = s_gain_ceiling - 1;
             if (new_idx <= s_gain_idx) new_idx = s_gain_idx + 1; // always move at least 1
-            if (new_idx < (int)R820T_GAIN_COUNT && new_idx < s_gain_ceiling) {
+            if (new_idx < (int)s_gain_count && new_idx < s_gain_ceiling) {
                 s_gain_pre_step_pos_rate = s_gain_pos_rate_ema;
                 s_gain_pre_step_signal = avg_signal;
                 s_gain_step_dir = 1;
@@ -1442,8 +1502,8 @@ static void gain_evaluate(mode_s_t *st) {
                 gain_apply();
                 char _ts[32]; log_format_timestamp(_ts, sizeof(_ts));
                 serial_console_print("%sGAIN: [P2] Exploring up: %.1f → %.1f dB (+%.1f dB, EMA err=%.0f%%, pos=%.1f/s, range=%.0fnm, sig=%lu delta=%lu)\n",
-                                     _ts, R820T_GAINS[old_idx] / 10.0, R820T_GAINS[s_gain_idx] / 10.0,
-                                     (R820T_GAINS[s_gain_idx] - R820T_GAINS[old_idx]) / 10.0,
+                                     _ts, s_gains[old_idx] / 10.0, s_gains[s_gain_idx] / 10.0,
+                                     (s_gains[s_gain_idx] - s_gains[old_idx]) / 10.0,
                                      s_gain_err_ema * 100, s_gain_pos_rate_ema, s_max_range_nm,
                                      (unsigned long)avg_signal, (unsigned long)avg_delta);
             }
@@ -1454,14 +1514,14 @@ static void gain_evaluate(mode_s_t *st) {
             extern device_settings_t g_settings;
             char _ts[32]; log_format_timestamp(_ts, sizeof(_ts));
             const char *bounds = "";
-            if (s_gain_ceiling < (int)R820T_GAIN_COUNT && s_gain_floor >= 0)
+            if (s_gain_ceiling < (int)s_gain_count && s_gain_floor >= 0)
                 bounds = ", bounds: ceiling+floor set";
-            else if (s_gain_ceiling < (int)R820T_GAIN_COUNT)
+            else if (s_gain_ceiling < (int)s_gain_count)
                 bounds = ", bounds: ceiling set";
             else if (s_gain_floor >= 0)
                 bounds = ", bounds: floor set";
             serial_console_print("%sGAIN: [P2] Steady: %.1f dB, EMA err=%.0f%%, pos=%.1f/s, range=%.0fnm, sig=%lu delta=%lu, band=%d-%d%%%s\n",
-                                 _ts, R820T_GAINS[s_gain_idx] / 10.0,
+                                 _ts, s_gains[s_gain_idx] / 10.0,
                                  s_gain_err_ema * 100, s_gain_pos_rate_ema,
                                  s_max_range_nm,
                                  (unsigned long)avg_signal, (unsigned long)avg_delta,
@@ -1567,7 +1627,7 @@ static void gain_sweep_end(int64_t now, const char *how, bool restore)
     }
     char _ts[32]; log_format_timestamp(_ts, sizeof(_ts));
     adsb_logq_printf("%sGAIN: [Sweep] %s; now at %.1f dB (%s)\n", _ts, how,
-                     R820T_GAINS[s_gain_idx] / 10.0, s_gain_auto ? "adaptive" : "manual");
+                     s_gains[s_gain_idx] / 10.0, s_gain_auto ? "adaptive" : "manual");
 }
 
 // One step of a sweep. Returns true while the sweep owns the gain.
@@ -1580,13 +1640,13 @@ static bool gain_sweep_tick(mode_s_t *st, int64_t now)
             s_sweep.active = true;
             s_sweep_running = true;
             s_sweep.saved_idx = s_gain_idx;
-            s_sweep.idx = (int)R820T_GAIN_COUNT - 1;
+            s_sweep.idx = (int)s_gain_count - 1;
             s_sweep.dwell_us = (int64_t)req * 1000000LL;
             gain_level_set(s_sweep.idx, now);
             char _ts[32]; log_format_timestamp(_ts, sizeof(_ts));
             adsb_logq_printf("%sGAIN: [Sweep] %d steps from %.1f down to %.1f dB, %ld s each; `gain sweep stop` ends it\n",
-                             _ts, (int)R820T_GAIN_COUNT - GAIN_FLOOR_IDX, R820T_GAINS[R820T_GAIN_COUNT - 1] / 10.0,
-                             R820T_GAINS[GAIN_FLOOR_IDX] / 10.0, (long)req);
+                             _ts, (int)s_gain_count - s_gain_floor_idx, s_gains[s_gain_count - 1] / 10.0,
+                             s_gains[s_gain_floor_idx] / 10.0, (long)req);
             return true;
         }
         if (req < 0 && s_sweep.active) {
@@ -1616,11 +1676,11 @@ static bool gain_sweep_tick(mode_s_t *st, int64_t now)
         float err = gain_ctl_err(&o);
         char _ts[32]; log_format_timestamp(_ts, sizeof(_ts));
         adsb_logq_printf("%sGAIN: [Sweep] %.1f dB: %.1f msg/s, ES %.1f/s, pos=%.1f/s, err=%.0f%%, sig=%lu delta=%lu, %s\n",
-                         _ts, R820T_GAINS[s_sweep.idx] / 10.0, (double)(o.ok / secs), (double)(o.es_ok / secs),
+                         _ts, s_gains[s_sweep.idx] / 10.0, (double)(o.ok / secs), (double)(o.es_ok / secs),
                          (double)(o.pos / secs), (double)(err < 0 ? 0.0f : err * 100.0f),
                          (unsigned long)o.avg_signal, (unsigned long)o.avg_delta, lv);
     }
-    if (s_sweep.idx > GAIN_FLOOR_IDX) {
+    if (s_sweep.idx > s_gain_floor_idx) {
         s_sweep.idx--;
         gain_level_set(s_sweep.idx, now);
         return true;
@@ -1675,7 +1735,7 @@ static void gain_level_tick(mode_s_t *st)
         s_gain_pos_rate_ema = o.pos / secs;
         char _ts[32]; log_format_timestamp(_ts, sizeof(_ts));
         adsb_logq_printf("%sGAIN: [Manual] %.1f dB, err=%.0f%%, pos=%.1f/s, range=%.0fnm, sig=%lu delta=%lu, %s\n",
-                         _ts, R820T_GAINS[s_gain_idx] / 10.0, (double)(err < 0 ? 0.0f : err * 100.0f),
+                         _ts, s_gains[s_gain_idx] / 10.0, (double)(err < 0 ? 0.0f : err * 100.0f),
                          (double)(o.pos / secs), s_max_range_nm,
                          (unsigned long)o.avg_signal, (unsigned long)o.avg_delta, lv);
         s_gain_last_eval = now;
@@ -3537,7 +3597,7 @@ static void adsb_decode_task(void *arg)
                 s_manual_hb_delta = state.stat_delta_sum;
                 char _ts[32]; log_format_timestamp(_ts, sizeof(_ts));
                 serial_console_print("%sGAIN: [Manual] %.1f dB, err=%.0f%%, pos=%.1f/s, range=%.0fnm, sig=%lu delta=%lu\n",
-                                     _ts, R820T_GAINS[s_gain_idx] / 10.0,
+                                     _ts, s_gains[s_gain_idx] / 10.0,
                                      err * 100, pos_rate, s_max_range_nm,
                                      (unsigned long)hb_avg_sig, (unsigned long)hb_avg_del);
             }
@@ -3578,6 +3638,11 @@ static void adsb_reader_task(void *arg)
         ESP_LOGI(TAG, "RTL-SDR: %s%s", model_str, force_bt ? ", bias-T forced ON" : "");
     }
 
+    // Gain steps from this tuner, before any gain is set or read below.
+    // A different kind of tuner from the last one starts the 2.4 Msps
+    // demodulator's gain loop over with its table.
+    const bool gain_table_new = gain_table_load(rtldev);
+
     r = rtlsdr_set_center_freq(rtldev, 1090000000);
     if (r < 0) fprintf(stderr, "WARNING: Failed to set center freq.\n");
     else       fprintf(stderr, "Tuned to %u Hz.\n", 1090000000);
@@ -3597,11 +3662,11 @@ static void adsb_reader_task(void *arg)
     } else {
         // Auto: start at max, let adaptive algorithm adjust
         s_gain_auto = true;
-        s_gain_idx = R820T_GAIN_COUNT - 1;
+        s_gain_idx = s_gain_count - 1;
     }
     gain_apply();
     fprintf(stderr, "Tuner gain set to %.1f dB (%s).\n",
-            R820T_GAINS[s_gain_idx] / 10.0, s_gain_auto ? "adaptive" : "manual");
+            s_gains[s_gain_idx] / 10.0, s_gain_auto ? "adaptive" : "manual");
 
     // Apply bias-T setting from NVS (default: off)
     r = rtlsdr_set_bias_tee(rtldev, g_settings.adsb_bias_tee ? 1 : 0);
@@ -3633,8 +3698,10 @@ static void adsb_reader_task(void *arg)
         // decoder fills for it: 0.7 kB of PSRAM, allocated once and kept.
         if (s_gl == NULL) {
             s_gl = heap_caps_calloc(1, sizeof(*s_gl), MALLOC_CAP_SPIRAM);
-            if (s_gl) gain_ctl_init(&s_gl->ctl, R820T_GAINS, (int)R820T_GAIN_COUNT, GAIN_FLOOR_IDX);
+            if (s_gl) gain_ctl_init(&s_gl->ctl, s_gains, (int)s_gain_count, s_gain_floor_idx);
             else ESP_LOGE(TAG, "gain loop: no memory for its %u bytes - the gain stays where it is", (unsigned)sizeof(*s_gl));
+        } else if (gain_table_new) {
+            gain_ctl_init(&s_gl->ctl, s_gains, (int)s_gain_count, s_gain_floor_idx);
         }
         if (s_gl) {
             memset(s_gl->hist, 0, sizeof(s_gl->hist));

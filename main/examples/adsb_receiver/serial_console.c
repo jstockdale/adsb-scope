@@ -3415,10 +3415,14 @@ static void dispatch_command(char *line) {
             if (st.farthest_dist_nm > 0) {
                 printf("  Max range: %.1f nm (%06lX)\n", st.farthest_dist_nm, (unsigned long)st.farthest_icao);
             }
-            printf("  R820T gain range: 0.0 – 49.6 dB (29 steps)\n");
+            {
+                const uint16_t *g; const int n = adsb_gain_steps(&g, NULL);
+                printf("  Tuner gain range: %.1f – %.1f dB (%d steps)\n", g[0] / 10.0, g[n - 1] / 10.0, n);
+            }
         } else if (strcmp(arg1, "auto") == 0) {
+            const uint16_t *g; const int n = adsb_gain_steps(&g, NULL);
             adsb_set_gain(0, 0);
-            printf("  Gain set to adaptive mode (starts at 49.6 dB, adjusts every 60s)\n");
+            printf("  Gain set to adaptive mode (starts at %.1f dB, adjusts every 60s)\n", g[n - 1] / 10.0);
         } else if (strcmp(arg1, "sweep") == 0) {
             // gain sweep [seconds per step | stop]
             extern bool adsb_gain_sweep(int seconds);
@@ -3434,10 +3438,11 @@ static void dispatch_command(char *line) {
                 } else if (!adsb_gain_sweep(secs)) {
                     printf("  error: this build's demodulator keeps no level statistics\n");
                 } else {
-                    printf("  Sweeping the gain from 49.6 dB down to 19.7 dB, %d s a step (about %d min).\n"
+                    const uint16_t *g; int fl = 0; const int n = adsb_gain_steps(&g, &fl);
+                    printf("  Sweeping the gain from %.1f dB down to %.1f dB, %d s a step (about %d min).\n"
                            "  One `GAIN: [Sweep]` line per step on the log (type `log` to watch); the gain\n"
                            "  in use now comes back afterwards. `gain sweep stop` ends it early.\n",
-                           secs, (18 * (secs + 1) + 59) / 60);
+                           g[n - 1] / 10.0, g[fl] / 10.0, secs, ((n - fl) * (secs + 1) + 59) / 60);
                 }
             }
         } else if (strcmp(arg1, "band") == 0) {
@@ -3478,13 +3483,16 @@ static void dispatch_command(char *line) {
         } else {
             // Parse dB value. (A word that is no number must not be read
             // as 0 dB, which is what atof() makes of it.)
+            // Any value in the tuner's range; the nearest step is used.
+            const uint16_t *g; const int n = adsb_gain_steps(&g, NULL);
             float db = (arg1[0] >= '0' && arg1[0] <= '9') ? atof(arg1) : -1.0f;
-            if (db < 0.0f || db > 49.6f) {
-                printf("  error: gain must be 0.0 – 49.6 dB (or 'auto', 'band', 'restart', 'sweep')\n");
+            if (db < g[0] / 10.0f || db > g[n - 1] / 10.0f) {
+                printf("  error: gain must be %.1f – %.1f dB with this tuner (or 'auto', 'band', 'restart', 'sweep')\n",
+                       g[0] / 10.0, g[n - 1] / 10.0);
             } else {
                 uint16_t tenths = (uint16_t)(db * 10 + 0.5f);
                 adsb_set_gain(1, tenths);
-                printf("  Set manual gain: %.1f dB\n", db);
+                printf("  Set manual gain: %.1f dB\n", adsb_get_stats().gain_tenths / 10.0);
             }
         }
 
