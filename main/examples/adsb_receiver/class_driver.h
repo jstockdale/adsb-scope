@@ -279,6 +279,10 @@ extern void adsb_set_gain(int mode, uint16_t gain_tenths);
 // another kind is opened.
 extern int adsb_gain_steps(const uint16_t **steps, int *floor_idx);
 
+// True while a dongle is open or being opened (between the USB host's new-device
+// event and the reader task's exit).
+extern bool adsb_usb_dongle_active(void);
+
 // Restart adaptive gain from current level — re-enters P1 without resetting to max.
 extern void adsb_gain_restart(void);
 // Hold every gain step from the highest down to the loop's floor for

@@ -4014,6 +4014,54 @@ static void usb_host_lib_task(void *arg)
 }
 
 // ============================================================
+// USB enumeration watch
+// ============================================================
+// A dongle whose first descriptor read fails (the NESDR Nano 3 does this on
+// some boots: "ENUM: ... CHECK_SHORT_DEV_DESC FAILED") is left attached but
+// never handed to the class driver, and the USB Host Library does not retry.
+// The library still counts it as a device, so "a device counted for 3 s with
+// no dongle open" means enumeration (or the dongle) got stuck. The cure that
+// works is the one `adsb off` / `adsb on` performs: uninstall and reinstall
+// the USB host, which resets the port and enumerates again. Five tries, the
+// count starting over once a dongle opens. An empty port is never touched.
+// s_adsb_ctl_lock (recursive) keeps this, the console and MSC mode from
+// stopping or starting the USB host at the same time.
+static SemaphoreHandle_t s_adsb_ctl_lock = NULL;
+
+static void adsb_ctl_lock(void)   { if (s_adsb_ctl_lock) xSemaphoreTakeRecursive(s_adsb_ctl_lock, portMAX_DELAY); }
+static void adsb_ctl_unlock(void) { if (s_adsb_ctl_lock) xSemaphoreGiveRecursive(s_adsb_ctl_lock); }
+
+#define USB_ENUM_STUCK_S   3
+#define USB_ENUM_MAX_TRIES 5
+
+static void usb_enum_watch_task(void *arg)
+{
+    int stuck_s = 0, tries = 0;
+    for (;;) {
+        vTaskDelay(pdMS_TO_TICKS(1000));
+        if (adsb_usb_dongle_active()) { stuck_s = 0; tries = 0; continue; }
+        adsb_ctl_lock();
+        usb_host_lib_info_t info;
+        const bool stuck = s_host_lib_task_hdl != NULL && s_class_driver_task_hdl != NULL &&
+                           usb_host_lib_info(&info) == ESP_OK && info.num_devices > 0 &&
+                           !adsb_usb_dongle_active();
+        if (!stuck) {
+            stuck_s = 0;
+        } else if (++stuck_s >= USB_ENUM_STUCK_S && tries < USB_ENUM_MAX_TRIES) {
+            stuck_s = 0;
+            tries++;
+            ESP_LOGW(TAG, "USB: a device is attached but no dongle opened; restarting the USB host (try %d of %d)",
+                     tries, USB_ENUM_MAX_TRIES);
+            rtlsdr_adsb_stop();
+            rtlsdr_adsb_restart();
+            if (tries == USB_ENUM_MAX_TRIES)
+                ESP_LOGE(TAG, "USB: giving up on the attached device; replug it or use `adsb off` / `adsb on`");
+        }
+        adsb_ctl_unlock();
+    }
+}
+
+// ============================================================
 // rtlsdr_adsb_start — NON-BLOCKING
 // Spawns USB host and class driver tasks, then returns.
 // The blocking event-loop from the original code is gone;
@@ -4098,6 +4146,12 @@ extern "C" void rtlsdr_adsb_start(void)
     // Lightweight watcher — handles BOOT button press to cleanly shut down USB
     xTaskCreateWithCaps(usb_quit_watcher_task, "usb_quit", 2048, NULL, 2, NULL, MALLOC_CAP_SPIRAM);
 
+    // Retries a dongle that attached but did not enumerate (see above)
+    if (s_adsb_ctl_lock == NULL) {
+        s_adsb_ctl_lock = xSemaphoreCreateRecursiveMutex();
+        xTaskCreateWithCaps(usb_enum_watch_task, "usb_enum", 4096, NULL, 2, NULL, MALLOC_CAP_SPIRAM);
+    }
+
     ESP_LOGI(TAG, "RTL-SDR ADS-B tasks started");
 }
 
@@ -4117,6 +4171,7 @@ extern "C" void rtlsdr_adsb_start(void)
  */
 void rtlsdr_adsb_stop(void)
 {
+    adsb_ctl_lock();
     ESP_LOGI(TAG, "=== Stopping RTL-SDR ADS-B USB host ===");
 
     // Step 1: Signal class driver to close devices and shut down.
@@ -4158,6 +4213,7 @@ void rtlsdr_adsb_stop(void)
     // init_adsb_dev() is idempotent and will no-op on restart.
 
     ESP_LOGI(TAG, "=== RTL-SDR ADS-B USB host stopped ===");
+    adsb_ctl_unlock();
 }
 
 /**
@@ -4172,6 +4228,7 @@ void rtlsdr_adsb_stop(void)
  */
 void rtlsdr_adsb_restart(void)
 {
+    adsb_ctl_lock();
     ESP_LOGI(TAG, "=== Restarting RTL-SDR ADS-B USB host ===");
 
     // Recreate USB host library task — installs USB host, claims PHY
@@ -4196,6 +4253,7 @@ void rtlsdr_adsb_restart(void)
     assert(ok == pdTRUE);
 
     ESP_LOGI(TAG, "=== RTL-SDR ADS-B USB host restarted ===");
+    adsb_ctl_unlock();
 }
 
 // ── Serial console wrappers (handle cold-start vs restart) ───────────
@@ -4205,8 +4263,10 @@ extern "C" bool adsb_is_stopped(void) {
 }
 
 extern "C" void adsb_start_cmd(void) {
+    adsb_ctl_lock();
     if (s_class_driver_task_hdl != NULL) {
         ESP_LOGW(TAG, "ADS-B USB host already running");
+        adsb_ctl_unlock();
         return;
     }
     if (app_event_queue != NULL) {
@@ -4217,14 +4277,17 @@ extern "C" void adsb_start_cmd(void) {
         // First time — full init with GPIO ISR, event queue, quit watcher.
         rtlsdr_adsb_start();
     }
+    adsb_ctl_unlock();
 }
 
 extern "C" void adsb_stop_cmd(void) {
+    adsb_ctl_lock();
     if (s_class_driver_task_hdl == NULL && s_host_lib_task_hdl == NULL) {
         ESP_LOGW(TAG, "ADS-B USB host is not running");
-        return;
+    } else {
+        rtlsdr_adsb_stop();
     }
-    rtlsdr_adsb_stop();
+    adsb_ctl_unlock();
 }
 
 extern "C" void *g_usb_dma_reservation;

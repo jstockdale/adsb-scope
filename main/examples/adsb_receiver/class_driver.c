@@ -854,6 +854,11 @@ void adsb_set_gain(int mode, uint16_t gain_tenths) {
 }
 
 // See class_driver.h.
+bool adsb_usb_dongle_active(void) {
+    return s_adsb_reader_task_hdl != NULL;
+}
+
+// See class_driver.h.
 bool adsb_gain_sweep(int seconds) {
     if (!ADSB_DEMOD_IS_2400) return false;
     if (seconds <= 0) {
