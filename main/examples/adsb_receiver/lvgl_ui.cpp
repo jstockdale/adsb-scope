@@ -231,7 +231,7 @@ namespace Lvgl_Ui
     const System::Win_Home_App_Icon System::_win_home_app_icon_fixed_list[] =
         {
             {"Camera", &win_home_app_icon_camera_110x110px_rgb565a8},
-            {"Setings", &win_home_app_icon_setings_110x110px_rgb565a8},
+            {"Settings", &win_home_app_icon_setings_110x110px_rgb565a8},
     };
 
     System::Win_Cit_Test_Item System::_win_cit_test_item_list[] =
@@ -1145,8 +1145,9 @@ namespace Lvgl_Ui
         }
     }
 
-    // WiFi and MQTT in the status bar, as one group:
-    //   WiFi glyph   hidden: WiFi off     grey: on, looking for a network     white: connected
+    // WiFi and MQTT in the status bar, as one group, in the status bar's colours
+    // (as GPS): green working, amber wanted but not there, hidden off.
+    //   WiFi glyph   hidden: WiFi off     amber: on, no network yet           green: connected
     //   arrow        hidden: MQTT off     amber: wanted, broker not reached   green: connected to the broker
     void System::status_bar_wifi_connect_status_update(void)
     {
@@ -1160,7 +1161,7 @@ namespace Lvgl_Ui
         else
         {
             lv_obj_remove_flag(wifi, LV_OBJ_FLAG_HIDDEN);
-            lv_obj_set_style_text_color(wifi, _net_wifi == 2 ? lv_color_white() : lv_color_hex(0x707070), (lv_style_selector_t)LV_PART_MAIN | (lv_style_selector_t)LV_STATE_DEFAULT);
+            lv_obj_set_style_text_color(wifi, _net_wifi == 2 ? lv_color_hex(0x00CC00) : lv_color_hex(0xFFAA00), (lv_style_selector_t)LV_PART_MAIN | (lv_style_selector_t)LV_STATE_DEFAULT);
         }
         if (!mqtt) return;
         if (_net_mqtt == 0 || _net_wifi == 0)
@@ -1170,7 +1171,7 @@ namespace Lvgl_Ui
         else
         {
             lv_obj_remove_flag(mqtt, LV_OBJ_FLAG_HIDDEN);
-            lv_obj_set_style_text_color(mqtt, _net_mqtt == 2 ? lv_color_hex(0x30D158) : lv_color_hex(0xFFB000), (lv_style_selector_t)LV_PART_MAIN | (lv_style_selector_t)LV_STATE_DEFAULT);
+            lv_obj_set_style_text_color(mqtt, _net_mqtt == 2 ? lv_color_hex(0x00CC00) : lv_color_hex(0xFFAA00), (lv_style_selector_t)LV_PART_MAIN | (lv_style_selector_t)LV_STATE_DEFAULT);
         }
     }
 
