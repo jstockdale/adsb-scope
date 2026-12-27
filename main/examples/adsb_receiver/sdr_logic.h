@@ -39,11 +39,12 @@ typedef enum {
     USB_ENUM_GIVE_UP,   // the last try did not help: say so, once
 } usb_enum_action_t;
 
-// A dongle is open: everything starts over.
+// Everything starts over (a dongle is open; the task calls it without the lock).
 void usb_enum_watch_reset(usb_enum_watch_t *w);
 
 // One second of the watch. host_up: the USB host and class driver tasks run;
-// attached: the USB host counts a device; dongle_active: a dongle is open.
+// attached: the USB host counts a device; dongle_active: a dongle is open
+// (which, like the host being down, starts everything over).
 usb_enum_action_t usb_enum_watch_step(usb_enum_watch_t *w, bool host_up,
                                       bool attached, bool dongle_active);
 

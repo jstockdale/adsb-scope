@@ -12,8 +12,8 @@ static int fails, checks;
 // ── USB enumeration watch ────────────────────────────────────────────────
 
 // One second, as the task sees it: the task resets the watch itself when a
-// dongle is open (before taking the lock), so step() only sees that case if
-// one opened in between.
+// dongle is open (before taking the lock, which it can then skip); step()
+// resets it too, for a dongle that opened in between.
 static usb_enum_action_t tick(usb_enum_watch_t *w, bool host_up, bool attached, bool active)
 {
     if (active) { usb_enum_watch_reset(w); return USB_ENUM_WAIT; }
@@ -84,8 +84,14 @@ static void test_usb_enum_watch(void)
     tick(&w, true, true, true);
     CHECK(w.tries == 0 && w.stuck_s == 0, "dongle open: not reset");
 
-    // A dongle that opens between the task's check and the step: no restart.
+    // A dongle that opens between the task's check and the step: no restart,
+    // and the step itself starts everything over.
     usb_enum_watch_reset(&w);
+    until_action(&w, true, true, &a, 60);
+    tick(&w, true, true, false);
+    CHECK(w.tries == 1 && w.stuck_s == 1, "setup: tries %d stuck %d", w.tries, w.stuck_s);
+    CHECK(usb_enum_watch_step(&w, true, true, true) == USB_ENUM_WAIT && w.tries == 0 && w.stuck_s == 0 && w.empty_s == 0,
+          "step with a dongle open: tries %d stuck %d", w.tries, w.stuck_s);
     for (int i = 0; i < 60; i++)
         CHECK(usb_enum_watch_step(&w, true, true, true) == USB_ENUM_WAIT, "restart with a dongle open");
 

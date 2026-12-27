@@ -11,15 +11,16 @@ void usb_enum_watch_reset(usb_enum_watch_t *w)
 usb_enum_action_t usb_enum_watch_step(usb_enum_watch_t *w, bool host_up,
                                       bool attached, bool dongle_active)
 {
-    if (!host_up) {
-        // Stopped (`adsb off`, MSC mode): a later start gets fresh tries
+    if (!host_up || dongle_active) {
+        // Stopped (`adsb off`, MSC mode), or a dongle opened: a later failure
+        // gets fresh tries
         usb_enum_watch_reset(w);
         return USB_ENUM_WAIT;
     }
-    if (!attached || dongle_active) {
+    if (!attached) {
         // Empty for a while (not just the moment after a restart): replugged
         w->stuck_s = 0;
-        if (!attached && ++w->empty_s >= USB_ENUM_EMPTY_S) w->tries = 0;
+        if (++w->empty_s >= USB_ENUM_EMPTY_S) w->tries = 0;
         return USB_ENUM_WAIT;
     }
     w->empty_s = 0;
