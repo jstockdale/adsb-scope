@@ -381,6 +381,7 @@ namespace Lvgl_Ui
                     bool      pinch_active = false;
                     float     pinch_start_dist = 0;
                     float     zoom_start = 1.0f;
+                    uint32_t  pinch_end_ms = 0;       // lv_tick_get() when the last pinch ended
                     // Selected aircraft
                     uint32_t  selected_icao = 0;
                     // Color mode: 0=Mono(green), 1=Rainbow, 2=ALT, 3=SPD
@@ -852,6 +853,7 @@ namespace Lvgl_Ui
         void init_win_settings(void);
         void settings_update_meshy_rows(void);
         void win_scope_redraw(void);
+        void win_scope_pinch_poll(void);
 
         void init_win_rf(void);
         void win_rf_chat_message_data_update(std::vector<Win_Rf_Chat_Message> wlcm);

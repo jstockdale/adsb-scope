@@ -2298,7 +2298,10 @@ void my_touchpad_read(lv_indev_t *indev, lv_indev_data_t *data)
         System_Ui->_touch_point = tp;
     }
     else
+    {
         data->state = LV_INDEV_STATE_REL;
+        System_Ui->_touch_point.finger_count = 0;   // released: the scope's pinch ends here
+    }
 }
 
 #if defined CONFIG_BOARD_TYPE_T_DISPLAY_P4_KEYBOARD
