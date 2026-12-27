@@ -1171,24 +1171,25 @@ void device_battery_health_task(void *arg)
         {
             uint16_t battery_level = BQ27220->get_status_of_charge();
 
-            System_Ui->set_battery_level(battery_level);
-
-            // Update all status bar indicators (runs every 1s)
+            // Update all status bar indicators (runs every 1s). The values are
+            // gathered first and handed to the UI under the LVGL lock below:
+            // the status bar reads them while it draws.
+            uint8_t wifi_ui = 0, mqtt_ui = 0;
+            bool sd_mounted = false, sd_logging = false, sd_msc = false;
+            receiver_pos_t rx;
+            adsb_stats_t stats;
             {
                 // GPS status
-                receiver_pos_t rx = adsb_get_receiver_pos();
-                System_Ui->set_gps_status(rx.fix_valid, rx.sats);
+                rx = adsb_get_receiver_pos();
 
                 // ADS-B status
-                adsb_stats_t stats = adsb_get_stats();
-                System_Ui->set_adsb_status(stats.rtlsdr_connected, stats.rtlsdr_error, stats.active_aircraft);
+                stats = adsb_get_stats();
 
                 // WiFi and MQTT: 0 off, 1 wanted but not there, 2 there
                 {
-                    uint8_t wifi_ui = wifi_hosted_ui_state();
+                    wifi_ui = wifi_hosted_ui_state();
                     bool mqtt_up = mqtt_feeder_is_connected();
-                    uint8_t mqtt_ui = !g_settings.mqtt_enabled || wifi_ui == 0 ? 0 : (wifi_ui == 2 && mqtt_up ? 2 : 1);
-                    System_Ui->set_net_status(wifi_ui, mqtt_ui);
+                    mqtt_ui = !g_settings.mqtt_enabled || wifi_ui == 0 ? 0 : (wifi_ui == 2 && mqtt_up ? 2 : 1);
 
                     // WiFi says it is connected, MQTT is wanted, and the broker has not
                     // been reachable for five minutes: the association may be a dead
@@ -1202,10 +1203,17 @@ void device_battery_health_task(void *arg)
                 // SD card status
                 extern bool sd_is_mounted(void);
                 extern bool sd_is_logging(void);
-                System_Ui->set_sd_status(sd_is_mounted(), sd_is_logging(), sd_msc_is_active());
+                sd_mounted = sd_is_mounted();
+                sd_logging = sd_is_logging();
+                sd_msc = sd_msc_is_active();
             }
 
             _lock_acquire(&lvgl_api_lock);
+            System_Ui->set_battery_level(battery_level);
+            System_Ui->set_gps_status(rx.fix_valid, rx.sats);
+            System_Ui->set_adsb_status(stats.rtlsdr_connected, stats.rtlsdr_error, stats.active_aircraft);
+            System_Ui->set_net_status(wifi_ui, mqtt_ui);
+            System_Ui->set_sd_status(sd_mounted, sd_logging, sd_msc);
             System_Ui->status_bar_battery_level_update();
             System_Ui->status_bar_gps_update();
             System_Ui->status_bar_adsb_update();
@@ -1775,9 +1783,10 @@ void device_rtc_task(void *arg)
                     }
                 }
 
-                System_Ui->set_time(t);
-
+                // Under the LVGL lock: set_time() rewrites the week-day
+                // std::string the home clock and status bar read while they draw.
                 _lock_acquire(&lvgl_api_lock);
+                System_Ui->set_time(t);
                 System_Ui->status_bar_time_update();
                 _lock_release(&lvgl_api_lock);
 

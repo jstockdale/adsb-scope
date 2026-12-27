@@ -161,6 +161,27 @@ static void scope_trail_timer_cb(void *arg) {
     }
 }
 
+// The aircraft class ('H' a helicopter) for the scope, from the database
+// cache only: a frame must never wait for the lookup lock or read the card.
+// The last answer per aircraft is kept here, so a frame drawn while the lookup
+// task holds the cache (it does during its card reads) still knows it.
+// Only the LVGL task calls this.
+static char scope_ac_class(uint32_t icao) {
+    static struct { uint32_t icao; char cls; } memo[128];
+    static unsigned next;
+    aircraft_db_entry_t db;
+    const bool found = aircraft_db_lookup_cached(icao, &db);
+    for (auto &m : memo) {
+        if (m.icao != icao) continue;
+        if (found) m.cls = db.ac_class;
+        return m.cls;
+    }
+    if (!found) return 0;
+    memo[next] = {icao, db.ac_class};
+    next = (next + 1) % (sizeof(memo) / sizeof(memo[0]));
+    return db.ac_class;
+}
+
 // Call from app_main after USB host and ADS-B are initialized
 extern "C" void scope_trail_init(void) {
     if (g_trails) return; // already initialized
@@ -5341,8 +5362,7 @@ namespace Lvgl_Ui
             }
 
             // Check aircraft class for helicopter icon
-            aircraft_db_entry_t ac_db;
-            bool is_heli = aircraft_db_lookup(g_scope_ac[i].icao, &ac_db) && ac_db.ac_class == 'H';
+            bool is_heli = scope_ac_class(g_scope_ac[i].icao) == 'H';
 
             if (is_heli) {
                 // ── Helicopter silhouette ──
@@ -5581,8 +5601,8 @@ namespace Lvgl_Ui
                         }
                         // Lines 4–5: aircraft DB info (registration, type, model, owner)
                         {
-                            aircraft_db_entry_t db;
-                            if (aircraft_db_lookup(g_scope_ac[i].icao, &db)) {
+                            aircraft_db_entry_t db;   // the cache only: this runs on the LVGL task
+                            if (aircraft_db_lookup_cached(g_scope_ac[i].icao, &db)) {
                                 bool show_reg = db.reg[0] &&
                                     strncmp(db.reg, g_scope_ac[i].callsign, sizeof(db.reg)) != 0;
                                 p += snprintf(det + p, sizeof(det) - p, "\n%s%s%s%s%s",
