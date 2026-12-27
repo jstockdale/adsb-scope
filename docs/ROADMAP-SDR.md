@@ -276,7 +276,38 @@ four concrete gaps block XTR bring-up:
   core** at 250 ksps. Cleanroom decoders for common weather stations, temp/
   humidity sensors, and TPMS tire-pressure telemetry (useful field/lab utility).
 
-### 2.11 Deliberately excluded: Pager decoding (POCSAG / FLEX)
+### 2.11 Light-Aviation Traffic (868 / 915 MHz ADS-L, OGN, FANET) and FAA Remote ID
+
+Gliders, paragliders, hang gliders, ultralights, and skydivers rarely carry
+1090 MHz ADS-B transponders. Receiving open sub-GHz and 2.4 GHz light-aviation
+broadcasts fills that blind spot both at ground soaring/dropzone sites and in
+the air—without requiring an RTL-SDR dongle.
+
+- **FANET (LoRa — 915 MHz US / 868.2 MHz EU):** Open paraglider, hang-glider,
+  glider, and skydiver tracking protocol (position, climb/vario rate, thermal/
+  wind telemetry, ground weather stations). Because FANET uses **LoRa**, it
+  belongs directly on the **already-onboard SX1262** via `RadioLib`
+  (time-shared with Meshy or selectable as a radio profile).
+- **ADS-L (EASA open standard) and OGN Tracker (FSK — 868.2 / 868.4 MHz EU,
+  902–928 MHz US):** Open sub-GHz FSK traffic protocols widely used by gliders
+  and ground stations. Both can run on the onboard **SX1262** in FSK mode
+  (time-shared with Meshy), or on a dedicated **CC1101** (populated on LilyGo's
+  T-Display-P4 Keyboard / T-MixRF add-on or an external SPI module) to receive
+  continuously without interrupting Meshy.
+- **FAA / ASTM Drone Remote ID (2.4 GHz Wi-Fi Beacon/NAN + BLE 4/5):** Fits the
+  onboard **ESP32-C6** coprocessor directly—useful around ultralight strips,
+  paragliding launches, dropzones, and GA airports.
+- **Receive-only first:** Transmitting on 868/915 MHz raises regional duty-cycle,
+  power, and aviation-equipment regulatory rules; initial implementation is
+  strictly **receive-only**.
+- **Deliberately excluded — FLARM:** The proprietary FLARM radio protocol is
+  encrypted and license-restricted and **will not be decoded**; stick strictly
+  to open standards (**ADS-L**, **OGN**, **FANET**, **Remote ID**).
+- **UI synergy:** Feeds directly into the same unified traffic model, on-device
+  Scope, Leaflet map, and Three.js 3D view as ADS-B (with distinct glider /
+  paraglider / UAS target classes).
+
+### 2.12 Deliberately excluded: Pager decoding (POCSAG / FLEX)
 
 Although POCSAG and FLEX are technically simple to decode on an RTL-SDR, live
 pager channels routinely carry unencrypted personal medical messages (hospitals,
@@ -329,7 +360,7 @@ unmeasured work on hardware without host-harness proof first.
 | **Phase 1 — Multi-Mode & Dual-Dongle Core** | Extract `sdr_dev_t` + `sdr_profile` switcher (`mode` CLI / LVGL / webapp) and adapt the web app's gain slider to the active tuner's bounds. Enable `CONFIG_USB_HOST_HUBS_SUPPORTED` and measure dual **NESDR Nano 3** power draw, internal DMA RAM, and USB transfer stability. | Clean profile switching without reboot; 1-hour dual-Nano-3 stability run with measured 5 V draw and zero USB drops. |
 | **Phase 2 — Bay Area Narrowband Modes** | **AIS (162 MHz dual-ch)**, **Radiosondes (LMS6-403 / RS41, 400–406 MHz)**, **ACARS (129–131 MHz)**, **VDL2 (136.65–136.975 MHz)**, and **NOAA Weather Radio + SAME (162.4–162.55 MHz)**. Wire vessel/sonde/ACARS layers into Leaflet, Three.js 3D view, and LVGL; test **dual Nano 3 (ADS-B + ACARS)** live. | Each decoder has a `harness/` IQ regression fixture before device testing; live Oakland reception verified for AIS, KOAK sonde, ACARS, and NWR. |
 | **Phase 3 — Shared CCSDS DSP → GOES-18/19 HRIT** | Build `dsp_ccsds` in `harness/` and step up symbol rate on real hardware: **1) Inmarsat STD-C** (1.2 ksym/s on XTR + patch), **2) METEOR-M LRPT** (72 ksym/s on V-dipole + SD JPEG viewer), **3) GOES-18/19 HRIT** (927 ksym/s on XTR + SAWbird+ GOES + grid dish) with P4 PIE SIMD Viterbi, dish-aiming screen, EMWIN alerts, and full-disk image viewer. | Host harness proves BER/sync vs reference IQ + decoded frames (real GOES HRIT baseband IQ & SatDump outputs available from the ClockworkPi SatDump rig); P4 benchmark measures exact Core 1 % at 927 ksym/s with < 80% ceiling before enabling SD image assembly. |
-| **Phase 4 — Aviation & Utility Synergies** | **UAT 978 MHz (FIS-B / TIS-B)** (feeding NEXRAD/METAR/TFRs into `ROADMAP-AVIATION.md`), **APRS (144.39 MHz)** on the Meshy map, and **433 MHz ISM** weather/TPMS sensors. | Host harness fixtures for UAT/APRS/ISM; UAT FIS-B validated against live US ground tower reception. |
+| **Phase 4 — Aviation & Utility Synergies** | **UAT 978 MHz (FIS-B / TIS-B)** (feeding NEXRAD/METAR/TFRs into `ROADMAP-AVIATION.md`), **Light-Aviation Traffic** (receive-only **ADS-L / OGN / FANET** on SX1262 or CC1101, plus **FAA Remote ID** on ESP32-C6; FLARM excluded), **APRS (144.39 MHz)** on the Meshy map, and **433 MHz ISM** weather/TPMS sensors. | Host harness fixtures for UAT/ADS-L/OGN/FANET/APRS/ISM; UAT FIS-B validated against live US ground tower reception. |
 
 ---
 
