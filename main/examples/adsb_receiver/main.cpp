@@ -71,6 +71,7 @@
 #include <fstream>
 
 #include "class_driver.h"
+#include "sdr_logic.h"
 #include "serial_console.h"
 #include "music_player.h"
 #include "mqtt_feeder.h"
@@ -4149,42 +4150,30 @@ static SemaphoreHandle_t adsb_ctl(void)
 static void adsb_ctl_lock(void)   { xSemaphoreTakeRecursive(adsb_ctl(), portMAX_DELAY); }
 static void adsb_ctl_unlock(void) { xSemaphoreGiveRecursive(adsb_ctl()); }
 
-#define USB_ENUM_STUCK_S   3
-#define USB_ENUM_EMPTY_S   5
-#define USB_ENUM_MAX_TRIES 5
 
 static void usb_enum_watch_task(void *arg)
 {
-    int stuck_s = 0, empty_s = 0, tries = 0;
+    usb_enum_watch_t w;
+    usb_enum_watch_reset(&w);
     for (;;) {
         vTaskDelay(pdMS_TO_TICKS(1000));
-        if (adsb_usb_dongle_active()) { stuck_s = 0; empty_s = 0; tries = 0; continue; }
+        if (adsb_usb_dongle_active()) { usb_enum_watch_reset(&w); continue; }
         adsb_ctl_lock();
         usb_host_lib_info_t info;
         const bool host_up = s_host_lib_task_hdl != NULL && s_class_driver_task_hdl != NULL;
         const bool attached = host_up && usb_host_lib_info(&info) == ESP_OK && info.num_devices > 0;
-        if (!host_up) {
-            // Stopped (`adsb off`, MSC mode): a later start gets fresh tries
-            stuck_s = 0; empty_s = 0; tries = 0;
-        } else if (!attached || adsb_usb_dongle_active()) {
-            // Empty for a while (not just the moment after a restart): replugged
-            stuck_s = 0;
-            if (!attached && ++empty_s >= USB_ENUM_EMPTY_S) tries = 0;
-        } else {
-            empty_s = 0;
-            if (++stuck_s >= USB_ENUM_STUCK_S) {
-                stuck_s = 0;
-                if (tries < USB_ENUM_MAX_TRIES) {
-                    tries++;
-                    ESP_LOGW(TAG, "USB: a device is attached but no dongle opened; restarting the USB host (try %d of %d)",
-                             tries, USB_ENUM_MAX_TRIES);
-                    rtlsdr_adsb_stop();
-                    rtlsdr_adsb_restart();
-                } else if (tries == USB_ENUM_MAX_TRIES) {
-                    tries++;   // still stuck after the last try: say so once
-                    ESP_LOGE(TAG, "USB: giving up on the attached device; replug it or use `adsb off` / `adsb on`");
-                }
-            }
+        switch (usb_enum_watch_step(&w, host_up, attached, adsb_usb_dongle_active())) {
+        case USB_ENUM_RESTART:
+            ESP_LOGW(TAG, "USB: a device is attached but no dongle opened; restarting the USB host (try %d of %d)",
+                     w.tries, USB_ENUM_MAX_TRIES);
+            rtlsdr_adsb_stop();
+            rtlsdr_adsb_restart();
+            break;
+        case USB_ENUM_GIVE_UP:
+            ESP_LOGE(TAG, "USB: giving up on the attached device; replug it or use `adsb off` / `adsb on`");
+            break;
+        case USB_ENUM_WAIT:
+            break;
         }
         adsb_ctl_unlock();
     }
