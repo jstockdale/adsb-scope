@@ -29,6 +29,7 @@
  *   reboot            – software reset
  */
 
+#include "ui_remote.h"
 #include "serial_console.h"
 
 #include <stdio.h>
@@ -602,6 +603,11 @@ static void cmd_help(void) {
         "  \033[32mwebapp\033[0m            dump built-in adsb_scope.htm to serial\n"
         "  \033[32mscreenshot\033[0m        save screen as PNG to SD card\n"
         "  \033[32mscreenshot send\033[0m   send last screenshot as base64 over serial\n"
+        "  \033[32mui tap X Y\033[0m        touch the screen there (panel coordinates, as screenshots)\n"
+        "  \033[32mui press X Y MS\033[0m   hold a touch there for MS\n"
+        "  \033[32mui swipe X1 Y1 X2 Y2 [MS] [edge]\033[0m  drag; edge: as from the screen edge (back)\n"
+        "  \033[32mui pinch X Y FROM TO [MS]\033[0m  two fingers from FROM to TO apart\n"
+        "  \033[32mui shot\033[0m           screenshot and send it\n"
         "  \033[32mrecv\033[0m <path> <size>  receive file via base64 (used by webapp)\n"
         "  \033[32mverify_crc32\033[0m <path> <hex>  verify file CRC32 on SD card\n"
         "  \033[32mstat\033[0m <path>         show file size (for webapp pre-check)\n"
@@ -2843,6 +2849,31 @@ static void cmd_diag(const char *sub) {
 // ---------------------------------------------------------------------------
 // Command dispatcher
 // ---------------------------------------------------------------------------
+// ---------------------------------------------------------------------------
+// ui: touch the screen from the console (ui_remote.h). The gesture runs on the
+// LVGL task through the touch input, as a finger would.
+// ---------------------------------------------------------------------------
+extern bool ui_remote_post(const ui_gesture_t *g);
+static void cmd_ui(const char *args) {
+    if (args && strcmp(args, "shot") == 0) {
+        extern bool screenshot_save_fn(void);
+        extern bool screenshot_send_fn(void);
+        if (!screenshot_save_fn() || !screenshot_send_fn()) printf("  Screenshot failed (SD card mounted?)\n");
+        return;
+    }
+    ui_gesture_t g;
+    char err[96];
+    if (!ui_gesture_parse(args, &g, err, sizeof err)) {
+        printf("  %s\n  (ui shot: a screenshot, sent over serial)\n", err);
+        return;
+    }
+    if (!ui_remote_post(&g)) {
+        printf("  A gesture is still running - try again when it is over\n");
+        return;
+    }
+    printf("  ok (%u ms)\n", (unsigned)g.ms);
+}
+
 static void dispatch_command(char *line) {
     // Trim leading/trailing whitespace
     while (*line == ' ' || *line == '\t') line++;
@@ -3586,6 +3617,9 @@ static void dispatch_command(char *line) {
             printf("  usage: mqtt [on|off|status|server <h>|port <n>|user <u>|pass <p>|id <id>]\n");
         }
 
+    } else if (strcmp(cmd, "ui") == 0) {
+        if (arg_split) *arg_split = ' ';   // the gesture parser takes the whole text
+        cmd_ui(full_args);
     } else if (strcmp(cmd, "screenshot") == 0) {
         if (arg1 && strcmp(arg1, "send") == 0) {
             extern bool screenshot_send_fn(void);

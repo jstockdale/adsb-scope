@@ -1286,9 +1286,12 @@ namespace Lvgl_Ui
             lv_label_set_text(_registry.status_bar.sd_icon, LV_SYMBOL_SD_CARD);
             lv_obj_set_style_text_color(_registry.status_bar.sd_icon, lv_color_hex(0x00CC00), (lv_style_selector_t)LV_PART_MAIN | (lv_style_selector_t)LV_STATE_DEFAULT);
         } else if (_sd_mounted) {
-            // Red — mounted but not logging
+            // Red — logging is on in the settings but not happening (an error);
+            // white — mounted, logging switched off in the settings
             lv_label_set_text(_registry.status_bar.sd_icon, LV_SYMBOL_SD_CARD);
-            lv_obj_set_style_text_color(_registry.status_bar.sd_icon, lv_color_hex(0xCC0000), (lv_style_selector_t)LV_PART_MAIN | (lv_style_selector_t)LV_STATE_DEFAULT);
+            lv_obj_set_style_text_color(_registry.status_bar.sd_icon,
+                                        g_settings.adsb_sd_logging ? lv_color_hex(0xCC0000) : lv_color_white(),
+                                        (lv_style_selector_t)LV_PART_MAIN | (lv_style_selector_t)LV_STATE_DEFAULT);
         } else {
             // Gray — no SD card
             lv_label_set_text(_registry.status_bar.sd_icon, LV_SYMBOL_SD_CARD);
