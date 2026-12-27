@@ -71,6 +71,10 @@ void aircraft_db_init(void);
 bool aircraft_db_lookup(uint32_t icao, aircraft_db_entry_t *out);
 // The same without waiting for any lock (for the decoder task): false when busy.
 bool aircraft_db_lookup_nowait(uint32_t icao, aircraft_db_entry_t *out);
+// The cache only, for the display: never waits for a lock and never reads the
+// card (a miss there is 65-90 ms). False when the answer is not cached yet or
+// the cache is busy; adsb_acdb_task looks up every new aircraft, so it soon is.
+bool aircraft_db_lookup_cached(uint32_t icao, aircraft_db_entry_t *out);
 
 /**
  * Check if the database header is loaded and ready for lookups.
@@ -258,7 +262,7 @@ bool aircraft_db_ready(void) {
 }
 
 static bool acdb_lookup_impl(uint32_t icao, aircraft_db_entry_t *out,
-                             TickType_t lock_wait, uint32_t sd_wait_ms) {
+                             TickType_t lock_wait, uint32_t sd_wait_ms, bool may_read_sd) {
     if (!s_acdb_ready || !s_acdb_mutex) return false;
 
     if (xSemaphoreTake(s_acdb_mutex, lock_wait) != pdTRUE) return false;
@@ -279,6 +283,10 @@ static bool acdb_lookup_impl(uint32_t icao, aircraft_db_entry_t *out,
     }
 
     // Cache miss — look up on SD
+    if (!may_read_sd) {
+        xSemaphoreGive(s_acdb_mutex);
+        return false;
+    }
     s_acdb_cache_misses++;
     aircraft_db_entry_t entry;
     memset(&entry, 0, sizeof(entry));
@@ -299,7 +307,7 @@ static bool acdb_lookup_impl(uint32_t icao, aircraft_db_entry_t *out,
 }
 
 bool aircraft_db_lookup(uint32_t icao, aircraft_db_entry_t *out) {
-    return acdb_lookup_impl(icao, out, portMAX_DELAY, 200);
+    return acdb_lookup_impl(icao, out, portMAX_DELAY, 200, true);
 }
 
 // Never waits - not for the lookup lock (the display takes it for every
@@ -307,7 +315,11 @@ bool aircraft_db_lookup(uint32_t icao, aircraft_db_entry_t *out) {
 // answer is then simply not known yet. (The decoder used it up to coh9; it
 // now queues its lookups for adsb_acdb_task in class_driver.c.)
 bool aircraft_db_lookup_nowait(uint32_t icao, aircraft_db_entry_t *out) {
-    return acdb_lookup_impl(icao, out, 0, 0);
+    return acdb_lookup_impl(icao, out, 0, 0, true);
+}
+
+bool aircraft_db_lookup_cached(uint32_t icao, aircraft_db_entry_t *out) {
+    return acdb_lookup_impl(icao, out, 0, 0, false);
 }
 
 void aircraft_db_stats(int *total_records, int *cache_entries, int *cache_hits, int *cache_misses) {
