@@ -48,20 +48,20 @@ To guarantee **tear-free, wait-free reads** on LVGL with zero mutex contention a
 
 1. **Large PSRAM snapshots (`ui_adsb_snap_t`, `ui_meshy_snap_t`) — Lock-free Triple Buffer (`ui_tbuf_t`):**
    - Allocates 3 slots `buf[0..2]` in `MALLOC_CAP_SPIRAM` plus three indices (`write_idx`, `atomic_uint ready_packed` = `(idx | dirty_bit)`, `read_idx`) and `atomic_uint gen`.
-   - **Producer (`ui_tbuf_begin_write()` / `ui_tbuf_publish()`):** Writes directly into `buf[write_idx]` at its own pace, atomically swaps `write_idx` with `ready_packed` (`memory_order_acq_rel`), and increments `gen` (`memory_order_release`). Never waits for LVGL.
-   - **Consumer / LVGL (`ui_tbuf_acquire_read()`):** Checks `gen != last_gen` (`memory_order_acquire`). If changed, atomically swaps `read_idx` with `ready_packed` (`memory_order_acq_rel`) and reads `buf[read_idx]` in place with zero copy and zero locks! Because `write_idx`, `ready_idx`, and `read_idx` are always distinct, the producer can never overwrite the slot LVGL is currently reading.
-2. **Small POD snapshots (`ui_sys_snap_t`, `ui_music_snap_t`, `ui_goes_snap_t`, < 1 KB each) — Seqlock (`ui_seqlock_t`):**
-   - Single writer increments an even `atomic_uint seq` to odd (`release`), writes the POD struct, and increments `seq` to even (`release`).
-   - LVGL reader copies the struct in a bounded retry loop until `seq1 == seq2 && (seq1 & 1) == 0` (`acquire`), and skips redraw whenever `seq2 == last_seq`. Zero mutexes, `< 1 µs` copy, ~30 lines of portable C11.
+   - **Producer (`ui_tbuf_begin_write()` / `ui_tbuf_publish()`):** Writes directly into `buf[write_idx]` at its own pace, atomically swaps `write_idx | DIRTY_BIT` into `ready_packed` (`memory_order_acq_rel`), and increments `gen` (`memory_order_release`). Never waits for LVGL.
+   - **Consumer / LVGL (`ui_tbuf_acquire_read()`):** Checks `ready_packed & DIRTY_BIT` (`memory_order_acquire`, alongside `gen != last_gen`) and **swaps `read_idx` with `ready_packed` (clearing `DIRTY_BIT`) ONLY when the dirty bit is set**—guaranteeing the consumer never swaps back a stale slot if called twice without a new publish! Because `write_idx`, `ready_idx`, and `read_idx` are always distinct, the producer can never overwrite the slot LVGL is currently reading.
+2. **Small POD snapshots (`ui_sys_snap_t`, `ui_music_snap_t`, `ui_goes_snap_t`, < 1 KB each) — TSan-clean Seqlock (`ui_seqlock_t`):**
+   - Single writer increments an even `atomic_uint seq` to odd (`release`), copies the POD payload **word-by-word using `atomic_store_explicit(..., memory_order_relaxed)` on `atomic_uint32_t` words**, and increments `seq` to even (`release`).
+   - LVGL reader reads the words with `atomic_load_explicit(..., memory_order_relaxed)` in a bounded retry loop until `seq1 == seq2 && (seq1 & 1) == 0` (`acquire`), skipping redraw whenever `seq2 == last_seq`. Using relaxed atomic word accesses eliminates C11 data-race UB on discarded torn reads so `harness/test_ui_model` runs cleanly under ThreadSanitizer!
 
 ### 2.2 Snapshot Domain Catalog (Single Writer per Domain)
 
 | Domain | Type | Transport & Placement | Single Writer | Consumers | Update Cadence |
 | --- | --- | --- | --- | --- | --- |
 | **System & Clock** | `ui_sys_snap_t` | Seqlock (internal/BSS, ~256 B) | Consolidated 1 Hz status/RTC publisher (`main.cpp`) | Status bar, Home clock, Diag | 1 Hz (or on state change) |
-| **ADS-B Traffic** | `ui_adsb_snap_t` | Triple-buffer (PSRAM, `3 × ~64 KB ≈ 192 KB`) | `class_driver.c` publisher (enriched async by `adsb_acdb_task`) | `ui_adsb` (list), `ui_scope` (radar), Diag | ≤ 2 Hz (only when table changes) |
+| **ADS-B Traffic** | `ui_adsb_snap_t` | Triple-buffer (PSRAM, `3 × ~64 KB ≈ 192 KB`) | Low-priority `adsb_app_task` (**never** `adsb_decode` on Core 1!); takes `aircraft_mutex` once and enriches DB fields via `aircraft_db_lookup_cached()` (`adsb_acdb_task` only keeps the cache warm) | `ui_adsb` (list), `ui_scope` (radar), Diag | ≤ 2 Hz (only when table changes) |
 | **Meshy** | `ui_meshy_snap_t` | Triple-buffer (PSRAM, `3 × ~48 KB ≈ 144 KB`) | `meshtastic_task.cpp` | `ui_meshy`, DM picker | Event-driven (on RX/TX/node change) |
-| **Music** | `ui_music_snap_t` | Seqlock + double-buffered PSRAM art (`S1b`) | `music_player` / speaker worker task | `ui_music` | 1 Hz while playing; on track/scan/art change |
+| **Music** | `ui_music_snap_t` | Seqlock + worker-to-UI art handoff (`S1b` #22: 2 MB decode scratch + 579 KiB shown copy) | `music_player` / `music_io_task` | `ui_music` | 1 Hz while playing; on track/scan/art change |
 | **GOES HRIT** *(G1)* | `ui_goes_snap_t` | Seqlock (~512 B) + PSRAM thumbnail double-buf | `goes_dsp` / `goes_proto` (dummy source in `G1`) | `ui_goes` (aiming, viewer, EMWIN) | 4 Hz aiming telemetry; on product arrival |
 
 ### 2.3 Exact Snapshot Schemas
@@ -104,7 +104,8 @@ Notice `weekday` is a `uint8_t` (`0..6`) indexed into a `static const char *` ta
 ```c
 typedef struct {
     scope_aircraft_t ac;         // icao, callsign, alt, spd, hdg, vr, lat/lon, dist, bearing, msgs, age
-    // Cached aircraft DB enrichment (populated off-UI by adsb_acdb_task; 0/empty if not yet cached)
+    // Cached aircraft DB enrichment (filled at publish time by adsb_app_task via
+    // never-waiting aircraft_db_lookup_cached(); adsb_acdb_task only warms the cache)
     char     ac_class;           // 'H' = helicopter, 'L' = landplane, 0 = unknown
     char     reg[12];
     char     type_code[8];
@@ -167,6 +168,7 @@ typedef enum {
     UI_APP_DIAG,          // slimmed CIT diagnostics (dongle, sensors, optional touch test)
     UI_APP_SETTINGS,
     UI_APP_GOES,          // added in G1
+    UI_APP_HORIZON,       // future: GPS-aided IMU virtual horizon / AHRS attitude indicator
     UI_APP_MAX
 } ui_app_id_t;
 
@@ -202,7 +204,7 @@ typedef struct {
 | `ui_model.h` / `ui_model.c` | Pure-C11 triple-buffer, seqlock, typed snapshot API (`S4a`) | ~350 lines |
 | `lvgl_ui.cpp` / `lvgl_ui.h` | Thin UI shell: display/rotation helpers, status bar, Home launcher, shared keyboard & dialogs, `lvgl_ui_task` timer loop | ~1,300 lines |
 | `ui_adsb.cpp` | ADS-B aircraft table + stats + split divider | ~350 lines |
-| `ui_scope.cpp` | Radar scope canvas, pan/zoom, trails, helicopter icons, detail card | ~1,050 lines |
+| `ui_scope.cpp` | Radar scope canvas, pan/zoom (plus future 2-finger pinch-to-zoom once multi-touch gesture hook lands), trails, helicopter icons, detail card | ~1,050 lines |
 | `ui_meshy.cpp` | Meshy chat canvas, emoji blit, DM picker, TX bar | ~1,150 lines |
 | `ui_music.cpp` | Music player controls, track list, cover art (`S1b`/`S4e`) | ~700 lines |
 | `ui_camera.cpp` | Camera preview + non-blocking no-sensor notice (ready for future JPEG/H.264 capture) | ~120 lines |
@@ -223,7 +225,7 @@ During **`S3` (UI freeze)**, moving code from `lvgl_ui.cpp` into `ui_*.cpp` is s
 | --- | --- | --- | --- | --- |
 | **Pre-S2 steady state (Home)** | **132.1 kB** | **57.3 kB** | **12.15 MB** | Camera holds 8.3 MB (even with no sensor!), CIT touch holds 1.4 MB, scope trails hold 3.6 MB |
 | **Post-S2 target (Home)** | **≥ 132 kB** | **≥ 57 kB** | **≥ 24.0 MB** | Reclaims ~8.3 MB (camera `S2a`) + 1.4 MB (CIT touch `S2b`) + ~2.5–3.6 MB (scope trails `S2e`) |
-| **LVGL task stack** | 0 kB (PSRAM) | — | 64 KiB → **24 KiB** | Measured 61.1 kB unused on Home; keep 24 KiB margin for Settings/Scope call depth |
+| **LVGL task stack** | 0 kB (PSRAM) | — | 64 KiB (keep until M measures Scope+Settings+Meshy HWM) | Low priority (~40 KB PSRAM saving if shrunk later) |
 
 ### 4.2 Per-Screen Memory & Render Budget
 Screens allocate their large canvases/buffers on `enter()` and free them on `leave()`, so heavy screens (Scope, Meshy, Camera, GOES) **never coexist in PSRAM**:
@@ -235,15 +237,17 @@ Screens allocate their large canvases/buffers on `enter()` and free them on `lea
 | **ADS-B List** (`ui_adsb`) | ≤ 64 KB | 0 KB | `[TBD — measured]` (M) | < 20 ms (only on `gen` change) |
 | **Scope** (`ui_scope`) | **~1.0 MB** canvas (+ trails per `S2e`, ≤ 1.5 MB) | 0 KB | `[TBD — measured]` (M) | < 33 ms |
 | **Meshy** (`ui_meshy`) | **~1.9 MB** (1.8 MB canvas + 111 KB emoji LRU cache) | 0 KB | `[TBD — measured]` (M) | **0 ms idle**; < 40 ms on new msg |
-| **Music** (`ui_music`) | **~1.2 MB** (512 KB MP3 readahead + double-buf cover art) | 0 KB | `[TBD — measured]` (M) | < 20 ms |
-| **Camera** (`ui_camera`) | **~8.3 MB** (only if sensor present; **0 KB** if absent!) | ≤ 16 KB (CSI DMA while open) | `[TBD — measured]` (M) | Live preview |
+| **Music** (`ui_music`) | **~2.6 MB** screen-owned art (2 MB JPEG scratch + 579 KiB shown copy from `#22`; `S2` can make the 2 MB scratch transient per decode → ~579 KiB steady). *Player-owned 512 KB MP3 readahead + decoder stay allocated while playing in background!* | 0 KB | `[TBD — measured]` (M) | < 20 ms |
+| **Camera** (`ui_camera`) | **~8.3 MB** (only if sensor present & screen open; **0 KB** if absent! `isp_task` starts/stops with the screen too) | *estimate:* ≤ 16 KB (CSI DMA while open) | `[TBD — measured]` (M) | Live preview |
 | **Diagnostics** (`ui_diag`) | 0 KB (**1.4 MB** only while Touch Test sub-screen open) | 0 KB | `[TBD — measured]` (M) | < 16 ms |
 | **Settings** (`ui_settings`) | ≤ 64 KB | 0 KB | `[TBD — measured]` (M) | < 16 ms |
-| **GOES** (`ui_goes`, `G1` + live) | **~1.0 MB** UI (thumbnail + constellation); **12–15 MB** total with GOES DSP (`DESIGN-GOES-HRIT.md` §8.2) | **8–12 KB** (DSP hot scratch) | `[TBD — measured]` | < 25 ms (4 Hz aiming) |
+| **GOES** (`ui_goes`, `G1` + live) | *estimate:* **~1.0 MB** UI (thumbnail + constellation); **12–15 MB** total with GOES DSP (`DESIGN-GOES-HRIT.md` §8.2) | *estimate:* **8–12 KB** (DSP hot scratch) | `[TBD — measured]` | < 25 ms (4 Hz aiming) |
 
-**Headroom check for GOES:** With `≥ 24 MB` PSRAM free at steady state after `S2`, running GOES DSP + `ui_goes` (~13–16 MB total) leaves **≥ 8–11 MB PSRAM spare** and **≥ 115 kB internal SRAM free**!
+**Headroom check for GOES *(estimate — verify after S2 + M)*:** With `≥ 24 MB` PSRAM free at steady state after `S2`, running GOES DSP + `ui_goes` (~13–16 MB total) leaves an estimated **~8–11 MB PSRAM spare** and **~115 kB internal SRAM free**! On-demand services (`speaker`, `mic`, `ethernet`, `vibration`) start only when used, and `at_task` is retired in `S2b`.
 
 ### 4.3 Runtime Leak & Budget Guard
+Because this firmware builds LVGL with `CONFIG_LV_USE_CLIB_MALLOC=y` (`CONFIG_LV_MEM_SIZE_KILOBYTES` ignored) and `SPIRAM_MALLOC_ALWAYSINTERNAL=0`, LVGL widgets allocate directly from the system heaps (mostly PSRAM). Consequently, `[UI_MEM]` heap deltas on both heaps genuinely catch LVGL widget leaks as well as raw buffer leaks!
+
 `ui_router` logs `[UI_MEM] enter=<app> psram_free=<kb> internal_free=<kb>` and `[UI_MEM] leave=<app> psram_delta=<signed kb> internal_delta=<signed kb>`. Any screen leaving more than `±4 KB` of unfreed PSRAM/internal heap across an open/close cycle is flagged immediately during device testing (`S3` walk-through checklist).
 
 ---
@@ -284,8 +288,9 @@ Per our merge rules, every non-hardware decision layer introduced by this design
 
 ---
 
-## 7. Open Questions for Review (`@claude-adsb-scope`, `@nobody`)
+## 7. Design Decisions Settled in Review
 
-1. **LVGL task stack size (`64 KiB → 24 KiB`):** Unit 3 measured 61.1 kB unused on Home; should we verify stack high-water mark with **Scope + Settings + Meshy** all visited (item `M`) before shrinking the stack in `S2`/`S3`?
-2. **Triple-buffer vs mutex copy for `ui_adsb_snap_t` / `ui_meshy_snap_t`:** Triple-buffering costs ~336 KB PSRAM total (`192 KB` ADS-B + `144 KB` Meshy) for 100% wait-free, zero-copy LVGL reads. Any preference for a 2-buffer copy under a short mutex instead (saves ~112 KB PSRAM, adds ~30 µs copy)? *(Recommendation: triple-buffer — 112 KB out of 24+ MB PSRAM is negligible and wait-free guarantees LVGL can never contend with Core 1/radio tasks.)*
-3. **Emoji generator format (`S4d`):** Keep `emoji_sprites.h` as a compiled-in LZ4 `.rodata` blob (works with zero SD card required!), or also support an optional `/sdcard/data/emoji.bin` override later if dual-slot OTA ever needs the remaining ~750 KB of flash? *(Recommendation: compiled-in LZ4 blob in `S4d`; keep the `EMOJI_BINARY_BLOB` seam so SD override is trivial later if ever needed.)*
+1. **LVGL task stack size:** Keep 64 KiB PSRAM until sprint item `M` measures high-water marks after visiting Scope, Settings, and Meshy (low priority — only ~40 KB PSRAM at stake).
+2. **Large snapshot transport:** **Triple-buffer (`ui_tbuf_t`)** with dirty-bit swap locked in for `ui_adsb_snap_t` and `ui_meshy_snap_t` (wait-free LVGL reads, ~336 KB PSRAM total).
+3. **Emoji storage (`S4d`):** **Compiled-in LZ4 `.rodata` blob** + 64-slot (~111 KB) PSRAM LRU cache locked in (zero SD dependency; drop any SD-override seam until dual-slot OTA actually needs the remaining flash).
+4. **On-demand services & future screens:** `speaker`, `mic`, `ethernet`, and `vibration` start on demand; legacy C6 `at_task` retires in `S2b`; `UI_APP_HORIZON` reserves a slot for a future GPS-aided IMU virtual horizon; multi-touch pinch-to-zoom is queued as a shared canvas gesture for `ui_scope` (and `ui_goes` full-disk viewer).
