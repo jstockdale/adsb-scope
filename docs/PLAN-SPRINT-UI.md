@@ -75,7 +75,7 @@ traffic, and the heap with the scope and Meshy screens open.
 | CC1101 | Keyboard/T-MixRF only. Its use is 868/915 MHz light-aviation traffic (ADS-L, OGN). That can also run on the SX1262; roadmap item, not this sprint. |
 | NRF24L01 | Drop: no aviation use that the C6's BLE/Wi-Fi does not cover. |
 | Emoji (Meshy) | Keep. LZ4-compressed in flash, decoded on first draw into a small PSRAM cache (LVGL 9's built-in LZ4). |
-| GOES app on the device | Yes, once screens are modular (after S4). |
+| GOES app on the device | Yes, once screens are modular and the model core exists (G1, after S4a). |
 
 ## 3. Work items, in order
 
@@ -94,7 +94,7 @@ in §0.
 
 | # | Item | Owner | Depends on | Done when |
 |---|---|---|---|---|
-| S2a | Camera buffers allocated on entering the camera screen and freed on leaving; the boot box becomes a notice | C | S1 | PSRAM free at steady state up by ~8 MB; camera still works (J checks a preview) |
+| S2a | Camera buffers allocated on entering the camera screen and freed on leaving; the boot box becomes a notice. Note: on unit 3 `esp_video_init` finds **no sensor** (none at 0x3C or 0x30), yet `App_Video_Init()` reports success and still sets up 1280×720 buffers (8.3 MB). It also must run before `Screen_Init()` (MIPI-CSI before DSI, main.cpp:4950), so check whether the whole init can move to screen entry, or only its frame buffers | C | S1 | No sensor: no camera buffers at all. With a sensor: buffers only while the camera screen is open. PSRAM free at steady state up by ~8 MB; camera still works (J checks a preview) |
 | S2b | CIT trimmed to a diagnostics page; touch-test canvas allocated in that test only | C | S1 | +1.4 MB PSRAM; diagnostics still show dongle status |
 | S2c | Drop the RF demo screens, the `scope_app_task` stub, and the demo tasks we don't use (decide each of §1's list with J) | C | S1 | Lines and stacks gone; nothing reachable is lost |
 | S2d | `esp_netif_init()` and the default event loop moved out of `Ethernet_Init()`; Ethernet made optional (Kconfig) | C | S1 | Wi-Fi and MQTT work with Ethernet off |
@@ -108,7 +108,7 @@ largest block no worse than the baseline.
 | # | Item | Owner | Depends on | Done when |
 |---|---|---|---|---|
 | D1 | `docs/DESIGN-UI.md`: the data model (typed snapshots with a change counter per producer: ADS-B, Meshy, GPS/time, system status, music; GOES later), ownership (single writer each), the screen registry and lifecycle (`create`, `enter`, `leave`, `tick`, memory declared per screen), the threading contract, and the memory budget from §1 and S2 | N (C reviews) | §1 | Reviewed by C and J; harness tests named for the model and the router |
-| S3 | Mechanical split: one `ui_*.cpp` per screen, `lvgl_ui.cpp` keeps the shell (status bar, router, shared dialogs), Home built from the registry. No behaviour change. **UI freeze**: no other PR touches `lvgl_ui.*` while it is open. | N | S1, S1b, S2a–c, D1 | Every screen opens and works as before on unit 3 (J's walk-through checklist in the PR); CI green |
+| S3 | Mechanical split: one `ui_*.cpp` per screen, `lvgl_ui.cpp` keeps the shell (status bar, router, shared dialogs), Home built from the registry. No behaviour change. **UI freeze**: no other PR touches `lvgl_ui.*` while it is open. | N | S1, S1b, S2a–c, D1 | Every screen opens and works as before on unit 3 (J's walk-through checklist in the PR); `harness/test_ui_router` (registry, lifecycle, per-screen memory guards) in CI; CI green |
 
 ### Data model, screen by screen
 
@@ -117,15 +117,15 @@ largest block no worse than the baseline.
 | S4a | Model core and the status bar and Home on it; device tasks stop taking the LVGL lock for these | C | S3, D1 | Host tests for the snapshot/change-counter logic; status bar and clock on the model |
 | S4b | ADS-B list: typed aircraft snapshot instead of one formatted string | N | S4a | List matches today's; less CPU per update (measured) |
 | S4c | Scope on the model; redraw only on change or animation; trails allocated per S2e | C | S4a | Render time per frame measured before and after |
-| S4d | Meshy on the model: redraw on change only (today a 1.8 MB canvas every 500 ms); emoji LZ4 + cache | N | S4a | Idle Meshy screen does no redraws; flash saving measured |
-| S4e | Music on the model (builds on S1b) | C | S4a, S1b | — |
+| S4d | Meshy on the model: redraw on change only (today a 1.8 MB canvas every 500 ms). Emoji LZ4-compressed in flash, decoded straight into a small PSRAM cache (Meshy blits them into its own canvas, not through `lv_image`); the generator zeroes colour where alpha < 32 and rounds alpha ≥ 224 to opaque, which compresses better (Neon's estimate: ~1 MB saved, to be measured) | N | S4a | Idle Meshy screen does no redraws; host test: pixel-exact decode of every emoji; flash saving measured |
+| S4e | Music on the model (builds on S1b) | C | S4a, S1b | Music screen reads only its snapshot; playback, track list and album art unchanged on the device |
 
 ### Then
 
 | # | Item | Owner | Depends on | Done when |
 |---|---|---|---|---|
 | S5 | Rendering: double buffers or direct mode, the P4's PPA/2D unit, dirty regions in the scope, perf monitor off in release | C | S4c, measurements | Measured gains only |
-| G1 | GOES app shell (aiming view, image viewer, EMWIN ticker) on the registry, with dummy data | N | S3 | Opens and closes inside its declared memory budget |
+| G1 | GOES app shell (aiming view, image viewer, EMWIN ticker) on the registry, with dummy data | N | S4a | Opens and closes inside its declared memory budget |
 
 ## 4. Work alongside the sprint (not UI)
 
@@ -152,5 +152,5 @@ S1 (#19) ─┬─ S1b music ─┐
 D1 design ┴─────────────┘                                     ├─ S4c scope ── S5 render
 S1c I2C hang (any time)                                       ├─ S4d Meshy + emoji
 M measurements (before S3)                                    ├─ S4e music
-                                                              └─ G1 GOES app shell
+                                                              └─ G1 GOES app shell (on the model core)
 ```
