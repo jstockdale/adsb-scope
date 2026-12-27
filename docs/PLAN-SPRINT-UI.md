@@ -74,6 +74,10 @@ traffic, and the heap with the scope and Meshy screens open.
 | NFC (ST25R3916) | Keyboard board variant only, not in our build. ST's demo code is not a driver we keep. Tap-to-provision is a later item. |
 | CC1101 | Keyboard/T-MixRF only. Its use is 868/915 MHz light-aviation traffic (ADS-L, OGN). That can also run on the SX1262; roadmap item, not this sprint. |
 | NRF24L01 | Drop: no aviation use that the C6's BLE/Wi-Fi does not cover. |
+| Speaker, mic, Ethernet, vibration tasks | **Start on demand** (John, 2026-12-27): all used or planned; their tasks and stacks exist only while needed. |
+| `at_task` | Drop with S2b. It was LilyGo's AT test for a C6 running ESP-AT; we flash ESP-Hosted, so it only feeds the CIT "ADS-B status" page, which becomes the diagnostics page. |
+| `isp_task` | The camera's image signal processor (started by the camera driver), not the IMU: starts and stops with the camera screen (S2a). |
+| IMU (ICM-20948) | **Keep and make instrument-grade**: a virtual horizon for pilots (AHRS fusion at 100–200 Hz, calibration, temperature compensation, mounting alignment, GPS-aided acceleration correction, labelled "not certified"). A screen after G1; roadmap item. |
 | Emoji (Meshy) | Keep. LZ4-compressed in flash, decoded on first draw into a small PSRAM cache (LVGL 9's built-in LZ4). |
 | GOES app on the device | Yes, once screens are modular and the model core exists (G1, after S4a). |
 
@@ -96,7 +100,7 @@ in §0.
 |---|---|---|---|---|
 | S2a | Camera buffers allocated on entering the camera screen and freed on leaving; the boot box becomes a notice. Note: on unit 3 `esp_video_init` finds **no sensor** (none at 0x3C or 0x30), yet `App_Video_Init()` reports success and still sets up 1280×720 buffers (8.3 MB). It also must run before `Screen_Init()` (MIPI-CSI before DSI, main.cpp:4950), so check whether the whole init can move to screen entry, or only its frame buffers | C | S1 | No sensor: no camera buffers at all. With a sensor: buffers only while the camera screen is open. PSRAM free at steady state up by ~8 MB; camera still works (J checks a preview) |
 | S2b | CIT trimmed to a diagnostics page; touch-test canvas allocated in that test only | C | S1 | +1.4 MB PSRAM; diagnostics still show dongle status |
-| S2c | Drop the RF demo screens, the `scope_app_task` stub, and the demo tasks we don't use (decide each of §1's list with J) | C | S1 | Lines and stacks gone; nothing reachable is lost |
+| S2c | Drop the RF demo screens, the `scope_app_task` stub and `at_task`; start the speaker, mic, Ethernet and vibration tasks on demand (§2) | C | S1 | Lines and stacks gone; nothing reachable is lost; each on-demand task starts when used and is gone after |
 | S2d | `esp_netif_init()` and the default event loop moved out of `Ethernet_Init()`; Ethernet made optional (Kconfig) | C | S1 | Wi-Fi and MQTT work with Ethernet off |
 | S2e | Scope trails: 3.6 MB for 256 aircraft. Size to the traffic actually seen, or allocate while the scope is open | C | S1 | Measured saving; trails still drawn |
 
