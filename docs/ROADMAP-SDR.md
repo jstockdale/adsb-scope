@@ -281,22 +281,29 @@ four concrete gaps block XTR bring-up:
 Gliders, paragliders, hang gliders, ultralights, and skydivers rarely carry
 1090 MHz ADS-B transponders. Receiving open sub-GHz and 2.4 GHz light-aviation
 broadcasts fills that blind spot both at ground soaring/dropzone sites and in
-the air—without requiring an RTL-SDR dongle.
+the air—using the board's existing radios (or a second RTL-SDR dongle).
 
-- **FANET (LoRa — 915 MHz US / 868.2 MHz EU):** Open paraglider, hang-glider,
-  glider, and skydiver tracking protocol (position, climb/vario rate, thermal/
-  wind telemetry, ground weather stations). Because FANET uses **LoRa**, it
-  belongs directly on the **already-onboard SX1262** via `RadioLib`
-  (time-shared with Meshy or selectable as a radio profile).
+- **FANET (LoRa — 868.2 MHz EU; US channel/SF/BW `[verify against FANET spec]`):**
+  Open paraglider, hang-glider, glider, and skydiver tracking protocol
+  (position, climb/vario rate, thermal/wind telemetry, ground weather stations).
+  Because FANET uses **LoRa**, it belongs directly on the **already-onboard
+  SX1262** via `RadioLib` (time-shared with Meshy or selectable as a radio
+  profile).
 - **ADS-L (EASA open standard) and OGN Tracker (FSK — 868.2 / 868.4 MHz EU,
-  902–928 MHz US):** Open sub-GHz FSK traffic protocols widely used by gliders
-  and ground stations. Both can run on the onboard **SX1262** in FSK mode
-  (time-shared with Meshy), or on a dedicated **CC1101** (populated on LilyGo's
-  T-Display-P4 Keyboard / T-MixRF add-on or an external SPI module) to receive
-  continuously without interrupting Meshy.
-- **FAA / ASTM Drone Remote ID (2.4 GHz Wi-Fi Beacon/NAN + BLE 4/5):** Fits the
-  onboard **ESP32-C6** coprocessor directly—useful around ultralight strips,
-  paragliding launches, dropzones, and GA airports.
+  902–928 MHz US `[verify exact channels against EASA ADS-L SRD-860 & OGN spec]`):**
+  Open sub-GHz FSK traffic protocols widely used by gliders and ground stations.
+  They can be received via three paths:
+  1. Onboard **SX1262** in FSK mode (time-shared with Meshy).
+  2. A dedicated **CC1101** (populated on LilyGo's T-Display-P4 Keyboard /
+     T-MixRF add-on or an external SPI module) to receive continuously without
+     interrupting Meshy.
+  3. A **second RTL-SDR dongle** tuned to 868 / 915 MHz (the standard OGN
+     ground-station approach, tying directly into Phase 1 dual-dongle support).
+- **FAA / ASTM Drone Remote ID (2.4 GHz Wi-Fi Beacon/NAN + BLE 4/5):** Potential
+  mode on the onboard **ESP32-C6**, subject to ESP-Hosted / `esp_wifi_remote`
+  exposing promiscuous Wi-Fi (Beacon/NAN) and BLE scanning to the P4 and
+  coexisting with the STA connection (Wi-Fi channel-hopping vs MQTT association;
+  BLE legacy-advertising Remote ID is the easier half).
 - **Receive-only first:** Transmitting on 868/915 MHz raises regional duty-cycle,
   power, and aviation-equipment regulatory rules; initial implementation is
   strictly **receive-only**.
