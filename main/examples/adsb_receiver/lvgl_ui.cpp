@@ -4769,6 +4769,8 @@ namespace Lvgl_Ui
             static int32_t last_x = 0, last_y = 0;
 
             if (code == LV_EVENT_PRESSED) {
+                // A finger lifted last at the end of a pinch is neither a tap nor a pan
+                if (s.pinch_active || lv_tick_elaps(s.pinch_end_ms) < 400) { s.touch_active = false; return; }
                 s.touch_active = true;
                 s.touch_start_x = p.x;
                 s.touch_start_y = p.y;
@@ -4962,8 +4964,41 @@ namespace Lvgl_Ui
         }
     }
 
+    // Pinch to zoom on the scope. Two fingers are not a pointer to LVGL (the
+    // touch read passes it one finger only), so the scope reads both from
+    // _touch_point, which the touch read keeps (finger_count 0 once released),
+    // here on the LVGL task at the start of each frame. The zoom follows the
+    // change in finger spacing from the start of the pinch, within the +/-
+    // buttons' range, about the scope's centre as they do.
+    void System::win_scope_pinch_poll(void)
+    {
+        auto &s = _registry.win.scope;
+        const TouchPoint &tp = _touch_point;
+        if (tp.finger_count == 2 && tp.info.size() >= 2) {
+            const float dx = (float)tp.info[1].x - (float)tp.info[0].x;
+            const float dy = (float)tp.info[1].y - (float)tp.info[0].y;
+            const float dist = sqrtf(dx * dx + dy * dy);
+            if (dist < 1.0f) return;
+            if (!s.pinch_active) {
+                s.pinch_active = true;
+                s.pinch_start_dist = dist;
+                s.zoom_start = s.zoom;
+                s.touch_active = false;   // no pan or tap from the first finger down
+                return;
+            }
+            float z = s.zoom_start * dist / s.pinch_start_dist;
+            if (z > 8.0f) z = 8.0f;
+            if (z < 0.25f) z = 0.25f;
+            s.zoom = z;
+        } else if (s.pinch_active) {
+            s.pinch_active = false;
+            s.pinch_end_ms = lv_tick_get();   // the finger left last is not a tap or a pan
+        }
+    }
+
     void System::win_scope_redraw(void)
     {
+        win_scope_pinch_poll();
         lv_obj_t *canvas = _registry.win.scope.canvas;
         if (!canvas || !_registry.win.scope.canvas_buf) return;
 
