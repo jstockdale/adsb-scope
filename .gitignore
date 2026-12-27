@@ -35,4 +35,5 @@ harness/test_dm
 harness/test_fields
 harness/test_tz
 harness/test_sdr_logic
+harness/test_ui_remote
 /dependencies.lock

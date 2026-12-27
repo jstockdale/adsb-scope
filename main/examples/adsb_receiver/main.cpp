@@ -72,6 +72,8 @@
 
 #include "class_driver.h"
 #include "sdr_logic.h"
+#include "ui_remote.h"
+#include <atomic>
 #include "serial_console.h"
 #include "music_player.h"
 #include "mqtt_feeder.h"
@@ -2159,6 +2161,44 @@ void iis_transmission_data_stream_task(void *arg)
     }
 }
 
+// ── Touch from the serial console (`ui tap`, `ui swipe`, ...; ui_remote.h) ──
+// The console posts one gesture at a time; the touch read below, on the LVGL
+// task, takes its points instead of the panel's until it is over.
+static ui_gesture_t          s_remote_gesture;
+static std::atomic<int>      s_remote_state{0};   // 0 idle, 1 posted, 2 running
+static uint32_t              s_remote_t0;          // LVGL task only
+
+// Console task. False while another gesture is posted or running.
+extern "C" bool ui_remote_post(const ui_gesture_t *g)
+{
+    int idle = 0;
+    if (!s_remote_state.compare_exchange_strong(idle, 3)) return false;   // 3: being written
+    s_remote_gesture = *g;
+    s_remote_state = 1;
+    return true;
+}
+
+// LVGL task: the console gesture's touch now, if one is posted or running.
+static bool ui_remote_touch(Lvgl_Ui::System::TouchPoint &tp, bool &active)
+{
+    int st = s_remote_state.load();
+    if (st == 1) { s_remote_t0 = esp_log_timestamp(); s_remote_state = 2; st = 2; }
+    if (st != 2) return false;
+    ui_touch_sample_t smp;
+    if (!ui_gesture_sample(&s_remote_gesture, esp_log_timestamp() - s_remote_t0, &smp)) {
+        s_remote_state = 0;   // over: the panel again from the next read
+        active = false;
+        return true;
+    }
+    tp.finger_count = smp.fingers;
+    tp.edge_touch_flag = smp.edge;
+    tp.info.clear();
+    for (int i = 0; i < smp.fingers; i++)
+        tp.info.push_back({(uint16_t)smp.x[i], (uint16_t)smp.y[i], 1});
+    active = smp.fingers > 0;
+    return true;
+}
+
 void my_touchpad_read(lv_indev_t *indev, lv_indev_data_t *data)
 {
     static size_t edge_touch_scheduled_shutdown_time = 0;
@@ -2176,8 +2216,12 @@ void my_touchpad_read(lv_indev_t *indev, lv_indev_data_t *data)
     // --- Unified touch input: runtime screen type detection ---
     bool got_touch = false;
     Lvgl_Ui::System::TouchPoint tp;
+    bool remote_active = false;
+    const bool remote = ui_remote_touch(tp, remote_active);
 
-    if (screen_is_rm69a10()) {
+    if (remote) {
+        got_touch = remote_active;   // released: falls through to the release below
+    } else if (screen_is_rm69a10()) {
         Cpp_Bus_Driver::Gt9895::Touch_Point raw;
         if (GT9895->get_multiple_touch_point(raw)) {
             tp.finger_count = raw.finger_count;
@@ -2211,8 +2255,10 @@ void my_touchpad_read(lv_indev_t *indev, lv_indev_data_t *data)
             } else {
                 HI8561_T->start_pwm_gradient_time(g_settings.brightness, 200);
             }
-            data->state = LV_INDEV_STATE_REL;  // swallow the wake touch
-            return;
+            if (!remote) {
+                data->state = LV_INDEV_STATE_REL;  // swallow the wake touch (a console gesture goes through)
+                return;
+            }
         }
         if (System_Ui->get_current_win() == Lvgl_Ui::System::Current_Win::CIT_TOUCH_TEST)
         {
