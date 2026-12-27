@@ -4,6 +4,7 @@
  */
 
 #include "class_driver.h"
+#include "sdr_logic.h"
 #include "serial_console.h"
 #include "sd_config.h"
 #include "device_settings.h"
@@ -732,16 +733,12 @@ static bool gain_table_load(rtlsdr_dev_t *dev) {
     }
     rtlsdr_get_tuner_gains(dev, tab);
     uint16_t g[GAIN_TABLE_MAX];
-    int n = 0;
-    for (int i = 0; i < n_all && n < GAIN_TABLE_MAX; i++)
-        if (tab[i] >= 0 && (n == 0 || tab[i] > g[n - 1])) g[n++] = (uint16_t)tab[i];
+    int floor_idx = 0;
+    const int n = gain_table_build(tab, n_all, g, GAIN_TABLE_MAX, GAIN_FLOOR_TENTHS, &floor_idx);
     if (n < 2) {
         ESP_LOGW(TAG, "tuner has %d usable gain steps - keeping the table in use", n);
         return false;
     }
-    int floor_idx = n - 1;
-    for (int i = 0; i < n; i++)
-        if (g[i] >= GAIN_FLOOR_TENTHS) { floor_idx = i; break; }
     ESP_LOGI(TAG, "Gain table: %d steps, %.1f to %.1f dB, floor %.1f dB",
              n, g[0] / 10.0, g[n - 1] / 10.0, g[floor_idx] / 10.0);
     if (n == s_gain_count && memcmp(g, s_gains, (size_t)n * sizeof(g[0])) == 0)
