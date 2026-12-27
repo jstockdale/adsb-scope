@@ -8,6 +8,7 @@
 #include "lvgl_ui.h"
 #include "class_driver.h"
 #include <math.h>
+#include <atomic>
 #include <string.h>
 #include "esp_heap_caps.h"
 #include "esp_timer.h"
@@ -9116,8 +9117,31 @@ namespace Lvgl_Ui
     // Persistent decoded pixel buffer and LVGL image descriptor (allocated once, never freed)
     static uint8_t  *s_art_pixels = nullptr;     // PSRAM: decoded RGB565 pixels
     static size_t    s_art_pixels_alloc = 0;     // allocated size
-    static lv_image_dsc_t s_art_dsc = {};        // LVGL image descriptor
+    static lv_image_dsc_t s_art_dsc = {};        // LVGL image descriptor: what the widget shows (s_art_shown)
     static int       s_art_track_idx = -1;       // track index of current art (-1 = none)
+
+    // ─── Music SD work off the LVGL task ───────────────────────────────────
+    // Scanning /sdcard/music and loading + decoding album art read the card
+    // (and a big APIC tag can take a while), so they run on music_io_task.
+    // The LVGL task posts requests and, on the screen's timer, takes finished
+    // results. The worker decodes into s_art_pixels (described by
+    // s_art_work_dsc); the LVGL task copies a finished picture into
+    // s_art_shown, the buffer the widget draws from, so the worker never
+    // writes a buffer LVGL may be reading. Ownership of s_art_pixels passes
+    // through s_art_ready: -2 the worker's, otherwise a picture for that track
+    // waiting for the LVGL task, which hands the buffer back by setting -2.
+    static lv_image_dsc_t s_art_work_dsc = {};   // the worker's result in s_art_pixels
+    static uint8_t  *s_art_shown = nullptr;      // PSRAM: the picture on screen
+    #define ART_SHOWN_MAX_BYTES (544 * 544 * 2)  // ART_DISPLAY_SIZE squared, RGB565
+    static std::atomic<int>  s_art_want{-2};     // track whose art the screen wants (-2 none)
+    static std::atomic<int>  s_art_ready{-2};    // track whose art waits in s_art_pixels (-2 none)
+    static std::atomic<bool> s_music_scan_want{false};
+    static std::atomic<bool> s_music_scanning{false};  // the track list is being rewritten
+    static std::atomic<int>  s_music_scan_gen{0};      // count of finished scans
+    static TaskHandle_t      s_music_io_task = nullptr;
+    static void music_io_kick(void) { if (s_music_io_task) xTaskNotifyGive(s_music_io_task); }
+    // The controls and the track list leave the list alone while it is rewritten
+    static bool music_list_busy(void) { return s_music_scan_want.load() || s_music_scanning.load(); }
 
     // Max art pixel buffer: 1024x1024 (padded to 16) RGB565 = 2MB PSRAM.
     // Covers virtually all embedded album art. After decode, we downscale
@@ -9232,11 +9256,11 @@ namespace Lvgl_Ui
             }
         }
 
-        s_art_dsc.header.cf = LV_COLOR_FORMAT_RGB565;
-        s_art_dsc.header.w = width;
-        s_art_dsc.header.h = height;
-        s_art_dsc.data_size = needed;
-        s_art_dsc.data = s_art_pixels;
+        s_art_work_dsc.header.cf = LV_COLOR_FORMAT_RGB565;
+        s_art_work_dsc.header.w = width;
+        s_art_work_dsc.header.h = height;
+        s_art_work_dsc.data_size = needed;
+        s_art_work_dsc.data = s_art_pixels;
     }
 
     // Decode JPEG album art using ESP32-P4 hardware JPEG decoder.
@@ -9308,49 +9332,80 @@ namespace Lvgl_Ui
 
         ESP_LOGI("ART", "Art ready: %lux%lu RGB565", (unsigned long)final_w, (unsigned long)final_h);
 
-        s_art_dsc.header.cf = LV_COLOR_FORMAT_RGB565;
-        s_art_dsc.header.w = final_w;
-        s_art_dsc.header.h = final_h;
-        s_art_dsc.data_size = final_w * final_h * 2;
-        s_art_dsc.data = s_art_pixels;
+        s_art_work_dsc.header.cf = LV_COLOR_FORMAT_RGB565;
+        s_art_work_dsc.header.w = final_w;
+        s_art_work_dsc.header.h = final_h;
+        s_art_work_dsc.data_size = final_w * final_h * 2;
+        s_art_work_dsc.data = s_art_pixels;
 
         return true;
     }
 
-    // Update album art widget for the given track. Called from init_win_music
-    // and from the 500ms timer on track change.
+    // The worker: card scans and album art, one request at a time.
+    static void music_io_task(void *arg) {
+        (void)arg;
+        for (;;) {
+            ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+            if (s_music_scan_want.exchange(false)) {
+                s_music_scanning = true;
+                // Only while stopped, as before: playback reads the track list
+                if (music_player_get_info().state == MUSIC_STATE_STOPPED) music_player_scan();
+                s_music_scanning = false;
+                s_music_scan_gen++;
+            }
+            if (s_art_ready.load() != -2) continue;   // the last picture is not taken yet
+            const int idx = s_art_want.exchange(-2);
+            if (idx == -2) continue;
+            if (!art_ensure_resources()) {
+                ESP_LOGW("ART", "Art resources unavailable");
+                continue;
+            }
+            bool has_art = idx >= 0 && music_player_load_album_art(idx) && decode_album_art_jpeg();
+            if (!has_art) {
+                ESP_LOGI("ART", "No embedded art for track %d, using gradient", idx);
+                generate_fallback_art(270, 270);  // half-size, LVGL will scale up to 540
+            }
+            if (s_art_work_dsc.data && s_art_work_dsc.data_size <= ART_SHOWN_MAX_BYTES) s_art_ready = idx;
+        }
+    }
+
+    static bool music_io_start(void) {
+        if (s_music_io_task) return true;
+        if (xTaskCreateWithCaps(music_io_task, "music_io", 6 * 1024, nullptr, 2, &s_music_io_task,
+                                MALLOC_CAP_SPIRAM) != pdPASS) {
+            ESP_LOGE("ART", "music_io task not started - no scans or album art");
+            s_music_io_task = nullptr;
+            return false;
+        }
+        return true;
+    }
+
+    // LVGL task: show a finished picture, then ask for the given track's art
+    // if that is not the one shown or on its way. Called from init_win_music
+    // and the screen's timer.
     static void refresh_album_art(lv_obj_t *art_widget, int track_idx) {
         if (!art_widget) return;
-        if (track_idx == s_art_track_idx) return;  // already showing this track's art
-
-        // Lazy-init persistent pixel buffer + JPEG engine on first call
-        if (!art_ensure_resources()) {
-            ESP_LOGW("ART", "Art resources unavailable");
-            return;
-        }
-
-        bool has_art = false;
-        if (track_idx >= 0) {
-            has_art = music_player_load_album_art(track_idx);
-            if (has_art) {
-                has_art = decode_album_art_jpeg();
+        const int ready = s_art_ready.load();
+        if (ready != -2) {
+            if (!s_art_shown)
+                s_art_shown = (uint8_t *)heap_caps_malloc(ART_SHOWN_MAX_BYTES, MALLOC_CAP_SPIRAM);
+            if (s_art_shown) {
+                memcpy(s_art_shown, s_art_work_dsc.data, s_art_work_dsc.data_size);
+                s_art_dsc = s_art_work_dsc;
+                s_art_dsc.data = s_art_shown;
+                s_art_track_idx = ready;
+                lv_image_set_src(art_widget, &s_art_dsc);
+                lv_obj_set_size(art_widget, 540, 540);
+                lv_image_set_inner_align(art_widget, LV_IMAGE_ALIGN_STRETCH);
+                // Force redraw - same &s_art_dsc pointer but different pixel data
+                lv_obj_invalidate(art_widget);
             }
+            s_art_ready = -2;     // s_art_pixels is the worker's again
+            music_io_kick();      // it may have a newer request waiting
         }
-
-        if (!has_art) {
-            // Generate fallback gradient (writes into persistent s_art_pixels)
-            ESP_LOGI("ART", "No embedded art for track %d, using gradient", track_idx);
-            generate_fallback_art(270, 270);  // half-size, LVGL will scale up to 540
-        }
-
-        s_art_track_idx = track_idx;
-
-        if (s_art_dsc.data) {
-            lv_image_set_src(art_widget, &s_art_dsc);
-            lv_obj_set_size(art_widget, 540, 540);
-            lv_image_set_inner_align(art_widget, LV_IMAGE_ALIGN_STRETCH);
-            // Force redraw — same &s_art_dsc pointer but different pixel data
-            lv_obj_invalidate(art_widget);
+        if (track_idx != s_art_track_idx && track_idx != s_art_want.load()) {
+            s_art_want = track_idx;
+            music_io_kick();
         }
     }
 
@@ -9359,9 +9414,17 @@ namespace Lvgl_Ui
         // Re-scan SD card for tracks every time window opens.
         // Handles: SD card inserted/removed, files added/deleted since boot.
         // Only scan if not currently playing — avoids overwriting track data mid-playback.
+        // The scan runs on music_io_task; the timer below finishes opening the
+        // screen (track list, auto-play) once it is done.
         music_player_info_t pre_info = music_player_get_info();
-        if (pre_info.state == MUSIC_STATE_STOPPED) {
-            music_player_scan();
+        static int s_scan_gen_seen = 0;
+        static bool s_autoplay_pending = false;
+        const bool io_up = music_io_start();
+        if (pre_info.state == MUSIC_STATE_STOPPED && io_up) {
+            s_scan_gen_seen = s_music_scan_gen.load();
+            s_autoplay_pending = true;
+            s_music_scan_want = true;
+            music_io_kick();
         }
 
         // 主界面
@@ -9477,6 +9540,13 @@ namespace Lvgl_Ui
                                 lv_obj_t *btn = lv_event_get_target_obj(e);
                                 lv_event_code_t code = lv_event_get_code(e);
 
+                                if (code == LV_EVENT_CLICKED && music_list_busy())
+                                {
+                                    // The track list is being rewritten: undo the toggle
+                                    if (lv_obj_has_state(btn, LV_STATE_CHECKED)) lv_obj_remove_state(btn, LV_STATE_CHECKED);
+                                    else lv_obj_add_state(btn, LV_STATE_CHECKED);
+                                    return;
+                                }
                                 if (code == LV_EVENT_CLICKED) 
                                 {
                                     if (lv_obj_has_state(btn, LV_STATE_CHECKED)) 
@@ -9516,6 +9586,7 @@ namespace Lvgl_Ui
         // Previous track callback
         lv_obj_add_event_cb(_registry.win.music.imagebutton.switch_left, [](lv_event_t *e) {
             if (lv_event_get_code(e) != LV_EVENT_CLICKED) return;
+            if (music_list_busy()) return;
             System *self = static_cast<System *>(lv_event_get_user_data(e));
             music_player_prev();
             // Update labels
@@ -9538,6 +9609,7 @@ namespace Lvgl_Ui
         // Next track callback
         lv_obj_add_event_cb(_registry.win.music.imagebutton.switch_right, [](lv_event_t *e) {
             if (lv_event_get_code(e) != LV_EVENT_CLICKED) return;
+            if (music_list_busy()) return;
             System *self = static_cast<System *>(lv_event_get_user_data(e));
             music_player_next();
             // Update labels
@@ -9754,7 +9826,7 @@ namespace Lvgl_Ui
             lv_obj_set_style_pad_bottom(pl_header, 8, LV_PART_MAIN);
 
             music_player_info_t pl_info = music_player_get_info();
-            int count = music_player_track_count();
+            int count = music_list_busy() ? 0 : music_player_track_count();   // shown when the scan is done
 
             for (int i = 0; i < count; i++) {
                 const music_track_t *trk = music_player_get_track(i);
@@ -9800,6 +9872,7 @@ namespace Lvgl_Ui
                 // Tap to jump to track — stays open, rebuilds to show new highlight
                 lv_obj_add_event_cb(row_btn, [](lv_event_t *e) {
                     if (lv_event_get_code(e) != LV_EVENT_CLICKED) return;
+                    if (music_list_busy()) return;
                     int idx = (int)(intptr_t)lv_obj_get_user_data(lv_event_get_target_obj(e));
 
                     int cnt = music_player_track_count();
@@ -9868,6 +9941,26 @@ namespace Lvgl_Ui
         s_music_timer = lv_timer_create([](lv_timer_t *t) {
             System *self = static_cast<System *>(lv_timer_get_user_data(t));
             if (self->_current_win != Current_Win::MUSIC) return;
+            if (music_list_busy()) return;   // the track list is being rewritten
+            if (s_music_scan_gen.load() != s_scan_gen_seen) {
+                // A scan finished: show the new list, then auto-play as opening does
+                s_scan_gen_seen = s_music_scan_gen.load();
+                if (s_rebuild_fn) s_rebuild_fn();
+                if (s_autoplay_pending) {
+                    s_autoplay_pending = false;
+                    if (music_player_track_count() > 0) {
+                        self->_registry.win.music.play_flag = true;
+                        self->set_win_music_play_imagebutton_status(true);
+                        self->set_music_start_end(true);
+                    } else {
+                        if (self->_registry.win.music.label.song_name)
+                            lv_label_set_text(self->_registry.win.music.label.song_name, "No mp3s found in");
+                        if (self->_registry.win.music.label.artist)
+                            lv_label_set_text(self->_registry.win.music.label.artist, "/sdcard/music/");
+                        return;
+                    }
+                }
+            }
             music_player_info_t info = music_player_get_info();
             if (info.state == MUSIC_STATE_PLAYING || info.state == MUSIC_STATE_PAUSED) {
                 self->set_win_music_current_total_time(info.position_s, info.duration_s);
@@ -9926,8 +10019,14 @@ namespace Lvgl_Ui
 
         lv_obj_update_layout(_registry.win.music.root);
 
-        // Auto-play if tracks available
-        if (music_player_track_count() > 0) {
+        // Auto-play if tracks available. While the scan runs, the timer does it
+        // when the scan is done.
+        if (s_autoplay_pending) {
+            if (_registry.win.music.label.song_name)
+                lv_label_set_text(_registry.win.music.label.song_name, "Scanning");
+            if (_registry.win.music.label.artist)
+                lv_label_set_text(_registry.win.music.label.artist, "/sdcard/music/");
+        } else if (music_player_track_count() > 0) {
             _registry.win.music.play_flag = true;
             set_win_music_play_imagebutton_status(true);
             set_music_start_end(true);
