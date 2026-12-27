@@ -9346,12 +9346,17 @@ namespace Lvgl_Ui
         (void)arg;
         for (;;) {
             ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
-            if (s_music_scan_want.exchange(false)) {
+            if (s_music_scan_want.load()) {
+                // Busy is never seen clear while the list changes: scanning is
+                // set before the request is taken, and cleared only after the
+                // finished scan is counted.
                 s_music_scanning = true;
+                s_music_scan_want = false;
                 // Only while stopped, as before: playback reads the track list
                 if (music_player_get_info().state == MUSIC_STATE_STOPPED) music_player_scan();
-                s_music_scanning = false;
+                s_art_want = -2;        // a track number from before the scan may mean another track now
                 s_music_scan_gen++;
+                s_music_scanning = false;
             }
             if (s_art_ready.load() != -2) continue;   // the last picture is not taken yet
             const int idx = s_art_want.exchange(-2);
@@ -9420,6 +9425,7 @@ namespace Lvgl_Ui
         static int s_scan_gen_seen = 0;
         static bool s_autoplay_pending = false;
         const bool io_up = music_io_start();
+        s_autoplay_pending = false;   // a scan left unfinished by an earlier visit does not count
         if (pre_info.state == MUSIC_STATE_STOPPED && io_up) {
             s_scan_gen_seen = s_music_scan_gen.load();
             s_autoplay_pending = true;
@@ -9945,6 +9951,7 @@ namespace Lvgl_Ui
             if (s_music_scan_gen.load() != s_scan_gen_seen) {
                 // A scan finished: show the new list, then auto-play as opening does
                 s_scan_gen_seen = s_music_scan_gen.load();
+                s_art_track_idx = -1;   // the same track number may be another track now
                 if (s_rebuild_fn) s_rebuild_fn();
                 if (s_autoplay_pending) {
                     s_autoplay_pending = false;
