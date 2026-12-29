@@ -97,6 +97,7 @@ meshy_channel_store_t g_meshy_channels;
 #include "wifi_hosted.h"
 #include "sd_msc_mode.h"
 #include "screenshot.h"
+#include "ondemand_task.h"
 
 #define CONFIG_APP_QUIT_PIN 0
 // The USB host library task passes every finished sample transfer to the
@@ -187,35 +188,6 @@ enum class Rtc_Mode
     GET_TIME,
 };
 
-enum class At_Mode
-{
-    TEST = 0,
-};
-
-enum class Music_File_Read_Speed_Enum
-{
-    LOW_SPEED,
-    HIGH_SPEED,
-};
-
-// WAV file header
-struct Wav_Header
-{
-    char riff_header[4];
-    uint32_t riff_size;
-    char wave_header[4];
-    char fmt_header[4];
-    uint32_t fmt_chunk_size;
-    uint16_t audio_format;
-    uint16_t num_channel;
-    uint32_t sample_rate;
-    uint32_t byte_rate;
-    uint16_t block_align;
-    uint16_t bits_per_sample;
-    char data_header[4];
-    uint32_t data_size;
-};
-
 struct System_Status
 {
     struct { bool init_flag = false; } sgm38121;
@@ -253,13 +225,8 @@ lv_obj_t *Lvgl_Startup_Progress_Bar;
 
 size_t Cycle_Time = 0;
 
-TaskHandle_t Vibration_Task_Handle = NULL;
-TaskHandle_t Speaker_Task_Handle = NULL;
-TaskHandle_t Microphone_Task_Handle = NULL;
 TaskHandle_t Imu_Task_Handle = NULL;
 TaskHandle_t Gps_Task_Handle = NULL;
-TaskHandle_t Ethernet_Task_Handle = NULL;
-TaskHandle_t At_Task_Handle = NULL;
 TaskHandle_t Sleep_Task_Handle = NULL;
 TaskHandle_t Adsb_App_Task_Handle = NULL;
 // The app tasks refresh a window while it is open and wait while it is
@@ -272,12 +239,46 @@ TaskHandle_t Adsb_App_Task_Handle = NULL;
 static volatile bool s_adsb_app_open = false;
 static volatile bool s_meshy_app_open = false;
 TaskHandle_t Meshy_App_Task_Handle = NULL;
-TaskHandle_t Scope_App_Task_Handle = NULL;
-TaskHandle_t Iis_Transmission_Data_Stream_Task = NULL;
 
 // USB host task handles — kept so app_main can clean up if needed
 static TaskHandle_t s_host_lib_task_hdl = NULL;
 static TaskHandle_t s_class_driver_task_hdl = NULL;
+
+// Tasks that exist only while they have work (plan S2c; ondemand_task.h).
+// Up to S2c they were all created at boot and parked with vTaskSuspend; the
+// test pages switched them off from outside, wherever they were, lock or no
+// lock (see the note on the app tasks above).
+//   one-shot: each request is a job; the task lingers, then ends
+//   switched: runs while its test page is open
+void device_vibration_task(void *arg);
+void device_speaker_task(void *arg);
+void device_microphone_task(void *arg);
+void device_ethernet_task(void *arg);
+void device_adsb_status_task(void *arg);
+static od_task_t s_od_vibration = OD_TASK("vibration_task",  device_vibration_task,    4 * 1024, 2, OD_ONE_SHOT, 3000);
+static od_task_t s_od_speaker   = OD_TASK("device_speaker_task", device_speaker_task, 32 * 1024, 3, OD_ONE_SHOT, 0);
+static od_task_t s_od_mic       = OD_TASK("device_microphone_task", device_microphone_task, 4 * 1024, 2, OD_SWITCHED, 0);
+static od_task_t s_od_ethernet  = OD_TASK("device_ethernet_task", device_ethernet_task, 4 * 1024, 2, OD_SWITCHED, 0);
+static od_task_t s_od_adsb_status = OD_TASK("adsb_status_task", device_adsb_status_task, 4 * 1024, 3, OD_SWITCHED, 0);
+
+static od_task_t *const s_od_all[] = {
+    &s_od_vibration, &s_od_speaker, &s_od_mic, &s_od_ethernet, &s_od_adsb_status,
+};
+
+static void ondemand_tasks_init(void)
+{
+    for (od_task_t *t : s_od_all)
+        od_task_init(t);
+}
+
+// Console `top`: the on-demand tasks, which are often not running at all.
+extern "C" void ondemand_tasks_print(void)
+{
+    printf("  on demand (created since boot):");
+    for (od_task_t *t : s_od_all)
+        printf(" %s %lu%s", t->name, (unsigned long)t->created, od_task_alive(t) ? " (running)" : "");
+    printf("\n");
+}
 
 uint8_t AW86224_Vibration_Play_Count = 0;
 
@@ -285,12 +286,6 @@ Es8311_Mode ES8311_Speaker_Mode = Es8311_Mode::TEST;
 Es8311_Mode ES8311_Microphone_Mode = Es8311_Mode::TEST;
 
 bool Music_Play_End_Flag = false;
-bool Set_Music_Current_Time_S_Flag = false;
-double Set_Music_Current_Time_S = 0;
-std::vector<char> Iis_Transmission_Data_Stream;
-size_t Iis_Read_Data_Size_Index = 0;
-std::ifstream Music_File;
-Music_File_Read_Speed_Enum Music_File_Read_Speed = Music_File_Read_Speed_Enum::HIGH_SPEED;
 
 Imu_Mode ICM20948_Imu_Mode = Imu_Mode::TEST;
 Gps_Mode L76k_Gps_Mode = Gps_Mode::RUN;
@@ -300,7 +295,6 @@ size_t L76k_Gps_Positioning_Time = 0;
 
 Ethernet_Mode Ip101gri_Ethernet_Mode = Ethernet_Mode::TEST;
 
-At_Mode Esp32c6_At_Mode = At_Mode::TEST;
 
 ppa_client_handle_t ppa_srm_handle = NULL;
 size_t data_cache_line_size = 0;
@@ -673,142 +667,6 @@ void Save_Real_Time(Cpp_Bus_Driver::Esp_At::Real_Time time)
     System_Ui->_time.time_zone = time.time_zone;
 }
 
-bool Play_Wav_File(const char *file_path)
-{
-    Music_File.open(file_path, std::ios::binary);
-
-    if (Music_File.is_open() == false)
-    {
-        printf("failed to open wav file: %s\n", file_path);
-        return false;
-    }
-
-    Wav_Header wav_header;
-    if (!Music_File.read(reinterpret_cast<char *>(&wav_header), sizeof(wav_header)))
-    {
-        printf("failed to read wav header\n");
-        Music_File.close();
-        return false;
-    }
-
-    if (strncmp(wav_header.riff_header, "RIFF", 4) != 0)
-        printf("invalid wav file format: riff_header is not 'RIFF'\n");
-    else if (strncmp(wav_header.wave_header, "WAVE", 4) != 0)
-        printf("invalid wav file format: wave_header is not 'WAVE'\n");
-    else if (strncmp(wav_header.fmt_header, "fmt ", 4) != 0)
-        printf("invalid wav file format: fmt_header is not 'fmt '\n");
-    else if (strncmp(wav_header.data_header, "data", 4) != 0)
-        printf("invalid wav file format: data_header is not 'data'\n");
-
-    printf("sample rate: %ld\n", wav_header.sample_rate);
-    printf("channels: %d\n", wav_header.num_channel);
-    printf("bits per sample: %d\n", wav_header.bits_per_sample);
-    printf("data_size: %ld\n", wav_header.data_size);
-
-    if (wav_header.sample_rate != SAMPLE_RATE ||
-        wav_header.num_channel != NUM_CHANNEL ||
-        wav_header.bits_per_sample != BITS_PER_SAMPLE)
-    {
-        printf("wav file parameters do not match i2s configuration\n");
-        Music_File.close();
-        return false;
-    }
-
-    double duration = 0.0;
-    if (wav_header.sample_rate > 0 && wav_header.num_channel > 0 && wav_header.bits_per_sample > 0)
-        duration = static_cast<double>(wav_header.data_size) / (wav_header.sample_rate * wav_header.num_channel * (wav_header.bits_per_sample / 8.0));
-
-    printf("duration: %.2f s\n", duration);
-
-    _lock_acquire(&lvgl_api_lock);
-    System_Ui->set_win_music_current_total_time(0, duration);
-    _lock_release(&lvgl_api_lock);
-
-    size_t cycle_time = 0;
-
-    Iis_Transmission_Data_Stream.clear();
-    Iis_Read_Data_Size_Index = 0;
-
-    vTaskResume(Iis_Transmission_Data_Stream_Task);
-
-    while (Music_File.good())
-    {
-        if (Music_Play_End_Flag == true)
-            break;
-
-        if (ES8311_Speaker_Mode == Es8311_Mode::TEST)
-        {
-            ES8311->write_data(c2_b16_s44100, sizeof(c2_b16_s44100));
-            ES8311_Speaker_Mode = Es8311_Mode::PLAY_MUSIC;
-        }
-
-        if (Set_Music_Current_Time_S_Flag == true)
-        {
-            printf("music play set current time: %.2f s\n", Set_Music_Current_Time_S);
-            size_t bytes_per_frame = wav_header.num_channel * (wav_header.bits_per_sample / 8);
-            std::streamoff seek_offset = static_cast<std::streamoff>(Set_Music_Current_Time_S * wav_header.sample_rate) * bytes_per_frame;
-            Music_File.seekg(sizeof(wav_header) + seek_offset, std::ios::beg);
-            Iis_Transmission_Data_Stream.clear();
-            Iis_Read_Data_Size_Index = 0;
-            Set_Music_Current_Time_S_Flag = false;
-        }
-
-        if (System_Ui->_registry.win.music.play_flag == true)
-        {
-            if (System_Ui->_current_win == Lvgl_Ui::System::Current_Win::MUSIC)
-            {
-                if (esp_log_timestamp() > cycle_time)
-                {
-                    std::streamoff current_pos = Music_File.tellg();
-                    double current_time = 0.0;
-                    if (current_pos > 0)
-                    {
-                        std::streamoff data_offset = current_pos - sizeof(wav_header);
-                        current_time = static_cast<double>(data_offset) / (wav_header.sample_rate * wav_header.num_channel * (wav_header.bits_per_sample / 8.0));
-                        _lock_acquire(&lvgl_api_lock);
-                        System_Ui->set_win_music_current_total_time(current_time, duration);
-                        _lock_release(&lvgl_api_lock);
-                    }
-                    printf("music play current time: %.2f s\n", current_time);
-                    cycle_time = esp_log_timestamp() + 1000;
-                }
-            }
-
-            if (Iis_Transmission_Data_Stream.size() > 1024 * 10)
-            {
-                size_t bytes_read = ES8311->write_data(Iis_Transmission_Data_Stream.data() + Iis_Read_Data_Size_Index, 1024 * 10);
-                Iis_Read_Data_Size_Index += bytes_read;
-            }
-        }
-
-        vTaskDelay(pdMS_TO_TICKS(10));
-    }
-
-    vTaskSuspend(Iis_Transmission_Data_Stream_Task);
-    Iis_Transmission_Data_Stream.clear();
-    Iis_Transmission_Data_Stream.shrink_to_fit();
-
-    Music_File.close();
-
-    System_Ui->_registry.win.music.play_flag = false;
-
-    if (Music_Play_End_Flag == false)
-    {
-        printf("music play finish\n");
-        _lock_acquire(&lvgl_api_lock);
-        System_Ui->set_win_music_play_imagebutton_status(System_Ui->_registry.win.music.play_flag);
-        System_Ui->set_win_music_current_total_time(0, duration);
-        _lock_release(&lvgl_api_lock);
-    }
-    else
-    {
-        printf("music play end\n");
-        Music_Play_End_Flag = false;
-    }
-
-    return true;
-}
-
 void lvgl_ui_task(void *arg)
 {
     printf("lvgl_ui_task start\n");
@@ -847,10 +705,12 @@ void lvgl_ui_task(void *arg)
 
 void device_vibration_task(void *arg)
 {
-    printf("device_vibration_task start\n");
-    vTaskSuspend(Vibration_Task_Handle);
+    od_task_t *self = (od_task_t *)arg;
 
-    while (1)
+    // Each request: every buzz asked for (or the f0 calibration), then a
+    // linger for the next one, since keyboard ticks come in runs.
+    while (od_task_next(self))
+    while (AW86224_Vibration_Play_Count != 0)
     {
         if (AW86224_Vibration_Play_Count == static_cast<uint8_t>(-1))
         {
@@ -929,21 +789,17 @@ void device_vibration_task(void *arg)
             AW86224->stop_ram_playback_waveform();
             AW86224_Vibration_Play_Count--;
         }
-        else
-        {
-            vTaskSuspend(Vibration_Task_Handle);
-        }
 
         vTaskDelay(pdMS_TO_TICKS(10));
     }
+    od_task_end();
 }
 
 void device_speaker_task(void *arg)
 {
-    printf("device_speaker_task start\n");
-    vTaskSuspend(Speaker_Task_Handle);
+    od_task_t *self = (od_task_t *)arg;
 
-    while (1)
+    while (od_task_next(self))
     {
         switch (ES8311_Speaker_Mode)
         {
@@ -984,19 +840,16 @@ void device_speaker_task(void *arg)
         default:
             break;
         }
-
-        vTaskSuspend(Speaker_Task_Handle);
     }
+    od_task_end();
 }
 
 void device_microphone_task(void *arg)
 {
-    printf("device_microphone_task start\n");
-    vTaskSuspend(Microphone_Task_Handle);
-
+    od_task_t *self = (od_task_t *)arg;
     size_t cycle_time = 0;
 
-    while (1)
+    while (od_task_next(self))
     {
         switch (ES8311_Microphone_Mode)
         {
@@ -1044,6 +897,7 @@ void device_microphone_task(void *arg)
 
         vTaskDelay(pdMS_TO_TICKS(10));
     }
+    od_task_end();
 }
 
 void device_imu_task(void *arg)
@@ -1699,12 +1553,10 @@ void device_gps_task(void *arg)
 
 void device_ethernet_task(void *arg)
 {
-    printf("device_ethernet_task start\n");
-    vTaskSuspend(Ethernet_Task_Handle);
-
+    od_task_t *self = (od_task_t *)arg;
     size_t cycle_time = 0;
 
-    while (1)
+    while (od_task_next(self))
     {
         switch (Ip101gri_Ethernet_Mode)
         {
@@ -1744,6 +1596,7 @@ void device_ethernet_task(void *arg)
 
         vTaskDelay(pdMS_TO_TICKS(10));
     }
+    od_task_end();
 }
 
 void device_rtc_task(void *arg)
@@ -1840,104 +1693,95 @@ void device_rtc_task(void *arg)
     }
 }
 
-void device_at_task(void *arg)
+// The diagnostics page's ADS-B receiver status (the CIT page that was the
+// ESP32-C6 AT test; the C6 runs ESP-Hosted, so there is no AT to test).
+void device_adsb_status_task(void *arg)
 {
-    printf("device_at_task start\n");
-    vTaskSuspend(At_Task_Handle);
-
+    od_task_t *self = (od_task_t *)arg;
     size_t cycle_time = 0;
 
-    while (1)
+    while (od_task_next(self))
     {
-        switch (Esp32c6_At_Mode)
+        if (esp_log_timestamp() > cycle_time)
         {
-        case At_Mode::TEST:
-        {
-            if (esp_log_timestamp() > cycle_time)
-            {
-                // ADS-B status display (repurposed from AT test)
-                adsb_stats_t stats = adsb_get_stats();
-                receiver_pos_t rx = adsb_get_receiver_pos();
+            // ADS-B status display (repurposed from AT test)
+            adsb_stats_t stats = adsb_get_stats();
+            receiver_pos_t rx = adsb_get_receiver_pos();
 
-                std::string status_str = "ADS-B Receiver Status\n\n";
+            std::string status_str = "ADS-B Receiver Status\n\n";
 
-                // RTL-SDR connection
-                status_str += "RTL-SDR: ";
-                if (stats.rtlsdr_connected)
-                    status_str += "[OK] connected\n";
-                else if (stats.rtlsdr_error)
-                    status_str += "[ERR] buffer alloc failed\n";
-                else
-                    status_str += "[--] not connected\n";
+            // RTL-SDR connection
+            status_str += "RTL-SDR: ";
+            if (stats.rtlsdr_connected)
+                status_str += "[OK] connected\n";
+            else if (stats.rtlsdr_error)
+                status_str += "[ERR] buffer alloc failed\n";
+            else
+                status_str += "[--] not connected\n";
 
-                // Message stats
-                char buf[128];
-                snprintf(buf, sizeof(buf), "\nMessages: %lu\nRate: %.1f msg/s\n",
-                    (unsigned long)stats.total_messages, stats.msg_rate);
+            // Message stats
+            char buf[128];
+            snprintf(buf, sizeof(buf), "\nMessages: %lu\nRate: %.1f msg/s\n",
+                (unsigned long)stats.total_messages, stats.msg_rate);
+            status_str += buf;
+
+            // DF18 (TIS-B / ADS-R / non-transponder ADS-B): counted, not shown as aircraft
+            snprintf(buf, sizeof(buf), "\nDF18: %lu  (%lu in last min)\n  TIS-B %lu  ADS-R %lu  NT %lu\n",
+                (unsigned long)stats.df18_total, (unsigned long)stats.df18_last_min,
+                (unsigned long)stats.df18_tisb, (unsigned long)stats.df18_adsr,
+                (unsigned long)stats.df18_adsb_nt);
+            status_str += buf;
+
+            snprintf(buf, sizeof(buf), "\nDecode load: %.0f%% of one core\n", stats.decode_load * 100.0f);
+            status_str += buf;
+
+            // Aircraft count
+            snprintf(buf, sizeof(buf), "\nAircraft tracked: %d\n", stats.active_aircraft);
+            status_str += buf;
+
+            // Nearest aircraft
+            if (stats.nearest_icao) {
+                snprintf(buf, sizeof(buf), "\nNearest aircraft:\n  %06lX %s\n  %.1f nm, %d ft\n",
+                    (unsigned long)stats.nearest_icao,
+                    stats.nearest_callsign[0] ? stats.nearest_callsign : "----",
+                    stats.nearest_dist_nm,
+                    stats.nearest_alt);
                 status_str += buf;
-
-                // DF18 (TIS-B / ADS-R / non-transponder ADS-B): counted, not shown as aircraft
-                snprintf(buf, sizeof(buf), "\nDF18: %lu  (%lu in last min)\n  TIS-B %lu  ADS-R %lu  NT %lu\n",
-                    (unsigned long)stats.df18_total, (unsigned long)stats.df18_last_min,
-                    (unsigned long)stats.df18_tisb, (unsigned long)stats.df18_adsr,
-                    (unsigned long)stats.df18_adsb_nt);
-                status_str += buf;
-
-                snprintf(buf, sizeof(buf), "\nDecode load: %.0f%% of one core\n", stats.decode_load * 100.0f);
-                status_str += buf;
-
-                // Aircraft count
-                snprintf(buf, sizeof(buf), "\nAircraft tracked: %d\n", stats.active_aircraft);
-                status_str += buf;
-
-                // Nearest aircraft
-                if (stats.nearest_icao) {
-                    snprintf(buf, sizeof(buf), "\nNearest aircraft:\n  %06lX %s\n  %.1f nm, %d ft\n",
-                        (unsigned long)stats.nearest_icao,
-                        stats.nearest_callsign[0] ? stats.nearest_callsign : "----",
-                        stats.nearest_dist_nm,
-                        stats.nearest_alt);
-                    status_str += buf;
-                }
-
-                // GPS status
-                status_str += "\nReceiver GPS: ";
-                if (rx.fix_valid) {
-                    snprintf(buf, sizeof(buf), "fix (%d sats)\n  %.4f, %.4f\n  HDOP: %.1f\n",
-                        rx.sats, rx.lat, rx.lon, rx.hdop);
-                    status_str += buf;
-                } else {
-                    status_str += "no fix\n";
-                }
-
-                // UTC time
-                struct timeval tv;
-                gettimeofday(&tv, NULL);
-                struct tm tm_info;
-                gmtime_r(&tv.tv_sec, &tm_info);
-                if (tm_info.tm_year + 1900 >= 2024) {
-                    snprintf(buf, sizeof(buf), "\nUTC: %04d-%02d-%02d %02d:%02d:%02d\n",
-                        tm_info.tm_year + 1900, tm_info.tm_mon + 1, tm_info.tm_mday,
-                        tm_info.tm_hour, tm_info.tm_min, tm_info.tm_sec);
-                    status_str += buf;
-                }
-
-                _lock_acquire(&lvgl_api_lock);
-                if (System_Ui->_registry.win.cit.esp32c6_at_test.data_label)
-                    lv_label_set_text(System_Ui->_registry.win.cit.esp32c6_at_test.data_label, status_str.c_str());
-                _lock_release(&lvgl_api_lock);
-
-                cycle_time = esp_log_timestamp() + 1000;
             }
-        }
-        break;
 
-        default:
-            break;
+            // GPS status
+            status_str += "\nReceiver GPS: ";
+            if (rx.fix_valid) {
+                snprintf(buf, sizeof(buf), "fix (%d sats)\n  %.4f, %.4f\n  HDOP: %.1f\n",
+                    rx.sats, rx.lat, rx.lon, rx.hdop);
+                status_str += buf;
+            } else {
+                status_str += "no fix\n";
+            }
+
+            // UTC time
+            struct timeval tv;
+            gettimeofday(&tv, NULL);
+            struct tm tm_info;
+            gmtime_r(&tv.tv_sec, &tm_info);
+            if (tm_info.tm_year + 1900 >= 2024) {
+                snprintf(buf, sizeof(buf), "\nUTC: %04d-%02d-%02d %02d:%02d:%02d\n",
+                    tm_info.tm_year + 1900, tm_info.tm_mon + 1, tm_info.tm_mday,
+                    tm_info.tm_hour, tm_info.tm_min, tm_info.tm_sec);
+                status_str += buf;
+            }
+
+            _lock_acquire(&lvgl_api_lock);
+            if (System_Ui->_registry.win.cit.esp32c6_at_test.data_label)
+                lv_label_set_text(System_Ui->_registry.win.cit.esp32c6_at_test.data_label, status_str.c_str());
+            _lock_release(&lvgl_api_lock);
+
+            cycle_time = esp_log_timestamp() + 1000;
         }
 
         vTaskDelay(pdMS_TO_TICKS(10));
     }
+    od_task_end();
 }
 
 void device_adsb_app_task(void *arg)
@@ -2105,56 +1949,6 @@ void device_meshy_app_task(void *arg)
             }
 
             cycle_time = esp_log_timestamp() + 500;
-        }
-
-        vTaskDelay(pdMS_TO_TICKS(10));
-    }
-}
-
-void device_scope_app_task(void *arg)
-{
-    // This task is no longer used — scope redraws via LVGL timer instead.
-    // Kept as a stub so the task handle/creation doesn't need to change.
-    printf("device_scope_app_task start (stub — using LVGL timer)\n");
-    vTaskSuspend(NULL);
-    while (1) { vTaskDelay(pdMS_TO_TICKS(1000)); }
-}
-
-void iis_transmission_data_stream_task(void *arg)
-{
-    printf("iis_transmission_data_stream_task start\n");
-
-    size_t cycle_time = 0;
-
-    vTaskSuspend(Iis_Transmission_Data_Stream_Task);
-
-    while (1)
-    {
-        if (esp_log_timestamp() > cycle_time)
-        {
-            if (Music_File.good())
-            {
-                const auto current_buf_size = Iis_Transmission_Data_Stream.size();
-                if (current_buf_size < 1024 * 300)
-                {
-                    Iis_Transmission_Data_Stream.resize(current_buf_size + 1024 * 20);
-                    Music_File.read(Iis_Transmission_Data_Stream.data() + current_buf_size, 1024 * 20);
-                    std::streamsize bytes_read = Music_File.gcount();
-                    if (bytes_read < 1024 * 20)
-                        Iis_Transmission_Data_Stream.erase(Iis_Transmission_Data_Stream.end() - (1024 * 20 - bytes_read), Iis_Transmission_Data_Stream.end());
-                }
-            }
-
-            cycle_time = esp_log_timestamp() + 30;
-        }
-
-        if (Music_File.good())
-        {
-            if (Iis_Read_Data_Size_Index > 1024 * 250)
-            {
-                Iis_Transmission_Data_Stream.erase(Iis_Transmission_Data_Stream.begin(), Iis_Transmission_Data_Stream.begin() + 1024 * 250);
-                Iis_Read_Data_Size_Index -= 1024 * 250;
-            }
         }
 
         vTaskDelay(pdMS_TO_TICKS(10));
@@ -3085,8 +2879,9 @@ bool sd_is_logging(void) {
 // Safe to call from any task. No-op if haptic is disabled in settings.
 extern "C" void haptic_tick(void) {
     if (!g_settings.haptic_enabled) return;
-    AW86224_Vibration_Play_Count = 1;
-    vTaskResume(Vibration_Task_Handle);
+    if (AW86224_Vibration_Play_Count == 0)
+        AW86224_Vibration_Play_Count = 1;
+    od_task_request(&s_od_vibration);
 }
 
 extern "C" void xl9535_c6_enable(bool enable) {
@@ -3177,7 +2972,7 @@ void System_Ui_Callback_Init(void)
     {
         if (!g_settings.haptic_enabled) return;
         AW86224_Vibration_Play_Count = vibration_count;
-        vTaskResume(Vibration_Task_Handle);
+        od_task_request(&s_od_vibration);
     };
 
     System_Ui->_device_brightness_callback = [](uint8_t percent)
@@ -3198,7 +2993,7 @@ void System_Ui_Callback_Init(void)
     System_Ui->_win_cit_speaker_test_callback = [](void)
     {
         ES8311_Speaker_Mode = Es8311_Mode::TEST;
-        vTaskResume(Speaker_Task_Handle);
+        od_task_request(&s_od_speaker);
     };
 
     System_Ui->_win_cit_microphone_test_callback = [](bool status)
@@ -3206,10 +3001,10 @@ void System_Ui_Callback_Init(void)
         if (status == true)
         {
             ES8311_Microphone_Mode = Es8311_Mode::TEST;
-            vTaskResume(Microphone_Task_Handle);
+            od_task_request(&s_od_mic);
         }
         else
-            vTaskSuspend(Microphone_Task_Handle);
+            od_task_cancel(&s_od_mic);
     };
 
     System_Ui->_win_cit_adc_to_dac_switch_callback = [](bool status)
@@ -3252,24 +3047,19 @@ void System_Ui_Callback_Init(void)
             Ip101gri_Ethernet_Mode = Ethernet_Mode::TEST;
             Eth_Info.status.update_flag = true;
             Eth_Info.connect_ip_status.update_flag = true;
-            vTaskResume(Ethernet_Task_Handle);
+            od_task_request(&s_od_ethernet);
         }
         else
-            vTaskSuspend(Ethernet_Task_Handle);
+            od_task_cancel(&s_od_ethernet);
     };
 
     System_Ui->_win_cit_esp32c6_at_test_callback = [](bool status)
     {
         // Repurposed: shows ADS-B receiver status instead of AT test
         if (status == true)
-        {
-            Esp32c6_At_Mode = At_Mode::TEST;
-            vTaskResume(At_Task_Handle);
-        }
+            od_task_request(&s_od_adsb_status);
         else
-        {
-            vTaskSuspend(At_Task_Handle);
-        }
+            od_task_cancel(&s_od_adsb_status);
     };
 
     System_Ui->_win_camera_status_callback = [](bool status)
@@ -3312,15 +3102,6 @@ void System_Ui_Callback_Init(void)
             xTaskNotifyGive(Meshy_App_Task_Handle);
     };
 
-    System_Ui->_win_scope_status_callback = [](bool status)
-    {
-        if (Scope_App_Task_Handle == NULL) return;
-        if (status == true)
-            vTaskResume(Scope_App_Task_Handle);
-        else
-            vTaskSuspend(Scope_App_Task_Handle);
-    };
-
     System_Ui->_win_rf_config_sx1262_params_callback = [](Lvgl_Ui::System::Device_Sx1262 device_sx1262) -> bool
     {
         XL9535->pin_write(XL9535_SKY13453_VCTL,
@@ -3349,10 +3130,12 @@ void System_Ui_Callback_Init(void)
         {
             Music_Play_End_Flag = false;
             ES8311_Speaker_Mode = Es8311_Mode::PLAY_MUSIC;
-            vTaskResume(Speaker_Task_Handle);
+            od_task_request(&s_od_speaker);
         }
         else
         {
+            // Withdraw a start not yet taken, so a stop always wins
+            od_task_cancel(&s_od_speaker);
             Music_Play_End_Flag = true;
             music_player_stop();
         }
@@ -3816,12 +3599,18 @@ void got_ip_event_handler(void *arg, esp_event_base_t event_base, int32_t event_
 
 void Ethernet_Init(void)
 {
+    // esp_netif and the default event loop are started by app_main before
+    // this (plan S2d): Wi-Fi needs them whether or not Ethernet is built in.
     uint8_t eth_port_cnt = 0;
-    esp_eth_handle_t *eth_handles;
-    ESP_ERROR_CHECK(example_eth_init(&eth_handles, &eth_port_cnt));
-
-    ESP_ERROR_CHECK(esp_netif_init());
-    ESP_ERROR_CHECK(esp_event_loop_create_default());
+    esp_eth_handle_t *eth_handles = NULL;
+    esp_err_t err = example_eth_init(&eth_handles, &eth_port_cnt);
+    if (err != ESP_OK || eth_port_cnt == 0)
+    {
+        // No PHY answering is not worth a reboot loop: carry on without it
+        printf("Ethernet: not started (%s, %u ports)\n", esp_err_to_name(err), eth_port_cnt);
+        Eth_Info.status.data = "not started";
+        return;
+    }
 
     esp_netif_t *eth_netifs[eth_port_cnt];
     esp_eth_netif_glue_handle_t eth_netif_glues[eth_port_cnt];
@@ -4815,6 +4604,7 @@ static void boot_setup_check(void) {
 extern "C" void app_main(void)
 {
     printf("Hello world!\n");
+    ondemand_tasks_init();
 
     // Initialize NVS flash and load settings
     esp_err_t nvs_err = nvs_flash_init();
@@ -4949,8 +4739,17 @@ extern "C" void app_main(void)
     XL9535->pin_mode(XL9535_SD_EN, Cpp_Bus_Driver::Xl95x5::Mode::OUTPUT);
     XL9535->pin_write(XL9535_SD_EN, Cpp_Bus_Driver::Xl95x5::Value::HIGH);  // power OFF
 
+    // The network stack, for Wi-Fi and Ethernet alike (plan S2d). It used to
+    // be started inside Ethernet_Init(); wifi_hosted_init() also accepts it
+    // being started already.
+    ESP_ERROR_CHECK(esp_netif_init());
+    ESP_ERROR_CHECK(esp_event_loop_create_default());
+#if CONFIG_ADSB_ETHERNET
     Ethernet_Init();
     mem_checkpoint("after Ethernet_Init");
+#else
+    Eth_Info.status.data = "not in this build (CONFIG_ADSB_ETHERNET)";
+#endif
 
     // ── Boot setup check ─────────────────────────────────────────────
     // If Ctrl+C arrived since boot_setup_listen_start(), enter the
@@ -5315,6 +5114,10 @@ extern "C" void app_main(void)
         Sys_Status.aw86224.init_flag = true;
     }
     AW86224->init_ram_mode(Cpp_Bus_Driver::aw862xx_haptic_ram_12k_0809_170, sizeof(Cpp_Bus_Driver::aw862xx_haptic_ram_12k_0809_170));
+    // One buzz at boot, as the stock firmware did, so a dead motor shows; the
+    // task then ends after its linger, until the next haptic.
+    if (Sys_Status.aw86224.init_flag && g_settings.haptic_enabled)
+        haptic_tick();
 
     _lock_acquire(&lvgl_api_lock);
     Set_Lvgl_Startup_Progress_Bar(60);
@@ -5420,29 +5223,22 @@ extern "C" void app_main(void)
 
     mem_checkpoint("before task creation");
 
-    // ── PSRAM stacks (audio/network — drivers manage DMA internally) ──
-    xTaskCreateWithCaps(device_speaker_task,     "device_speaker_task",     32 * 1024, NULL, 3, &Speaker_Task_Handle, MALLOC_CAP_SPIRAM);
-    xTaskCreateWithCaps(device_microphone_task,  "device_microphone_task",  4 * 1024, NULL, 2, &Microphone_Task_Handle, MALLOC_CAP_SPIRAM);
-    xTaskCreateWithCaps(device_ethernet_task,    "device_ethernet_task",    4 * 1024, NULL, 2, &Ethernet_Task_Handle, MALLOC_CAP_SPIRAM);
-    xTaskCreateWithCaps(iis_transmission_data_stream_task, "iis_tx_task",  4 * 1024, NULL, 6, &Iis_Transmission_Data_Stream_Task, MALLOC_CAP_SPIRAM);
-    mem_checkpoint("after audio/net tasks (4)");
+    // The speaker, microphone, Ethernet-test, vibration and ADS-B-status
+    // tasks are created when used and end when done (s_od_*, plan S2c).
 
     // ── PSRAM stacks (I2C — driver manages DMA internally) ──
-    xTaskCreateWithCaps(device_vibration_task,      "vibration_task",      4 * 1024, NULL, 2, &Vibration_Task_Handle, MALLOC_CAP_SPIRAM);
     xTaskCreateWithCaps(device_imu_task,            "imu_task",            4 * 1024, NULL, 2, &Imu_Task_Handle, MALLOC_CAP_SPIRAM);
     xTaskCreateWithCaps(device_battery_health_task, "battery_health_task", 8 * 1024, NULL, 2, NULL, MALLOC_CAP_SPIRAM);
     xTaskCreateWithCaps(device_rtc_task,            "rtc_task",            4 * 1024, NULL, 2, NULL, MALLOC_CAP_SPIRAM);
-    mem_checkpoint("after I2C tasks (4)");
+    mem_checkpoint("after I2C tasks (3)");
 
     // ── PSRAM stacks (UART / no hardware) ──
     xTaskCreateWithCaps(device_gps_task,  "gps_task",  12 * 1024, NULL, 3, &Gps_Task_Handle, MALLOC_CAP_SPIRAM);
-    xTaskCreateWithCaps(device_at_task,   "at_task",   4 * 1024, NULL, 3, &At_Task_Handle, MALLOC_CAP_SPIRAM);
 
     // ── PSRAM stacks (app/UI display tasks — no DMA from stack) ──
     xTaskCreateWithCaps(device_adsb_app_task,    "adsb_app_task",    8 * 1024, NULL, 2, &Adsb_App_Task_Handle, MALLOC_CAP_SPIRAM);
     xTaskCreateWithCaps(device_meshy_app_task,   "meshy_app_task",   8 * 1024, NULL, 2, &Meshy_App_Task_Handle, MALLOC_CAP_SPIRAM);
-    xTaskCreateWithCaps(device_scope_app_task,   "scope_app_task",  16 * 1024, NULL, 2, &Scope_App_Task_Handle, MALLOC_CAP_SPIRAM);
-    mem_checkpoint("after all app tasks (5)");
+    mem_checkpoint("after all app tasks (2)");
 
     // Start serial console early — gives user Ctrl+C access during
     // remaining init steps (MQTT, music scan, etc.) so hangs are debuggable.

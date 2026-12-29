@@ -425,8 +425,9 @@ SD Card Recovery (class_driver.c, meshtastic_task.cpp)
 Task Priority Architecture (6 tiers, dual-core)
     │ Core 0: USB host (4) + class_driver (4) — ADS-B data path
     │ Core 1: console (3, boosted to 5 during recv) — serial + file transfer
-    │ Floating: GPS (3), speaker (3), periodic tasks (2), LVGL (1)
-    └──→ iis_tx (6) — audio DMA, highest priority, usually suspended
+    │ Floating: GPS (3), periodic tasks (2), LVGL (1)
+    └──→ On demand, only while used (ondemand_task.h): speaker (3), ADS-B
+         status page (3), vibration, mic and Ethernet test (2)
 
 Runtime Screen Detection (screen_detect.h)
     │ I2C probe: GT9895 (0x5D) → AMOLED, else → LCD
