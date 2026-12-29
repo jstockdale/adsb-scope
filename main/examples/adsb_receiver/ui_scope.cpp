@@ -167,6 +167,20 @@ namespace Lvgl_Ui
 
         // Root screen — dark radar background
         _registry.win.scope.root = lv_obj_create(NULL);
+        lv_obj_add_event_cb(_registry.win.scope.root, [](lv_event_t *e) {
+            System *self = static_cast<System *>(lv_event_get_user_data(e));
+            if (self->_registry.win.scope.root == lv_event_get_target_obj(e)) {
+                if (self->_registry.win.scope.redraw_timer) {
+                    lv_timer_delete(self->_registry.win.scope.redraw_timer);
+                    self->_registry.win.scope.redraw_timer = nullptr;
+                }
+                self->_registry.win.scope.root = nullptr;
+                self->_registry.win.scope.canvas = nullptr;
+                self->_registry.win.scope.canvas_buf = nullptr;
+                self->_registry.win.scope.info_label = nullptr;
+                self->_registry.win.scope.detail_label = nullptr;
+            }
+        }, LV_EVENT_DELETE, this);
         lv_obj_set_style_bg_color(_registry.win.scope.root, lv_color_hex(0x0a0e14), (lv_style_selector_t)LV_PART_MAIN);
         lv_obj_set_size(_registry.win.scope.root, w, h);
         lv_obj_set_scrollbar_mode(_registry.win.scope.root, LV_SCROLLBAR_MODE_OFF);
@@ -186,26 +200,42 @@ namespace Lvgl_Ui
         _registry.win.scope.canvas_w = canvas_w;
         _registry.win.scope.canvas_h = canvas_h;
 
-        // Allocate canvas buffer in PSRAM — aligned per LVGL 9 PPA requirements
-        size_t buf_size = canvas_w * canvas_h * 2; // RGB565
-        if (!_registry.win.scope.canvas_buf) {
-            size_t align = LV_DRAW_BUF_ALIGN < 64 ? 64 : LV_DRAW_BUF_ALIGN;
-            _registry.win.scope.canvas_buf = heap_caps_aligned_alloc(align, buf_size, MALLOC_CAP_SPIRAM);
-            ESP_LOGI("SCOPE", "Canvas %dx%d buf=%zuB at %p (align=%zu, mod=%zu)",
-                     (int)canvas_w, (int)canvas_h, buf_size,
-                     _registry.win.scope.canvas_buf, align,
-                     _registry.win.scope.canvas_buf ? ((uintptr_t)_registry.win.scope.canvas_buf % align) : 0);
-        }
-        if (!_registry.win.scope.canvas_buf) {
+        // Allocate canvas buffer in PSRAM per visit — aligned per LVGL 9 PPA
+        // requirements and freed when this canvas widget is deleted (after any
+        // screen fade-out). Frees ~945 kB of PSRAM on leaving Scope.
+        size_t buf_size = (size_t)canvas_w * (size_t)canvas_h * 2; // RGB565
+        size_t align = LV_DRAW_BUF_ALIGN < 64 ? 64 : LV_DRAW_BUF_ALIGN;
+        size_t alloc_size = (buf_size + align - 1) / align * align;
+        void *buf = heap_caps_aligned_alloc(align, alloc_size, MALLOC_CAP_SPIRAM);
+        ESP_LOGI("SCOPE", "Canvas %dx%d buf=%zuB at %p (align=%zu, mod=%zu)",
+                 (int)canvas_w, (int)canvas_h, buf_size, buf, align,
+                 buf ? ((uintptr_t)buf % align) : 0);
+        if (!buf) {
             ESP_LOGE("SCOPE", "Failed to allocate canvas buffer (%zu bytes)", buf_size);
+            _registry.win.scope.canvas = nullptr;
+            _registry.win.scope.canvas_buf = nullptr;
             return;
         }
 
-        _registry.win.scope.canvas = lv_canvas_create(_registry.win.scope.root);
-        lv_canvas_set_buffer(_registry.win.scope.canvas,
-                             _registry.win.scope.canvas_buf,
-                             canvas_w, canvas_h, LV_COLOR_FORMAT_RGB565);
-        lv_obj_set_pos(_registry.win.scope.canvas, (w - canvas_w) / 2, canvas_top);
+        lv_obj_t *canvas = lv_canvas_create(_registry.win.scope.root);
+        if (!canvas) {
+            heap_caps_free(buf);
+            _registry.win.scope.canvas = nullptr;
+            _registry.win.scope.canvas_buf = nullptr;
+            return;
+        }
+        _registry.win.scope.canvas = canvas;
+        _registry.win.scope.canvas_buf = buf;
+        lv_canvas_set_buffer(canvas, buf, canvas_w, canvas_h, LV_COLOR_FORMAT_RGB565);
+        lv_obj_add_event_cb(canvas, [](lv_event_t *e) {
+            lv_obj_t *c = lv_event_get_target_obj(e);
+            void *b = lv_event_get_user_data(e);
+            const void *src = lv_image_get_src(c);
+            if (src) lv_image_cache_drop(src);
+            lv_image_set_src(c, NULL);
+            if (b) heap_caps_free(b);
+        }, LV_EVENT_DELETE, buf);
+        lv_obj_set_pos(canvas, (w - canvas_w) / 2, canvas_top);
 
         // Info label below canvas
         _registry.win.scope.info_label = lv_label_create(_registry.win.scope.root);

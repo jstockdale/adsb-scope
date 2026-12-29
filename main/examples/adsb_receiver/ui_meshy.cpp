@@ -325,25 +325,26 @@ namespace Lvgl_Ui
         _registry.win.meshy.msg_canvas_stride = 0;
 
         lv_obj_t *mc = lv_canvas_create(msg_panel);
-        // One buffer for the life of the program, reused on every visit: an
-        // LVGL canvas does not free the draw buffer it was given (its
-        // destructor only drops the image cache), and up to coh8 each visit
-        // to this page leaked a new one - (width - 40) x 1800 x 2 bytes,
-        // ~1.8 MB of PSRAM, so a few visits used up the free PSRAM. The size
-        // follows the screen's width, which does not change.
-        static lv_draw_buf_t *s_msg_canvas_db = nullptr;
-        if (s_msg_canvas_db && (s_msg_canvas_db->header.w != (uint32_t)msg_canvas_w ||
-                                s_msg_canvas_db->header.h != (uint32_t)msg_canvas_h)) {
-            lv_draw_buf_destroy(s_msg_canvas_db);
-            s_msg_canvas_db = nullptr;
-        }
-        if (!s_msg_canvas_db)
-            s_msg_canvas_db = lv_draw_buf_create(msg_canvas_w, msg_canvas_h,
-                                                 LV_COLOR_FORMAT_RGB565, LV_STRIDE_AUTO);
-        lv_draw_buf_t *db = s_msg_canvas_db;
+        // Allocate the message canvas draw buffer per visit and destroy it
+        // when this canvas widget is deleted (after any screen fade-out).
+        // Each screen instance owns its own lv_draw_buf_t via user_data so a
+        // fast reopen before an outgoing fade finishes cannot clobber the new
+        // buffer. Frees ~1.9 MB of PSRAM on leaving Meshy.
+        lv_draw_buf_t *db = mc ? lv_draw_buf_create(msg_canvas_w, msg_canvas_h,
+                                                    LV_COLOR_FORMAT_RGB565, LV_STRIDE_AUTO)
+                               : nullptr;
         if (mc && db) {
             lv_canvas_set_draw_buf(mc, db);
             lv_canvas_fill_bg(mc, lv_color_hex(0x0A1A10), LV_OPA_COVER);
+            lv_obj_add_event_cb(mc, [](lv_event_t *e) {
+                lv_obj_t *canvas = lv_event_get_target_obj(e);
+                lv_draw_buf_t *b = static_cast<lv_draw_buf_t *>(lv_event_get_user_data(e));
+                lv_image_set_src(canvas, NULL);
+                if (b) {
+                    lv_image_cache_drop(b);
+                    lv_draw_buf_destroy(b);
+                }
+            }, LV_EVENT_DELETE, db);
             _registry.win.meshy.msg_canvas = mc;
             _registry.win.meshy.msg_canvas_buf = db->data;
             _registry.win.meshy.msg_canvas_stride = db->header.stride;
@@ -352,7 +353,7 @@ namespace Lvgl_Ui
         } else {
             ESP_LOGW("MESHY", "Canvas alloc failed — falling back to label");
             if (mc) lv_obj_delete(mc);
-            // (db, if any, is the kept buffer: left for the next visit)
+            if (db) lv_draw_buf_destroy(db);
             _registry.win.meshy.msg_canvas = nullptr;
             _registry.win.meshy.msg_canvas_buf = nullptr;
             _registry.win.meshy.msg_label = lv_label_create(msg_panel);
