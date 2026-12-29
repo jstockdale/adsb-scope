@@ -8,7 +8,8 @@
 #                 (test_link), the USB enumeration watch and the gain
 #                 table (test_sdr_logic), console touch gestures
 #                 (test_ui_remote), tasks started on demand
-#                 (test_ondemand), and - against a simulated device on a
+#                 (test_ondemand), UI screen router & budget guard
+#                 (test_ui_router), and - against a simulated device on a
 #                 pseudo-terminal - the logger (link/check_fastlog.py, 2 min)
 #                 and the web app's own serial code (link/check_page.js,
 #                 4 min) and its flashing, with the real esptool-js against
@@ -34,7 +35,7 @@ CC     ?= gcc
 PYTHON ?= python3
 CFLAGS := -std=gnu17 -O2 -Wall
 LDLIBS := -lm
-BINS   := test_fields host_mode_s host_mode_s_plain host_mode_s_df18off host_mode_s_baseline test_fix_c test_batch test_ring sim_gain test_fmt test_link test_wifi_sup test_dm_picker test_tz test_sdr_logic test_ui_remote test_ondemand sim_device
+BINS   := test_fields host_mode_s host_mode_s_plain host_mode_s_df18off host_mode_s_baseline test_fix_c test_batch test_ring sim_gain test_fmt test_link test_wifi_sup test_dm_picker test_tz test_sdr_logic test_ui_remote test_ondemand test_ui_router sim_device
 
 all: $(BINS)
 
@@ -153,6 +154,10 @@ test_ui_remote: test_ui_remote.c $(APP)/ui_remote.c $(APP)/ui_remote.h
 test_ondemand: test_ondemand.c $(APP)/ondemand.h
 	$(CC) $(CFLAGS) -Wextra -Werror -I$(APP) -o $@ test_ondemand.c
 
+# Pure-C11 screen registry, navigation stack, and memory budget guard
+test_ui_router: test_ui_router.c $(APP)/ui_router.c $(APP)/ui_router.h
+	$(CC) $(CFLAGS) -Wextra -Werror -I$(APP) -o $@ test_ui_router.c $(APP)/ui_router.c
+
 sim_device: link/sim_device.c $(APP)/console_link.c $(APP)/console_link.h
 	$(CC) $(CFLAGS) -Wextra -I$(APP) -o $@ link/sim_device.c $(APP)/console_link.c
 
@@ -179,6 +184,7 @@ check: all
 	./test_sdr_logic
 	./test_ui_remote
 	./test_ondemand
+	./test_ui_router
 	$(MAKE) --no-print-directory run-test-meshy
 	@if command -v node >/dev/null 2>&1; then node link/check_page_inject.js; \
 	 elif command -v gjs >/dev/null 2>&1; then gjs link/check_page_inject.js; \
@@ -204,6 +210,7 @@ check-quick: all
 	./test_sdr_logic
 	./test_ui_remote
 	./test_ondemand
+	./test_ui_router
 	$(MAKE) --no-print-directory run-test-meshy
 	@if command -v node >/dev/null 2>&1; then node link/check_page_inject.js; \
 	 elif command -v gjs >/dev/null 2>&1; then gjs link/check_page_inject.js; \

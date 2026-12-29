@@ -10,6 +10,7 @@
 #include "lvgl.h"
 #include "cpp_bus_driver_library.h"
 #include "t_display_p4_config.h"
+#include "ui_router.h"
 
 extern const lv_image_dsc_t win_home_app_icon_cit_110x110px_rgb565a8;
 extern const lv_image_dsc_t win_home_app_icon_camera_110x110px_rgb565a8;
@@ -45,15 +46,6 @@ namespace Lvgl_Ui
 
         static constexpr char *DEFAULT_KEYBOARD_ALLOWED_CHARS =
             "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789!@#$%^&*()_-+=[]{}|;:',.<>?/\" \\`~ ";
-
-        struct Win_Home_App_Icon
-        {
-            const std::string name;
-            const lv_image_dsc_t *image;
-        };
-
-        static const Win_Home_App_Icon _win_home_app_icon_list[];
-        static const Win_Home_App_Icon _win_home_app_icon_fixed_list[];
 
         struct Win_Cit_Test_Item
         {
@@ -700,6 +692,8 @@ namespace Lvgl_Ui
 
         Current_Win _current_win = Current_Win::UNKNOWN;
 
+        ui_router_t _ui_router = {};
+
         Rf_Chip_Type _rf_chip_type = Rf_Chip_Type::SX1262;
 
         // Generic touch point — compatible with both Hi8561_Touch and Gt9895
@@ -769,6 +763,10 @@ namespace Lvgl_Ui
         }
 
         void begin(bool has_sd = true);
+
+        void register_ui_apps(void);
+        ui_nav_result_t open_app(ui_app_id_t app_id);
+        ui_nav_result_t return_home(uint32_t fade_ms = 100);
 
         Current_Win get_current_win(void);
 

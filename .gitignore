@@ -37,4 +37,5 @@ harness/test_tz
 harness/test_sdr_logic
 harness/test_ui_remote
 harness/test_ondemand
+harness/test_ui_router
 /dependencies.lock
