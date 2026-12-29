@@ -30,6 +30,7 @@ typedef struct {
     size_t size;
     uint32_t write_idx;           // producer only
     uint32_t read_idx;            // consumer only
+    bool has_read;                // consumer only: a snapshot was taken once
     _Atomic uint32_t ready;       // index | UI_TBUF_DIRTY
     _Atomic uint32_t gen;         // publishes so far
 } ui_tbuf_t;
@@ -43,6 +44,7 @@ static inline void ui_tbuf_init(ui_tbuf_t *t, void *s0, void *s1, void *s2, size
     t->size = size;
     t->write_idx = 0;
     t->read_idx = 1;
+    t->has_read = false;
     atomic_init(&t->ready, 2);
     atomic_init(&t->gen, 0);
 }
@@ -71,10 +73,13 @@ static inline const void *ui_tbuf_read(ui_tbuf_t *t, bool *fresh)
         uint32_t old = atomic_exchange_explicit(&t->ready, t->read_idx, memory_order_acq_rel);
         t->read_idx = old & UI_TBUF_IDX;
         is_new = true;
+        t->has_read = true;
     }
     if (fresh)
         *fresh = is_new;
-    if (atomic_load_explicit(&t->gen, memory_order_acquire) == 0 && !is_new)
+    // Not gen: the producer counts gen after the swap, so gen may still be 0
+    // when a first snapshot has already been taken (Neon, #33 review)
+    if (!t->has_read)
         return NULL;
     return t->slot[t->read_idx];
 }

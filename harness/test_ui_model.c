@@ -131,6 +131,18 @@ static void tbuf_plain(void)
     r = (const uint32_t *)ui_tbuf_read(&t, &fresh);
     CHECK(r && r[0] == 109 && fresh, "latest of many publishes");
     CHECK(ui_tbuf_gen(&t) == 11, "gen counts publishes");
+
+    // The window inside a first publish: the slot is swapped in but gen not
+    // yet counted. A read takes it; a second read must not say "none".
+    ui_tbuf_t u;
+    ui_tbuf_init(&u, s0, s1, s2, sizeof(s0));
+    ((uint32_t *)ui_tbuf_write_slot(&u))[0] = 42;
+    uint32_t old = atomic_exchange_explicit(&u.ready, u.write_idx | UI_TBUF_DIRTY, memory_order_acq_rel);
+    u.write_idx = old & UI_TBUF_IDX;   // publish's first half only
+    const uint32_t *a = (const uint32_t *)ui_tbuf_read(&u, &fresh);
+    CHECK(a && a[0] == 42 && fresh, "mid-publish: the first read takes it");
+    const uint32_t *b = (const uint32_t *)ui_tbuf_read(&u, &fresh);
+    CHECK(b == a && !fresh, "mid-publish: a second read keeps it, not NULL");
 }
 
 // ── triple buffer: two threads ───────────────────────────────────────────
