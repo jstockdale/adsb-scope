@@ -300,7 +300,6 @@ ppa_client_handle_t ppa_srm_handle = NULL;
 size_t data_cache_line_size = 0;
 ppa_client_handle_t ppa_srm_handle_2 = NULL;
 size_t data_cache_line_size_2 = 0;
-void *lcd_buffer[CONFIG_EXAMPLE_CAM_BUF_COUNT];
 int32_t fps_count;
 int64_t start_time;
 int32_t video_cam_fd0;
@@ -3069,19 +3068,37 @@ void System_Ui_Callback_Init(void)
 #if defined CONFIG_BOARD_TYPE_T_DISPLAY_P4_KEYBOARD
             vTaskDelay(pdMS_TO_TICKS(1000));
 #endif
+            // The capture buffers exist only while the camera screen is open
+            // (plan S2a): about 3.7 MB of PSRAM at 1280x720, given back on leaving.
             if (status == true)
             {
-                esp_err_t assert = app_video_stream_task_restart(video_cam_fd0);
+                if (app_video_stream_running())
+                {
+                    // An earlier stop timed out (no frame came) and the task
+                    // is still waiting for one: let it carry on
+                    app_video_stream_task_resume();
+                    if (app_video_stream_running())
+                        return;
+                }
+                app_video_free_bufs();   // left over if that task ended later
+                esp_err_t assert = app_video_alloc_bufs(video_cam_fd0, CONFIG_EXAMPLE_CAM_BUF_COUNT);
+                if (assert == ESP_OK)
+                    assert = app_video_stream_task_start(video_cam_fd0, 0, NULL);
                 if (assert != ESP_OK)
-                    printf("app_video_stream_task_restart fail (error code: %#X)\n", assert);
+                {
+                    printf("camera: could not start (error code: %#X)\n", assert);
+                    app_video_free_bufs();
+                }
                 else
                     start_time = esp_timer_get_time();
             }
             else
             {
-                esp_err_t assert = app_video_stream_task_stop(video_cam_fd0);
-                if (assert != ESP_OK)
-                    printf("app_video_stream_task_stop fail (error code: %#X)\n", assert);
+                esp_err_t assert = app_video_stream_task_stop_wait(video_cam_fd0, 500);
+                if (assert == ESP_OK)
+                    app_video_free_bufs();
+                else
+                    printf("camera: the stream did not stop in 500 ms (no frames?); its buffers stay until it does\n");
             }
         }
     };
@@ -3797,10 +3814,10 @@ void camera_video_frame_operation(uint8_t *camera_buf, uint8_t camera_buf_index,
 
 bool App_Video_Init(void)
 {
-    esp_lcd_panel_handle_t mipi_dpi_panel = NULL;
-
-    if (Camera_Init(&mipi_dpi_panel) == false) { printf("Camera_Init fail\n"); return false; }
-
+    // No MIPI-DSI panel any more: the stock code created one (Camera_Init)
+    // only to use its two 1920x1080 frame buffers as capture buffers, 8.3 MB
+    // of PSRAM from boot. The capture buffers are now allocated on entering
+    // the camera screen and freed on leaving (plan S2a).
     ppa_client_config_t ppa_srm_config = { .oper_type = PPA_OPERATION_SRM };
     esp_err_t assert = ppa_register_client(&ppa_srm_config, &ppa_srm_handle);
     if (assert != ESP_OK) { printf("ppa_register_client fail\n"); return false; }
@@ -3822,23 +3839,9 @@ bool App_Video_Init(void)
 #endif
     if (video_cam_fd0 < 0) { printf("video cam open fail\n"); return false; }
 
-#if CONFIG_EXAMPLE_CAM_BUF_COUNT == 2
-    assert = esp_lcd_dpi_panel_get_frame_buffer(mipi_dpi_panel, 2, &lcd_buffer[0], &lcd_buffer[1]);
-#else
-    assert = esp_lcd_dpi_panel_get_frame_buffer(mipi_dpi_panel, 3, &lcd_buffer[0], &lcd_buffer[1], &lcd_buffer[2]);
-#endif
-    if (assert != ESP_OK) { printf("esp_lcd_dpi_panel_get_frame_buffer fail\n"); return false; }
-
-    assert = app_video_set_bufs(video_cam_fd0, CONFIG_EXAMPLE_CAM_BUF_COUNT, (const void **)lcd_buffer);
-    if (assert != ESP_OK) { printf("app_video_set_bufs fail\n"); return false; }
-
     assert = app_video_register_frame_operation_cb(camera_video_frame_operation);
     if (assert != ESP_OK) { printf("app_video_register_frame_operation_cb fail\n"); return false; }
 
-    assert = app_video_stream_task_start(video_cam_fd0, 0, NULL);
-    if (assert != ESP_OK) { printf("app_video_stream_task_start fail\n"); return false; }
-
-    app_video_stream_task_stop(video_cam_fd0);
     return true;
 }
 
@@ -3868,7 +3871,8 @@ void System_Startup_Message_Init(void)
     };
 
     if (!Sys_Status.sgm38121.init_flag)  show_msg("sgm38121 init fail");
-    if (!Sys_Status.camera.init_flag)    show_msg("camera init fail");
+    // No camera is no fault: it is an optional module. The console says so
+    // at boot ("App_Video_Init fail"); the camera screen stays dark.
     // esp32c6 and wifi checks skipped — WiFi is initialized AFTER this
     // function returns, so these would always block waiting for dismiss.
 
@@ -4804,9 +4808,10 @@ extern "C" void app_main(void)
     Init_Ldo_Channel_Power(3, 1830);
     vTaskDelay(pdMS_TO_TICKS(100));
 
-    // App_Video_Init must run BEFORE Screen_Init — camera creates its own
-    // MIPI-CSI panel and must complete before the DSI panel is configured.
-    // This matches the stock LILYGO init order.
+    // The stock order had App_Video_Init before Screen_Init because the
+    // camera made a MIPI-DSI bus and panel of its own (for its buffers), and
+    // doing that after the screen's would have reset the screen's DSI. That
+    // panel is gone (plan S2a); the order is kept as it is.
     if (App_Video_Init() == false)
     {
         printf("App_Video_Init fail\n");

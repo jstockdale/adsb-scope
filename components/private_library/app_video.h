@@ -6,6 +6,8 @@
 #ifndef APP_VIDEO_H
 #define APP_VIDEO_H
 
+#include <stdbool.h>
+#include <stdint.h>
 #include "esp_err.h"
 #include "linux/videodev2.h"
 #include "esp_video_device.h"
@@ -147,6 +149,31 @@ esp_err_t app_video_stream_task_stop(int video_fd);
  * @return ESP_OK on success.
  */
 esp_err_t app_video_register_frame_operation_cb(app_video_frame_operation_cb_t operation_cb);
+
+/* adsb-scope (plan S2a): capture buffers that exist only while they are used. */
+
+/**
+ * @brief Allocate fb_num capture buffers in PSRAM, sized by the driver for the
+ * stream's format, and queue them (V4L2_MEMORY_USERPTR). The stream must be
+ * off. Free them with app_video_free_bufs() once the stream task has ended.
+ */
+esp_err_t app_video_alloc_bufs(int video_fd, uint32_t fb_num);
+
+/** @brief Free the buffers from app_video_alloc_bufs(). The stream must be off. */
+void app_video_free_bufs(void);
+
+/** @brief True while the stream task exists (also while it is ending). */
+bool app_video_stream_running(void);
+
+/**
+ * @brief Ask the stream task to end and wait until it has stopped the stream.
+ * It ends after its next frame. ESP_ERR_TIMEOUT if no frame came in time: the
+ * task is still waiting for one, so its buffers must stay allocated.
+ */
+esp_err_t app_video_stream_task_stop_wait(int video_fd, uint32_t timeout_ms);
+
+/** @brief Take back a stop that timed out: the waiting task carries on. */
+void app_video_stream_task_resume(void);
 
 #ifdef __cplusplus
 }
