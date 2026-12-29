@@ -19,12 +19,12 @@ For binary blob, add to your CMakeLists.txt:
 
 Requirements: pip install Pillow
 """
-import argparse, struct, sys, os
+import argparse, re, struct, sys, os, zlib
 from pathlib import Path
 try:
     from PIL import Image, ImageDraw, ImageFont
 except ImportError:
-    print("ERROR: pip install Pillow"); sys.exit(1)
+    Image = ImageDraw = ImageFont = None
 
 EMOJI_MINIMAL = [
     0x1F600,0x1F602,0x1F605,0x1F607,0x1F608,0x1F60D,0x1F60E,0x1F610,
@@ -145,28 +145,40 @@ def main():
     ap.add_argument("--output",default="emoji_sprites")
     ap.add_argument("--preview",action="store_true")
     ap.add_argument("--header-only",action="store_true")
+    ap.add_argument("--lz4-pack",action="store_true",
+                    help="Emit per-sprite LZ4-compressed C data file (<output>.c) for emoji_pack.c")
+    ap.add_argument("--repack-header",default=None,
+                    help="Parse sprites from an existing header-only emoji_sprites.h instead of rendering from font")
     args = ap.parse_args()
 
-    cps = {"minimal":sorted(set(EMOJI_MINIMAL)),"common":get_common(),"full":get_full()}[args.set]
-    print(f"Rendering {len(cps)} candidates at {args.size}x{args.size} ({args.set})...")
-    font = find_font(args.size*4)
+    if args.repack_header:
+        sprites = parse_header_sprites(args.repack_header)
+        print(f"Loaded {len(sprites)} emoji from {args.repack_header}")
+    else:
+        if Image is None:
+            print("ERROR: pip install Pillow"); sys.exit(1)
+        cps = {"minimal":sorted(set(EMOJI_MINIMAL)),"common":get_common(),"full":get_full()}[args.set]
+        print(f"Rendering {len(cps)} candidates at {args.size}x{args.size} ({args.set})...")
+        font = find_font(args.size*4)
 
-    sprites = []
-    fail = 0
-    for i,cp in enumerate(cps):
-        if (i+1)%100==0: print(f"  {i+1}/{len(cps)}...")
-        img = render(font, cp, args.size)
-        if not img: fail+=1; continue
-        w,h = img.size
-        pxs = list(img.getdata())
-        r5 = [rgb565(r,g,b) for r,g,b,a in pxs]
-        al = [a for _,_,_,a in pxs]
-        sprites.append((cp,w,h,r5,al))
+        sprites = []
+        fail = 0
+        for i,cp in enumerate(cps):
+            if (i+1)%100==0: print(f"  {i+1}/{len(cps)}...")
+            img = render(font, cp, args.size)
+            if not img: fail+=1; continue
+            w,h = img.size
+            pxs = list(img.getdata())
+            r5 = [rgb565(r,g,b) for r,g,b,a in pxs]
+            al = [a for _,_,_,a in pxs]
+            sprites.append((cp,w,h,r5,al))
 
-    sprites.sort(key=lambda x:x[0])
-    print(f"Rendered {len(sprites)} emoji ({fail} skipped)")
+        sprites.sort(key=lambda x:x[0])
+        print(f"Rendered {len(sprites)} emoji ({fail} skipped)")
 
-    if args.header_only:
+    if args.lz4_pack:
+        gen_lz4_pack(sprites, args.output + ".c")
+    elif args.header_only:
         gen_header(sprites, args.output+".h")
     else:
         gen_binary(sprites, args.output)
@@ -175,7 +187,7 @@ def main():
         gen_preview(sprites, args.size, args.output+"_preview.png")
 
     tot = sum(w*h*3 for _,w,h,_,_ in sprites)
-    print(f"\n  {len(sprites)} emoji, ~{tot/1024:.1f} KB flash")
+    print(f"\n  {len(sprites)} emoji, ~{tot/1024:.1f} KB uncompressed")
 
 def gen_binary(sprites, base):
     bd = bytearray()
@@ -244,5 +256,140 @@ def gen_preview(sprites, size, path):
                 sp.putpixel((x,y),(((v>>11)&0x1F)<<3,((v>>5)&0x3F)<<2,(v&0x1F)<<3,al[idx]))
         img.paste(sp,(i%cols*cell+2,i//cols*cell+2),sp)
     img.save(path); print(f"Preview: {path}")
+
+def parse_header_sprites(path):
+    with open(path, "r", encoding="utf-8") as f:
+        txt = f.read()
+    pat = re.compile(
+        r"// U\+([0-9A-Fa-f]+) (\d+)x(\d+)\n"
+        r"static const uint16_t emoji_[0-9A-Fa-f]+_rgb565\[\d+\]=\{([^}]+)\};\n"
+        r"static const uint8_t emoji_[0-9A-Fa-f]+_alpha\[\d+\]=\{([^}]+)\};"
+    )
+    sprites = []
+    for m in pat.finditer(txt):
+        cp = int(m.group(1), 16)
+        w, h = int(m.group(2)), int(m.group(3))
+        r5 = [int(x, 16) for x in m.group(4).split(",")]
+        al = [int(x, 16) for x in m.group(5).split(",")]
+        assert len(r5) == w * h and len(al) == w * h, f"Bad length for U+{cp:04X}"
+        sprites.append((cp, w, h, r5, al))
+    sprites.sort(key=lambda x: x[0])
+    return sprites
+
+def clean_sprite_alpha(r5, al):
+    """Zero-loss cleanup matching emoji_draw.h's <32 transparent / >=224 opaque rules."""
+    r2 = [0 if a < 32 else r for r, a in zip(r5, al)]
+    a2 = [0 if a < 32 else (255 if a >= 224 else a) for a in al]
+    return r2, a2
+
+def lz4_block_compress(src: bytes) -> bytes:
+    """Lazy-matching standard raw LZ4 block encoder (sprites <= 1728 bytes)."""
+    n = len(src)
+    out = bytearray()
+    anchor = 0
+    pos = 0
+    ht = {}
+
+    def emit_len(val):
+        while val >= 255:
+            out.append(255)
+            val -= 255
+        out.append(val)
+
+    def best_match(p):
+        if p >= n - 5:
+            return 0, 0
+        key = src[p:p + 4]
+        bl, bo = 0, 0
+        for cp in reversed(ht.get(key, ())):
+            off = p - cp
+            if off <= 0 or off > 65535:
+                continue
+            ml = 4
+            lim = n - p
+            while ml < lim and src[cp + ml] == src[p + ml]:
+                ml += 1
+            if ml > bl:
+                bl, bo = ml, off
+        return bl, bo
+
+    def add(p):
+        if p <= n - 4:
+            ht.setdefault(src[p:p + 4], []).append(p)
+
+    while pos < n - 5:
+        bl, bo = best_match(pos)
+        add(pos)
+        if bl >= 4:
+            bl2, _ = best_match(pos + 1)
+            if bl2 > bl + 1:
+                pos += 1
+                continue
+            lit_len = pos - anchor
+            ml_code = bl - 4
+            out.append((min(lit_len, 15) << 4) | min(ml_code, 15))
+            if lit_len >= 15:
+                emit_len(lit_len - 15)
+            out.extend(src[anchor:pos])
+            out.append(bo & 0xFF)
+            out.append((bo >> 8) & 0xFF)
+            if ml_code >= 15:
+                emit_len(ml_code - 15)
+            for p2 in range(pos + 1, min(pos + bl, n - 4)):
+                add(p2)
+            pos += bl
+            anchor = pos
+        else:
+            pos += 1
+
+    lit_len = n - anchor
+    out.append(min(lit_len, 15) << 4)
+    if lit_len >= 15:
+        emit_len(lit_len - 15)
+    out.extend(src[anchor:n])
+    return bytes(out)
+
+def gen_lz4_pack(sprites, path):
+    blob = bytearray()
+    idx = []
+    agg_crc = 0
+    raw_fallback = 0
+    for cp, w, h, r5, al in sprites:
+        r2, a2 = clean_sprite_alpha(r5, al)
+        raw = struct.pack(f"<{len(r2)}H", *r2) + bytes(a2)
+        agg_crc = zlib.crc32(struct.pack("<IBB", cp, w, h), agg_crc)
+        agg_crc = zlib.crc32(raw, agg_crc)
+        comp = lz4_block_compress(raw)
+        if len(comp) >= len(raw):
+            payload = raw
+            raw_fallback += 1
+        else:
+            payload = comp
+        off = len(blob)
+        blob.extend(payload)
+        idx.append((cp, off, len(payload), w, h))
+
+    agg_crc &= 0xFFFFFFFF
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("/*\n")
+        f.write(f" * Auto-generated by generate_emoji_sprites.py --lz4-pack\n")
+        f.write(f" * {len(idx)} emoji, {len(blob)} B LZ4 blob + {len(idx) * 12} B index "
+                f"= {(len(blob) + len(idx) * 12) / 1024:.1f} KB flash\n")
+        f.write(f" * Raw fallback sprites: {raw_fallback}, cleaned aggregate CRC32: 0x{agg_crc:08X}\n")
+        f.write(" */\n")
+        f.write('#include "emoji_pack.h"\n\n')
+        f.write(f"const emoji_pack_entry_t g_emoji_pack_index[{len(idx)}] = {{\n")
+        for cp, off, clen, w, h in idx:
+            f.write(f"    {{ 0x{cp:04X}u, {off}u, {clen}u, {w}u, {h}u }},\n")
+        f.write("};\n")
+        f.write(f"const size_t g_emoji_pack_count = {len(idx)}u;\n\n")
+        f.write(f"const uint8_t g_emoji_pack_blob[{len(blob)}] = {{\n")
+        for i in range(0, len(blob), 16):
+            row = ",".join(f"0x{b:02X}" for b in blob[i:i + 16])
+            f.write(f"    {row},\n")
+        f.write("};\n")
+        f.write(f"const size_t g_emoji_pack_blob_size = {len(blob)}u;\n")
+    print(f"Generated {path}: {len(idx)} emoji, blob={len(blob)} B ({len(blob)/1024:.1f} KB), "
+          f"index={len(idx)*12} B, raw_fallback={raw_fallback}, CRC32=0x{agg_crc:08X}")
 
 if __name__=="__main__": main()

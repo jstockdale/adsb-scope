@@ -1,11 +1,12 @@
 // emoji_draw.h — Emoji drawing utilities for LVGL canvas + UTF-8 text
-// Include emoji_sprites.h before this file.
+// Backed by emoji_pack.h (per-sprite LZ4 flash pack + 64-slot PSRAM LRU cache).
 #pragma once
 
 #include <stdint.h>
 #include <string.h>
 #include "lvgl.h"
 #include "esp_heap_caps.h"
+#include "emoji_pack.h"
 
 // --- UTF-8 decoder ---
 // Decodes one codepoint from a UTF-8 string, advances the pointer.
@@ -38,33 +39,68 @@ static inline uint32_t utf8_decode(const char **p) {
     return cp;
 }
 
+// --- Screen-scoped PSRAM resources (64-slot LRU cache + deferred text pool) ---
+// Allocated while Meshy is open (~111.6 KB LRU cache + 25.6 KB text pool) and
+// freed when the last Meshy screen instance is deleted (0 B retained on Home).
+#define EMOJI_TEXT_POOL_SLOTS 200
+#define EMOJI_TEXT_POOL_SLOT_SIZE 128
+
+static emoji_cache_t *_emoji_cache = nullptr;
+static char (*_emoji_text_pool)[EMOJI_TEXT_POOL_SLOT_SIZE] = nullptr;
+static int _emoji_text_pool_idx = 0;
+static int _emoji_draw_refs = 0;
+
+static inline void _emoji_ensure_cache(void) {
+    if (!_emoji_cache) {
+        _emoji_cache = (emoji_cache_t *)heap_caps_malloc(sizeof(emoji_cache_t), MALLOC_CAP_SPIRAM);
+        if (_emoji_cache) {
+            emoji_cache_init(_emoji_cache);
+        }
+    }
+}
+
+static inline void emoji_draw_acquire(void) {
+    _emoji_draw_refs++;
+    _emoji_ensure_cache();
+    if (!_emoji_text_pool) {
+        _emoji_text_pool = (char (*)[EMOJI_TEXT_POOL_SLOT_SIZE])heap_caps_calloc(
+            EMOJI_TEXT_POOL_SLOTS, EMOJI_TEXT_POOL_SLOT_SIZE, MALLOC_CAP_SPIRAM);
+    }
+}
+
+static inline void emoji_draw_release(void) {
+    if (_emoji_draw_refs > 0) _emoji_draw_refs--;
+    if (_emoji_draw_refs == 0) {
+        if (_emoji_cache) {
+            heap_caps_free(_emoji_cache);
+            _emoji_cache = nullptr;
+        }
+        if (_emoji_text_pool) {
+            heap_caps_free(_emoji_text_pool);
+            _emoji_text_pool = nullptr;
+            _emoji_text_pool_idx = 0;
+        }
+    }
+}
+
 // --- Canvas emoji blitter ---
 // Draws an emoji sprite directly onto an RGB565 buffer at (x, y).
-// Supports both binary blob format and header-only format.
-// Binary blob: emoji_sprites.h defines emoji_rgb565() / emoji_alpha()
-// Header-only: emoji_sprites.h has .rgb565 / .alpha pointers directly
 static inline int draw_emoji_on_buffer(uint16_t *buf, int32_t buf_w, int32_t buf_h,
                                         uint32_t codepoint, int32_t x, int32_t y) {
-    const emoji_sprite_t *e = emoji_find(codepoint);
-    if (!e) return 0;
+    _emoji_ensure_cache();
+    const emoji_cache_slot_t *slot = _emoji_cache ? emoji_cache_get(_emoji_cache, codepoint) : nullptr;
+    if (!slot) return 0;
 
-    const uint16_t *src_rgb;
-    const uint8_t  *src_a;
-#if defined(EMOJI_BINARY_BLOB)
-    src_rgb = emoji_rgb565(e);
-    src_a   = emoji_alpha(e);
-#else
-    src_rgb = e->rgb565;
-    src_a   = e->alpha;
-#endif
+    const uint16_t *src_rgb = slot->rgb565;
+    const uint8_t  *src_a   = slot->alpha;
 
-    for (int row = 0; row < e->h; row++) {
-        for (int col = 0; col < e->w; col++) {
+    for (int row = 0; row < slot->h; row++) {
+        for (int col = 0; col < slot->w; col++) {
             int32_t px = x + col;
             int32_t py = y + row;
             if (px < 0 || px >= buf_w || py < 0 || py >= buf_h) continue;
 
-            int idx = row * e->w + col;
+            int idx = row * slot->w + col;
             uint8_t alpha = src_a[idx];
             if (alpha < 32) continue;
 
@@ -87,12 +123,12 @@ static inline int draw_emoji_on_buffer(uint16_t *buf, int32_t buf_w, int32_t buf
             }
         }
     }
-    return e->w;
+    return slot->w;
 }
 
 // --- Check if a codepoint is a known emoji ---
 static inline bool is_known_emoji(uint32_t cp) {
-    return emoji_find(cp) != NULL;
+    return emoji_pack_find(cp) != NULL;
 }
 
 // --- Draw text with inline emoji onto LVGL canvas ---
@@ -104,11 +140,6 @@ static inline bool is_known_emoji(uint32_t cp) {
 // draw is deferred — dsc.text must survive until lv_canvas_finish_layer().
 // Call draw_text_emoji_reset_pool() before starting a new frame.
 // Pool lives in PSRAM to avoid consuming scarce internal RAM.
-#define EMOJI_TEXT_POOL_SLOTS 200
-#define EMOJI_TEXT_POOL_SLOT_SIZE 128
-static char (*_emoji_text_pool)[EMOJI_TEXT_POOL_SLOT_SIZE] = nullptr;
-static int _emoji_text_pool_idx = 0;
-
 static inline void draw_text_emoji_reset_pool(void) {
     _emoji_text_pool_idx = 0;
     if (!_emoji_text_pool) {
@@ -143,7 +174,7 @@ static inline int draw_text_with_emoji(uint16_t *buf, int32_t buf_w, int32_t buf
         uint32_t cp = utf8_decode(&p);
         if (cp == 0) break;
 
-        const emoji_sprite_t *emoji = emoji_find(cp);
+        const emoji_pack_entry_t *emoji = emoji_pack_find(cp);
         if (emoji) {
             if (before > run_start) {
                 int len = before - run_start;
