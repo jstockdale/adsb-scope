@@ -10,7 +10,9 @@
 #                 (test_ui_remote), tasks started on demand
 #                 (test_ondemand), UI screen router & budget guard
 #                 (test_ui_router), LZ4 emoji pack & LRU cache
-#                 (test_emoji_pack), and - against a simulated device on a
+#                 (test_emoji_pack), the UI data model's seqlock and
+#                 triple buffer on two threads, also under ThreadSanitizer
+#                 (test_ui_model, test_ui_model_tsan), and - against a simulated device on a
 #                 pseudo-terminal - the logger (link/check_fastlog.py, 2 min)
 #                 and the web app's own serial code (link/check_page.js,
 #                 4 min) and its flashing, with the real esptool-js against
@@ -36,7 +38,7 @@ CC     ?= gcc
 PYTHON ?= python3
 CFLAGS := -std=gnu17 -O2 -Wall
 LDLIBS := -lm
-BINS   := test_fields host_mode_s host_mode_s_plain host_mode_s_df18off host_mode_s_baseline test_fix_c test_batch test_ring sim_gain test_fmt test_link test_wifi_sup test_dm_picker test_tz test_sdr_logic test_ui_remote test_ondemand test_ui_router test_emoji_pack sim_device
+BINS   := test_fields host_mode_s host_mode_s_plain host_mode_s_df18off host_mode_s_baseline test_fix_c test_batch test_ring sim_gain test_fmt test_link test_wifi_sup test_dm_picker test_tz test_sdr_logic test_ui_remote test_ondemand test_ui_router test_ui_model test_ui_model_tsan test_emoji_pack sim_device
 
 all: $(BINS)
 
@@ -163,6 +165,17 @@ test_ui_router: test_ui_router.c $(APP)/ui_router.c $(APP)/ui_router.h
 test_emoji_pack: test_emoji_pack.c $(APP)/emoji_pack.c $(APP)/emoji_pack_data.c $(APP)/emoji_pack.h
 	$(CC) $(CFLAGS) -Wextra -Werror -I$(APP) -o $@ test_emoji_pack.c $(APP)/emoji_pack.c $(APP)/emoji_pack_data.c
 
+# The UI data model (plan S4a): seqlock and triple buffer, two threads
+UI_MODEL_SRC := test_ui_model.c $(APP)/ui_model.c
+UI_MODEL_DEP := $(UI_MODEL_SRC) $(APP)/ui_model.h $(APP)/ui_seqlock.h $(APP)/ui_tbuf.h
+test_ui_model: $(UI_MODEL_DEP)
+	$(CC) $(CFLAGS) -Wextra -Werror -I$(APP) -o $@ $(UI_MODEL_SRC) -lpthread
+# ThreadSanitizer fails to start on kernels with the newer, wider address
+# randomisation (some CI runners): run it with randomisation off.
+TSAN_RUN := $(shell command -v setarch >/dev/null 2>&1 && echo "setarch $$(uname -m) -R")
+test_ui_model_tsan: $(UI_MODEL_DEP)
+	$(CC) -std=gnu17 -O1 -g -Wall -Wextra -Werror -fsanitize=thread -I$(APP) -o $@ $(UI_MODEL_SRC) -lpthread
+
 sim_device: link/sim_device.c $(APP)/console_link.c $(APP)/console_link.h
 	$(CC) $(CFLAGS) -Wextra -I$(APP) -o $@ link/sim_device.c $(APP)/console_link.c
 
@@ -191,6 +204,8 @@ check: all
 	./test_ondemand
 	./test_ui_router
 	./test_emoji_pack
+	./test_ui_model
+	$(TSAN_RUN) ./test_ui_model_tsan
 	$(MAKE) --no-print-directory run-test-meshy
 	@if command -v node >/dev/null 2>&1; then node link/check_page_inject.js; \
 	 elif command -v gjs >/dev/null 2>&1; then gjs link/check_page_inject.js; \
@@ -218,6 +233,8 @@ check-quick: all
 	./test_ondemand
 	./test_ui_router
 	./test_emoji_pack
+	./test_ui_model
+	$(TSAN_RUN) ./test_ui_model_tsan
 	$(MAKE) --no-print-directory run-test-meshy
 	@if command -v node >/dev/null 2>&1; then node link/check_page_inject.js; \
 	 elif command -v gjs >/dev/null 2>&1; then gjs link/check_page_inject.js; \

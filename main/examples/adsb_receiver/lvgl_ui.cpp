@@ -497,6 +497,50 @@ namespace Lvgl_Ui
 
         register_ui_apps();
         ui_router_open(&_ui_router, UI_APP_HOME, (void *)(uintptr_t)500);
+
+        // The status bar and Home's clock come from ui_model (plan S4a): the
+        // RTC and status tasks publish snapshots and never take the LVGL lock
+        // for them; this timer, on the LVGL task, applies a new one when there
+        // is one. 200 ms: the seconds tick within a fifth of a second.
+        lv_timer_create([](lv_timer_t *t) {
+            static_cast<System *>(lv_timer_get_user_data(t))->model_poll();
+        }, 200, this);
+    }
+
+    void System::set_time_snap(const ui_clock_snap_t &c)
+    {
+        static const char *const wday[7] = { "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat" };
+        _time.week = c.weekday < 7 ? wday[c.weekday] : "";
+        _time.year = c.year;
+        _time.month = c.month;
+        _time.day = c.day;
+        _time.hour = c.hour;
+        _time.minute = c.minute;
+        _time.second = c.second;
+    }
+
+    void System::model_poll(void)
+    {
+        static uint32_t s_clock_seq = 0, s_status_seq = 0;
+        ui_clock_snap_t c;
+        if (ui_model_clock_read(&c, &s_clock_seq)) {
+            set_time_snap(c);
+            status_bar_time_update();
+            if (_current_win == Current_Win::HOME)
+                win_home_time_update();
+        }
+        ui_status_snap_t s;
+        if (ui_model_status_read(&s, &s_status_seq)) {
+            set_battery_level(s.battery_pct);
+            set_gps_status(s.gps_fix, s.gps_sats);
+            set_adsb_status(s.rtlsdr_connected, s.rtlsdr_error, s.active_aircraft);
+            set_net_status(s.wifi_state, s.mqtt_state);
+            set_sd_status(s.sd_mounted, s.sd_logging, s.sd_msc_active);
+            status_bar_battery_level_update();
+            status_bar_gps_update();
+            status_bar_adsb_update();
+            status_bar_sd_update();
+        }
     }
 
     System::Current_Win System::get_current_win(void)

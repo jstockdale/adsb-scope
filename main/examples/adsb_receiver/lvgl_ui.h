@@ -11,6 +11,7 @@
 #include "cpp_bus_driver_library.h"
 #include "t_display_p4_config.h"
 #include "ui_router.h"
+#include "ui_model.h"
 
 extern const lv_image_dsc_t win_home_app_icon_cit_110x110px_rgb565a8;
 extern const lv_image_dsc_t win_home_app_icon_camera_110x110px_rgb565a8;
@@ -771,6 +772,8 @@ namespace Lvgl_Ui
         Current_Win get_current_win(void);
 
         void set_time(Pcf8563x::Time time);
+        void set_time_snap(const ui_clock_snap_t &c);   // LVGL task (plan S4a)
+        void model_poll(void);                           // LVGL task: apply new snapshots
         void set_battery_level(uint16_t battery_level);
         void set_wifi_connect_status(bool status);
         void set_net_status(uint8_t wifi, uint8_t mqtt);
