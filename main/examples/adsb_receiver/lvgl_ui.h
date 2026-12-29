@@ -291,25 +291,25 @@ namespace Lvgl_Ui
 
                 struct
                 {
-                    lv_obj_t *root;
-                    lv_obj_t *title_bar;
-                    lv_obj_t *mode_badge;
-                    lv_obj_t *mode_badge_label;
-                    lv_obj_t *stats_label;
-                    lv_obj_t *list_label;
+                    lv_obj_t *root = nullptr;
+                    lv_obj_t *title_bar = nullptr;
+                    lv_obj_t *mode_badge = nullptr;
+                    lv_obj_t *mode_badge_label = nullptr;
+                    lv_obj_t *stats_label = nullptr;
+                    lv_obj_t *list_label = nullptr;
                     bool rotated = false;
                     lv_display_rotation_t user_rotation = LV_DISPLAY_ROTATION_0;
                     bool has_user_rotation = false;
 
                     // Draggable divider state
-                    lv_obj_t *divider;
-                    lv_obj_t *stats_panel;
-                    lv_obj_t *list_panel;
-                    lv_obj_t *list_header;
+                    lv_obj_t *divider = nullptr;
+                    lv_obj_t *stats_panel = nullptr;
+                    lv_obj_t *list_panel = nullptr;
+                    lv_obj_t *list_header = nullptr;
                     int32_t divider_y = 0;  // current Y position of divider
 
                     // Sort state & model consumer state (plan S4b)
-                    int sort_col;        // ui_adsb_sort_col_t value (0=DIST default)
+                    int sort_col = 0;     // ui_adsb_sort_col_t value (0=DIST default)
                     bool sort_asc = true; // true = ascending (nearest first for DIST)
                     lv_obj_t *col_labels[6] = {};
                     lv_timer_t *update_timer = nullptr;
