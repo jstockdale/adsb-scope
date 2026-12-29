@@ -38,4 +38,5 @@ harness/test_sdr_logic
 harness/test_ui_remote
 harness/test_ondemand
 harness/test_ui_router
+harness/test_emoji_pack
 /dependencies.lock

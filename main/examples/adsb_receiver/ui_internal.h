@@ -2,9 +2,8 @@
  * ui_internal.h — Shared internal declarations for the per-screen UI units
  * (lvgl_ui.cpp and ui_*.cpp).
  *
- * NOTE: Never include emoji_sprites.h or emoji_draw.h here — those headers
- * define ~1.7 MB of static const sprite tables and must be included ONLY in
- * ui_meshy.cpp so they are not duplicated across translation units.
+ * NOTE: Keep emoji_draw.h scoped to ui_meshy.cpp only (holds static PSRAM
+ * cache/pool handles for Meshy's emoji blitter).
  */
 #pragma once
 

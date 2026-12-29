@@ -5,7 +5,6 @@
 #include "meshtastic_task.h"
 #include "meshy_dm_picker.h"
 #include "meshy_channels.h"
-#include "emoji_sprites.h"
 #include "emoji_draw.h"
 
 namespace Lvgl_Ui
@@ -32,12 +31,16 @@ namespace Lvgl_Ui
         // Reset registry pointers cleanly for this visit (zero leaks across visits)
         memset(&_registry.win.meshy, 0, sizeof(_registry.win.meshy));
 
+        // Acquire screen-scoped PSRAM emoji LRU cache (~112 KB) + text pool (~25 KB)
+        emoji_draw_acquire();
+
         // Root screen — dark green tint
         _registry.win.meshy.root = lv_obj_create(NULL);
         lv_obj_add_event_cb(_registry.win.meshy.root, [](lv_event_t *e) {
             System *self = static_cast<System *>(lv_event_get_user_data(e));
             if (self->_registry.win.meshy.root == lv_event_get_target_obj(e))
                 memset(&self->_registry.win.meshy, 0, sizeof(self->_registry.win.meshy));
+            emoji_draw_release();
         }, LV_EVENT_DELETE, this);
         lv_obj_set_style_bg_color(_registry.win.meshy.root, lv_color_hex(0x0A1A10), (lv_style_selector_t)LV_PART_MAIN);
         lv_obj_set_size(_registry.win.meshy.root, w, h);

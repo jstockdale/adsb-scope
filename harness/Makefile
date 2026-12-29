@@ -9,7 +9,8 @@
 #                 table (test_sdr_logic), console touch gestures
 #                 (test_ui_remote), tasks started on demand
 #                 (test_ondemand), UI screen router & budget guard
-#                 (test_ui_router), and - against a simulated device on a
+#                 (test_ui_router), LZ4 emoji pack & LRU cache
+#                 (test_emoji_pack), and - against a simulated device on a
 #                 pseudo-terminal - the logger (link/check_fastlog.py, 2 min)
 #                 and the web app's own serial code (link/check_page.js,
 #                 4 min) and its flashing, with the real esptool-js against
@@ -35,7 +36,7 @@ CC     ?= gcc
 PYTHON ?= python3
 CFLAGS := -std=gnu17 -O2 -Wall
 LDLIBS := -lm
-BINS   := test_fields host_mode_s host_mode_s_plain host_mode_s_df18off host_mode_s_baseline test_fix_c test_batch test_ring sim_gain test_fmt test_link test_wifi_sup test_dm_picker test_tz test_sdr_logic test_ui_remote test_ondemand test_ui_router sim_device
+BINS   := test_fields host_mode_s host_mode_s_plain host_mode_s_df18off host_mode_s_baseline test_fix_c test_batch test_ring sim_gain test_fmt test_link test_wifi_sup test_dm_picker test_tz test_sdr_logic test_ui_remote test_ondemand test_ui_router test_emoji_pack sim_device
 
 all: $(BINS)
 
@@ -158,6 +159,10 @@ test_ondemand: test_ondemand.c $(APP)/ondemand.h
 test_ui_router: test_ui_router.c $(APP)/ui_router.c $(APP)/ui_router.h
 	$(CC) $(CFLAGS) -Wextra -Werror -I$(APP) -o $@ test_ui_router.c $(APP)/ui_router.c
 
+# Per-sprite LZ4 emoji flash pack, decompressor, and 64-slot LRU cache
+test_emoji_pack: test_emoji_pack.c $(APP)/emoji_pack.c $(APP)/emoji_pack_data.c $(APP)/emoji_pack.h
+	$(CC) $(CFLAGS) -Wextra -Werror -I$(APP) -o $@ test_emoji_pack.c $(APP)/emoji_pack.c $(APP)/emoji_pack_data.c
+
 sim_device: link/sim_device.c $(APP)/console_link.c $(APP)/console_link.h
 	$(CC) $(CFLAGS) -Wextra -I$(APP) -o $@ link/sim_device.c $(APP)/console_link.c
 
@@ -185,6 +190,7 @@ check: all
 	./test_ui_remote
 	./test_ondemand
 	./test_ui_router
+	./test_emoji_pack
 	$(MAKE) --no-print-directory run-test-meshy
 	@if command -v node >/dev/null 2>&1; then node link/check_page_inject.js; \
 	 elif command -v gjs >/dev/null 2>&1; then gjs link/check_page_inject.js; \
@@ -211,6 +217,7 @@ check-quick: all
 	./test_ui_remote
 	./test_ondemand
 	./test_ui_router
+	./test_emoji_pack
 	$(MAKE) --no-print-directory run-test-meshy
 	@if command -v node >/dev/null 2>&1; then node link/check_page_inject.js; \
 	 elif command -v gjs >/dev/null 2>&1; then gjs link/check_page_inject.js; \
