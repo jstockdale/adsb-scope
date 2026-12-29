@@ -4749,6 +4749,7 @@ namespace Lvgl_Ui
         _registry.win.scope.pan_x = 0;
         _registry.win.scope.pan_y = 0;
         _registry.win.scope.zoom = 1.0f;
+        _registry.win.scope.pinch_active = false;   // never enter Scope mid-pinch
 
         // Touch events on canvas — drag to pan, tap to select aircraft
         lv_obj_add_flag(_registry.win.scope.canvas, LV_OBJ_FLAG_CLICKABLE);
