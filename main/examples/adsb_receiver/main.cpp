@@ -98,6 +98,7 @@ meshy_channel_store_t g_meshy_channels;
 #include "sd_msc_mode.h"
 #include "screenshot.h"
 #include "ondemand_task.h"
+#include "ui_model.h"
 
 #define CONFIG_APP_QUIT_PIN 0
 // The USB host library task passes every finished sample transfer to the
@@ -610,62 +611,6 @@ static void rtc_sync_from_clock(time_source_t source) {
         tz_off_min / 60, abs(tz_off_min) % 60);
 }
 
-void Save_Real_Time(Cpp_Bus_Driver::Esp_At::Real_Time time)
-{
-    int16_t tz_off_min = get_tz_offset_minutes();
-
-    // Compute local time from UTC for RTC and UI display
-    time_t utc_epoch = 0;
-    {
-        struct tm tm_utc = {};
-        tm_utc.tm_year = time.year - 1900;
-        tm_utc.tm_mon  = time.month - 1;
-        tm_utc.tm_mday = time.day;
-        tm_utc.tm_hour = time.hour;
-        tm_utc.tm_min  = time.minute;
-        tm_utc.tm_sec  = time.second;
-        utc_epoch = mktime(&tm_utc);
-    }
-    time_t local_epoch = utc_epoch + tz_off_min * 60;
-    struct tm tm_local;
-    gmtime_r(&local_epoch, &tm_local);
-
-    Cpp_Bus_Driver::Pcf8563x::Time t =
-        {
-            .second = static_cast<uint8_t>(tm_local.tm_sec),
-            .minute = static_cast<uint8_t>(tm_local.tm_min),
-            .hour = static_cast<uint8_t>(tm_local.tm_hour),
-            .day = static_cast<uint8_t>(tm_local.tm_mday),
-            .week = Cpp_Bus_Driver::Pcf8563x::Week::SUNDAY,
-            .month = time.month,
-            .year = static_cast<uint8_t>(time.year - 2000),
-        };
-
-    if (time.week == "Sun")       t.week = Cpp_Bus_Driver::Pcf8563x::Week::SUNDAY;
-    else if (time.week == "Mon")  t.week = Cpp_Bus_Driver::Pcf8563x::Week::MONDAY;
-    else if (time.week == "Tue")  t.week = Cpp_Bus_Driver::Pcf8563x::Week::TUESDAY;
-    else if (time.week == "Wed")  t.week = Cpp_Bus_Driver::Pcf8563x::Week::WEDNESDAY;
-    else if (time.week == "Thu")  t.week = Cpp_Bus_Driver::Pcf8563x::Week::THURSDAY;
-    else if (time.week == "Fri")  t.week = Cpp_Bus_Driver::Pcf8563x::Week::FRIDAY;
-    else if (time.week == "Sat")  t.week = Cpp_Bus_Driver::Pcf8563x::Week::SATURDAY;
-
-    PCF8563->set_time(t);
-
-    // Note: we do NOT sync system clock from RTC here. GPS or NTP already
-    // set the system clock with better accuracy. RTC is a write-only backup.
-
-    // UI displays local time
-    static const char *wday_names[] = {"Sun","Mon","Tue","Wed","Thu","Fri","Sat"};
-    System_Ui->_time.week = wday_names[tm_local.tm_wday];
-    System_Ui->_time.year = static_cast<uint16_t>(tm_local.tm_year + 1900);
-    System_Ui->_time.month = static_cast<uint8_t>(tm_local.tm_mon + 1);
-    System_Ui->_time.day = static_cast<uint8_t>(tm_local.tm_mday);
-    System_Ui->_time.hour = static_cast<uint8_t>(tm_local.tm_hour);
-    System_Ui->_time.minute = static_cast<uint8_t>(tm_local.tm_min);
-    System_Ui->_time.second = static_cast<uint8_t>(tm_local.tm_sec);
-    System_Ui->_time.time_zone = time.time_zone;
-}
-
 void lvgl_ui_task(void *arg)
 {
     printf("lvgl_ui_task start\n");
@@ -1026,9 +971,9 @@ void device_battery_health_task(void *arg)
         {
             uint16_t battery_level = BQ27220->get_status_of_charge();
 
-            // Update all status bar indicators (runs every 1s). The values are
-            // gathered first and handed to the UI under the LVGL lock below:
-            // the status bar reads them while it draws.
+            // Update all status bar indicators (runs every 1s): gathered here,
+            // published as one snapshot (ui_model, plan S4a). The LVGL task
+            // applies it; this task does not take the LVGL lock for it.
             uint8_t wifi_ui = 0, mqtt_ui = 0;
             bool sd_mounted = false, sd_logging = false, sd_msc = false;
             receiver_pos_t rx;
@@ -1063,17 +1008,21 @@ void device_battery_health_task(void *arg)
                 sd_msc = sd_msc_is_active();
             }
 
-            _lock_acquire(&lvgl_api_lock);
-            System_Ui->set_battery_level(battery_level);
-            System_Ui->set_gps_status(rx.fix_valid, rx.sats);
-            System_Ui->set_adsb_status(stats.rtlsdr_connected, stats.rtlsdr_error, stats.active_aircraft);
-            System_Ui->set_net_status(wifi_ui, mqtt_ui);
-            System_Ui->set_sd_status(sd_mounted, sd_logging, sd_msc);
-            System_Ui->status_bar_battery_level_update();
-            System_Ui->status_bar_gps_update();
-            System_Ui->status_bar_adsb_update();
-            System_Ui->status_bar_sd_update();
-            _lock_release(&lvgl_api_lock);
+            {
+                ui_status_snap_t snap = {};
+                snap.battery_pct = battery_level;
+                snap.gps_fix = rx.fix_valid;
+                snap.gps_sats = (uint8_t)(rx.sats < 0 ? 0 : rx.sats > 255 ? 255 : rx.sats);
+                snap.rtlsdr_connected = stats.rtlsdr_connected;
+                snap.rtlsdr_error = stats.rtlsdr_error;
+                snap.active_aircraft = (uint16_t)(stats.active_aircraft < 0 ? 0 : stats.active_aircraft);
+                snap.wifi_state = wifi_ui;
+                snap.mqtt_state = mqtt_ui;
+                snap.sd_mounted = sd_mounted;
+                snap.sd_logging = sd_logging;
+                snap.sd_msc_active = sd_msc;
+                ui_model_status_publish(&snap);
+            }
 
             switch (System_Ui->get_current_win())
             {
@@ -1637,12 +1586,19 @@ void device_rtc_task(void *arg)
                     }
                 }
 
-                // Under the LVGL lock: set_time() rewrites the week-day
-                // std::string the home clock and status bar read while they draw.
-                _lock_acquire(&lvgl_api_lock);
-                System_Ui->set_time(t);
-                System_Ui->status_bar_time_update();
-                _lock_release(&lvgl_api_lock);
+                // Published for the status bar and Home's clock (ui_model,
+                // plan S4a); the LVGL task applies it. No LVGL lock here.
+                {
+                    ui_clock_snap_t c = {};
+                    c.year = (uint16_t)(t.year + 2000);
+                    c.month = t.month;
+                    c.day = t.day;
+                    c.hour = t.hour;
+                    c.minute = t.minute;
+                    c.second = t.second;
+                    c.weekday = static_cast<uint8_t>(t.week);
+                    ui_model_clock_publish(&c);
+                }
 
                 switch (System_Ui->get_current_win())
                 {
@@ -1650,9 +1606,13 @@ void device_rtc_task(void *arg)
                 {
                     std::string rtc_data_str = "rtc data:\n";
                     char buffer[100];
+                    // From this task's own reading: the UI's copy of the time
+                    // belongs to the LVGL task now
+                    static const char *const wday[7] = { "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat" };
+                    const unsigned wd = static_cast<unsigned>(t.week);
                     snprintf(buffer, sizeof(buffer), "week:[%s]\ndata: [%d/%d/%d]\ntime: [%02d:%02d:%02d]\n",
-                             System_Ui->_time.week.c_str(), System_Ui->_time.year, System_Ui->_time.month, System_Ui->_time.day,
-                             System_Ui->_time.hour, System_Ui->_time.minute, System_Ui->_time.second);
+                             wd < 7 ? wday[wd] : "?", t.year + 2000, t.month, t.day,
+                             t.hour, t.minute, t.second);
                     rtc_data_str += buffer;
 
                     _lock_acquire(&lvgl_api_lock);
@@ -1660,12 +1620,6 @@ void device_rtc_task(void *arg)
                     _lock_release(&lvgl_api_lock);
                 }
                 break;
-                case Lvgl_Ui::System::Current_Win::HOME:
-                    _lock_acquire(&lvgl_api_lock);
-                    System_Ui->win_home_time_update();
-                    _lock_release(&lvgl_api_lock);
-                    break;
-
                 default:
                     break;
                 }
@@ -4609,6 +4563,7 @@ extern "C" void app_main(void)
 {
     printf("Hello world!\n");
     ondemand_tasks_init();
+    ui_model_init();
 
     // Initialize NVS flash and load settings
     esp_err_t nvs_err = nvs_flash_init();
