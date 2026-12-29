@@ -197,6 +197,16 @@ menu "Example Configuration"
             second look on it adds under 1 % of frames. Kept for comparison:
             `adsb dec fix2` on the console.
 
+    config ADSB_ETHERNET
+        bool "Wired Ethernet (IP101GRI)"
+        default y
+        help
+            Starts the board's Ethernet port at boot, with its own network
+            interface beside Wi-Fi. Without it the diagnostics page's
+            Ethernet test says so, and Wi-Fi and MQTT are unchanged: the
+            network stack is started for them either way. A port with no
+            PHY answering no longer stops the boot.
+
     # adsb-scope: this repo builds exactly one application.  The upstream
     # LilyGo tree offered ~30 examples here; the historical sdkconfig
     # selector CONFIG_EXAMPLE_BUILD_LVGL_9_UI is gone — see VENDOR.md.

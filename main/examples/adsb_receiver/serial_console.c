@@ -1533,6 +1533,8 @@ static void cmd_top(void) {
                (unsigned)(b[best].usStackHighWaterMark * sizeof(StackType_t)));
     }
     free(a); free(b); free(done);
+    extern void ondemand_tasks_print(void);
+    ondemand_tasks_print();
 }
 #else
 static void cmd_top(void) {

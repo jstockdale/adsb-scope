@@ -476,10 +476,11 @@ SD Card Recovery (class_driver.c, meshtastic_task.cpp)
 
 Task Priority Architecture (dual-core)
     │ USB host library (12), sample reader (11) – the samples must never wait
-    │ iis_tx (6) – audio DMA, usually suspended
     │ Core 1: decoder (3) and console (3, boosted to 5 during recv)
-    │ Floating: class driver (4), GPS (3), speaker (3), Meshy RX (3),
+    │ Floating: class driver (4), GPS (3), Meshy RX (3),
     │           periodic tasks and console log writer (2), LVGL (1)
+    │ On demand, only while used (ondemand_task.h): speaker (3), ADS-B
+    │           status page (3), vibration, mic and Ethernet test (2)
     └──→ (v1.0.8: six tiers, USB host + class_driver at 4 on core 0)
 
 Runtime Screen Detection (screen_detect.h)
