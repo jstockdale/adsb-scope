@@ -1,7 +1,11 @@
 /*
- * ui_meshy.cpp — Meshy (Meshtastic / MeshCore) chat screen (mechanically split from lvgl_ui.cpp).
+ * ui_meshy.cpp — Meshy (Meshtastic / MeshCore) chat screen (plan S4d: pulls
+ * typed snapshots from ui_model on an LVGL timer; redraws the ~1.9 MB emoji
+ * message canvas on change only).
  */
 #include "ui_internal.h"
+#include "ui_model.h"
+#include "ui_meshy_fmt.h"
 #include "meshtastic_task.h"
 #include "meshy_dm_picker.h"
 #include "meshy_channels.h"
@@ -21,15 +25,17 @@ namespace Lvgl_Ui
 
     void System::init_win_meshy(void)
     {
-        if (_win_meshy_status_callback)
-            _win_meshy_status_callback(true);
-
         lv_display_t *disp = lv_display_get_default();
         int32_t w = lv_display_get_horizontal_resolution(disp);
         int32_t h = lv_display_get_vertical_resolution(disp);
 
+        // Defensively stop any leftover timer before resetting per-visit state
+        if (_registry.win.meshy.update_timer) {
+            lv_timer_delete(_registry.win.meshy.update_timer);
+            _registry.win.meshy.update_timer = nullptr;
+        }
         // Reset registry pointers cleanly for this visit (zero leaks across visits)
-        memset(&_registry.win.meshy, 0, sizeof(_registry.win.meshy));
+        _registry.win.meshy = {};
 
         // Acquire screen-scoped PSRAM emoji LRU cache (~112 KB) + text pool (~25 KB)
         emoji_draw_acquire();
@@ -38,8 +44,16 @@ namespace Lvgl_Ui
         _registry.win.meshy.root = lv_obj_create(NULL);
         lv_obj_add_event_cb(_registry.win.meshy.root, [](lv_event_t *e) {
             System *self = static_cast<System *>(lv_event_get_user_data(e));
-            if (self->_registry.win.meshy.root == lv_event_get_target_obj(e))
-                memset(&self->_registry.win.meshy, 0, sizeof(self->_registry.win.meshy));
+            if (self->_registry.win.meshy.root == lv_event_get_target_obj(e)) {
+                if (self->_registry.win.meshy.update_timer) {
+                    lv_timer_delete(self->_registry.win.meshy.update_timer);
+                    self->_registry.win.meshy.update_timer = nullptr;
+                }
+                ESP_LOGI("MESHY", "Closed: %lu canvas redraws across %lu polls",
+                         (unsigned long)self->_registry.win.meshy.canvas_redraws,
+                         (unsigned long)self->_registry.win.meshy.poll_count);
+                self->_registry.win.meshy = {};
+            }
             emoji_draw_release();
         }, LV_EVENT_DELETE, this);
         lv_obj_set_style_bg_color(_registry.win.meshy.root, lv_color_hex(0x0A1A10), (lv_style_selector_t)LV_PART_MAIN);
@@ -383,8 +397,21 @@ namespace Lvgl_Ui
         }, LV_EVENT_ALL, this);
 
         meshy_update_dm_ui();
+        _registry.win.meshy.view_state.last_mc_mode = _registry.win.meshy.dm_last_mc;
         lv_obj_update_layout(_registry.win.meshy.root);
+
+        _registry.win.meshy.update_timer = lv_timer_create([](lv_timer_t *t) {
+            static_cast<System *>(lv_timer_get_user_data(t))->win_meshy_refresh(false);
+        }, 250, this);
+
+        if (_win_meshy_status_callback)
+            _win_meshy_status_callback(true);
+
         _current_win = Current_Win::MESHY;
+
+        // Paint immediately from any cached snapshot so quick reopen shows
+        // history on frame 1 instead of waiting for the next producer tick.
+        win_meshy_refresh(true);
     }
 
     void System::meshy_update_dm_ui(void)
@@ -749,213 +776,169 @@ namespace Lvgl_Ui
         if (cands) heap_caps_free(cands);
     }
 
-    void System::win_meshy_update(const char *stats_text, const char *msg_text)
+    void System::win_meshy_refresh(bool force)
     {
-        if (meshy_ui_is_mc() != _registry.win.meshy.dm_last_mc) {
+        if (!_registry.win.meshy.root)
+            return;
+
+        _registry.win.meshy.poll_count++;
+
+        bool fresh = false;
+        const ui_meshy_snap_t *snap = ui_model_meshy_read(&fresh);
+        (void)fresh;
+        if (!snap)
+            return;
+
+        ui_meshy_diff_t diff = ui_meshy_diff(&_registry.win.meshy.view_state, snap, force);
+        if (!diff.update_mode && !diff.update_stats && !diff.redraw_messages)
+            return;
+
+        if (diff.update_mode) {
             _registry.win.meshy.dm_target = 0;
             _registry.win.meshy.dm_target_name[0] = '\0';
             meshy_close_dm_picker();
             meshy_update_dm_ui();
         }
-        if (_registry.win.meshy.stats_label)
-            lv_label_set_text(_registry.win.meshy.stats_label, stats_text);
 
-        // Canvas path — 1800px scrollable, newest messages, auto-scroll
-        if (_registry.win.meshy.msg_canvas && _registry.win.meshy.msg_canvas_buf) {
-            lv_obj_t *canvas = _registry.win.meshy.msg_canvas;
-            lv_obj_t *panel = lv_obj_get_parent(canvas);
-            int32_t cw = _registry.win.meshy.msg_canvas_w;
-            int32_t buf_h = _registry.win.meshy.msg_canvas_max_h;  // 1800
-            int32_t line_h = 28;
-            // Reserve headroom for message wrapping — some messages consume
-            // 2-3 visual lines, so select fewer messages than raw line count
-            // to ensure the newest messages always render within the canvas.
-            int32_t max_visual_lines = (buf_h - 10) / line_h;
-            int32_t max_lines = max_visual_lines * 2 / 3;  // ~42 messages, room for ~21 wraps
+        if (diff.update_stats && _registry.win.meshy.stats_label) {
+            lv_label_set_text(_registry.win.meshy.stats_label, snap->stats_text);
+        }
 
-            // Parse lines from message text: the newest 200. The text is
-            // oldest first (meshy_format_messages, up to 1000 messages);
-            // up to coh8 the first 200 lines were kept, so once the history
-            // was longer the newest messages never reached the screen.
-            static const char *line_starts[200];
-            static int line_lens[200];
-            int total_lines = 0;
-            const char *p = msg_text;
-            {
-                int all = 0;
-                for (const char *q = msg_text; *q; q++)
-                    if (*q == '\n') all++;
-                if (*msg_text && msg_text[strlen(msg_text) - 1] != '\n') all++;   // a last line without '\n'
-                for (int skip = all - 200; skip > 0 && *p; skip--) {        // past the oldest
-                    while (*p && *p != '\n') p++;
-                    if (*p) p++;
-                }
-            }
-            while (*p && total_lines < 200) {
-                line_starts[total_lines] = p;
-                const char *eol = p;
-                while (*eol && *eol != '\n') eol++;
-                line_lens[total_lines] = eol - p;
-                total_lines++;
-                p = *eol ? eol + 1 : eol;
-            }
+        if (diff.redraw_messages) {
+            const char *msg_text = snap->msg_text;
 
-            // Show newest lines that fit in canvas buffer
-            int render_start = 0;
-            int render_count = total_lines;
-            if (render_count > max_lines) {
-                render_start = total_lines - max_lines;
-                render_count = max_lines;
-            }
+            // Canvas path — 1800px scrollable, newest messages, auto-scroll.
+            // Redrawn ONLY when msg_text content actually changed (0 redraws while idle).
+            if (_registry.win.meshy.msg_canvas && _registry.win.meshy.msg_canvas_buf) {
+                lv_obj_t *canvas = _registry.win.meshy.msg_canvas;
+                lv_obj_t *panel = lv_obj_get_parent(canvas);
+                int32_t cw = _registry.win.meshy.msg_canvas_w;
+                int32_t buf_h = _registry.win.meshy.msg_canvas_max_h;  // 1800
+                int32_t line_h = 28;
+                // Reserve headroom for message wrapping — some messages consume
+                // 2-3 visual lines, so select fewer messages than raw line count
+                // to ensure the newest messages always render within the canvas.
+                int32_t max_visual_lines = (buf_h - 10) / line_h;
+                int32_t max_lines = max_visual_lines * 2 / 3;  // ~42 messages, room for ~21 wraps
 
-            // Check if user is viewing the latest content before redraw.
-            // The canvas is always 1800px tall, but content only fills to y.
-            // "At bottom" means the user's viewport includes the content edge —
-            // either they haven't scrolled (scroll_y near 0, content fits in panel),
-            // or they're scrolled near the content bottom.
-            bool at_bottom = true;
-            static int32_t prev_content_y = 0;  // content height from last redraw
-            if (panel) {
-                int32_t scroll_y = lv_obj_get_scroll_y(panel);
-                int32_t panel_h = lv_obj_get_content_height(panel);
-                int32_t viewport_bottom = scroll_y + panel_h;
-                // User is "at bottom" if the viewport bottom is near or past
-                // where content was drawn last time
-                at_bottom = (viewport_bottom >= prev_content_y - 40) || (prev_content_y <= panel_h);
-            }
+                ui_meshy_line_t lines[UI_MESHY_MAX_MESSAGES];
+                int render_count = ui_meshy_select_lines(msg_text, lines, UI_MESHY_MAX_MESSAGES, max_lines);
 
-            // Clear and redraw
-            lv_canvas_fill_bg(canvas, lv_color_hex(0x0A1A10), LV_OPA_COVER);
-
-            draw_text_emoji_reset_pool();
-            lv_layer_t layer;
-            lv_canvas_init_layer(canvas, &layer);
-
-            // Usable pixel width for text (canvas minus left+right margin)
-            int32_t text_max_w = cw - 8;
-
-            int32_t y = 4;
-            static char line_buf[512];
-            for (int i = render_start; i < render_start + render_count && y < buf_h - line_h; i++) {
-                int len = line_lens[i];
-                if (len > (int)sizeof(line_buf) - 1) len = sizeof(line_buf) - 1;
-                memcpy(line_buf, line_starts[i], len);
-                line_buf[len] = '\0';
-
-                // Per-line color: DM=warm amber, TX=accent cyan, RX text=white, other=dim green
-                lv_color_t line_color;
-                if (strstr(line_buf, "[DM ")) {
-                    line_color = lv_color_hex(0xE5C07B);  // encrypted DM — amber
-                } else if (strstr(line_buf, "[You]")) {
-                    line_color = lv_color_hex(0x00E5A0);  // our TX — accent green
-                } else if (strstr(line_buf, "] ") && !strstr(line_buf, "] @") &&
-                           !strstr(line_buf, "] joined") && !strstr(line_buf, "] bat:")) {
-                    line_color = lv_color_hex(0xFFFFFF);  // RX text — white
-                } else {
-                    line_color = lv_color_hex(0x88DDAA);  // position/telem/join — dim green
+                bool at_bottom = true;
+                if (panel) {
+                    int32_t scroll_y = lv_obj_get_scroll_y(panel);
+                    int32_t panel_h = lv_obj_get_content_height(panel);
+                    at_bottom = ui_meshy_should_autoscroll(scroll_y, panel_h,
+                                                           _registry.win.meshy.prev_content_y);
                 }
 
-                // Manual word-wrap: split long lines at word boundaries so each
-                // chunk fits within canvas width. draw_text_with_emoji never wraps
-                // (area width = 16384), so chunks that fit will render cleanly and
-                // any slight overestimate just clips at the canvas edge.
-                char *remaining = line_buf;
-                while (*remaining && y < buf_h - line_h) {
-                    // Check if the rest fits on one line
-                    lv_point_t full_sz;
-                    lv_text_get_size(&full_sz, remaining, &lv_font_montserrat_22,
-                                     0, 0, 16384, LV_TEXT_FLAG_EXPAND);
-                    if (full_sz.x <= text_max_w) {
-                        // Fits — draw and done with this message
+                // Clear and redraw
+                lv_canvas_fill_bg(canvas, lv_color_hex(0x0A1A10), LV_OPA_COVER);
+
+                draw_text_emoji_reset_pool();
+                lv_layer_t layer;
+                lv_canvas_init_layer(canvas, &layer);
+
+                int32_t text_max_w = cw - 8;
+                int32_t y = 4;
+                char line_buf[512];
+                char measure_buf[512];
+
+                for (int i = 0; i < render_count && y < buf_h - line_h; i++) {
+                    size_t len = lines[i].len;
+                    if (len > sizeof(line_buf) - 1) len = sizeof(line_buf) - 1;
+                    memcpy(line_buf, lines[i].start, len);
+                    line_buf[len] = '\0';
+
+                    lv_color_t line_color = lv_color_hex(ui_meshy_line_color_hex(line_buf, len));
+
+                    // Manual word-wrap: split long lines at word boundaries so each
+                    // chunk fits within canvas width. draw_text_with_emoji never wraps
+                    // (area width = 16384).
+                    char *remaining = line_buf;
+                    while (*remaining && y < buf_h - line_h) {
+                        lv_point_t full_sz;
+                        lv_text_get_size(&full_sz, remaining, &lv_font_montserrat_22,
+                                         0, 0, 16384, LV_TEXT_FLAG_EXPAND);
+                        if (full_sz.x <= text_max_w) {
+                            draw_text_with_emoji((uint16_t *)_registry.win.meshy.msg_canvas_buf,
+                                                 cw, buf_h, &layer,
+                                                 remaining, 4, y,
+                                                 &lv_font_montserrat_22, line_color);
+                            y += line_h;
+                            break;
+                        }
+
+                        int rlen = (int)strlen(remaining);
+                        int cut = 1;
+                        for (int try_len = rlen - 1; try_len > 0; try_len--) {
+                            if (try_len > (int)sizeof(measure_buf) - 1) continue;
+                            memcpy(measure_buf, remaining, (size_t)try_len);
+                            measure_buf[try_len] = '\0';
+                            lv_point_t sz;
+                            lv_text_get_size(&sz, measure_buf, &lv_font_montserrat_22,
+                                             0, 0, 16384, LV_TEXT_FLAG_EXPAND);
+                            if (sz.x <= text_max_w) {
+                                cut = try_len;
+                                break;
+                            }
+                        }
+
+                        int break_at = cut;
+                        for (int j = cut; j > cut / 2; j--) {
+                            if (remaining[j] == ' ') {
+                                break_at = j;
+                                break;
+                            }
+                        }
+
+                        char saved = remaining[break_at];
+                        remaining[break_at] = '\0';
                         draw_text_with_emoji((uint16_t *)_registry.win.meshy.msg_canvas_buf,
                                              cw, buf_h, &layer,
                                              remaining, 4, y,
                                              &lv_font_montserrat_22, line_color);
+                        remaining[break_at] = saved;
                         y += line_h;
-                        break;
+
+                        remaining += break_at;
+                        if (*remaining == ' ') remaining++;
                     }
+                }
 
-                    // Doesn't fit — find the longest prefix that does.
-                    // Walk down from full length (already know it doesn't fit).
-                    int rlen = strlen(remaining);
-                    int cut = 1;  // fallback: at least 1 char per chunk to guarantee progress
+                lv_canvas_finish_layer(canvas, &layer);
+                lv_obj_invalidate(canvas);
 
-                    static char measure_buf[512];
-                    for (int try_len = rlen - 1; try_len > 0; try_len--) {
-                        if (try_len > (int)sizeof(measure_buf) - 1) continue;
-                        memcpy(measure_buf, remaining, try_len);
-                        measure_buf[try_len] = '\0';
-                        lv_point_t sz;
-                        lv_text_get_size(&sz, measure_buf, &lv_font_montserrat_22,
-                                         0, 0, 16384, LV_TEXT_FLAG_EXPAND);
-                        if (sz.x <= text_max_w) {
-                            cut = try_len;
-                            break;
-                        }
+                _registry.win.meshy.prev_content_y = y;
+                _registry.win.meshy.canvas_redraws++;
+
+                if (panel && at_bottom && y > 0) {
+                    int32_t panel_h = lv_obj_get_content_height(panel);
+                    if (y > panel_h) {
+                        int32_t target_y = y - panel_h + 20;
+                        lv_obj_scroll_to_y(panel, target_y, LV_ANIM_OFF);
+                    } else {
+                        lv_obj_scroll_to_y(panel, 0, LV_ANIM_OFF);
                     }
+                }
+            } else if (_registry.win.meshy.msg_label) {
+                // Fallback: plain label (no emoji)
+                lv_obj_t *panel = lv_obj_get_parent(_registry.win.meshy.msg_label);
+                bool at_bottom = true;
+                if (panel) {
+                    int32_t scroll_remaining = lv_obj_get_scroll_bottom(panel);
+                    at_bottom = (scroll_remaining < 60);
+                }
 
-                    // Back up to a word boundary (space)
-                    int break_at = cut;
-                    for (int j = cut; j > cut / 2; j--) {
-                        if (remaining[j] == ' ') {
-                            break_at = j;
-                            break;
-                        }
-                    }
+                lv_label_set_text(_registry.win.meshy.msg_label, msg_text);
 
-                    // Draw this chunk
-                    char saved = remaining[break_at];
-                    remaining[break_at] = '\0';
-                    draw_text_with_emoji((uint16_t *)_registry.win.meshy.msg_canvas_buf,
-                                         cw, buf_h, &layer,
-                                         remaining, 4, y,
-                                         &lv_font_montserrat_22, line_color);
-                    remaining[break_at] = saved;
-                    y += line_h;
-
-                    // Advance past the break — skip the space if we broke on one
-                    remaining += break_at;
-                    if (*remaining == ' ') remaining++;
+                if (panel && at_bottom) {
+                    lv_obj_scroll_to_y(panel, LV_COORD_MAX, LV_ANIM_OFF);
                 }
             }
-
-            lv_canvas_finish_layer(canvas, &layer);
-
-            // Canvas stays at full buf_h — don't resize widget.
-            // LVGL canvas fill_bg/layer ops need widget height == draw_buf height.
-            lv_obj_invalidate(canvas);
-
-            // Auto-scroll panel so the last drawn line is visible
-            prev_content_y = y;
-            if (panel && at_bottom && y > 0) {
-                int32_t panel_h = lv_obj_get_content_height(panel);
-                if (y > panel_h) {
-                    // Content exceeds panel — scroll to show bottom
-                    int32_t target_y = y - panel_h + 20;
-                    lv_obj_scroll_to_y(panel, target_y, LV_ANIM_OFF);
-                } else {
-                    // Content fits in panel — stay at top
-                    lv_obj_scroll_to_y(panel, 0, LV_ANIM_OFF);
-                }
-            }
-            return;
         }
 
-        // Fallback: plain label (no emoji)
-        if (_registry.win.meshy.msg_label) {
-            lv_obj_t *panel = lv_obj_get_parent(_registry.win.meshy.msg_label);
-            bool at_bottom = true;
-            if (panel) {
-                int32_t scroll_remaining = lv_obj_get_scroll_bottom(panel);
-                at_bottom = (scroll_remaining < 60);
-            }
-
-            lv_label_set_text(_registry.win.meshy.msg_label, msg_text);
-
-            if (panel && at_bottom) {
-                lv_obj_scroll_to_y(panel, LV_COORD_MAX, LV_ANIM_OFF);
-            }
-        }
+        ui_meshy_view_commit(&_registry.win.meshy.view_state, snap, &diff);
     }
 
 } // namespace Lvgl_Ui

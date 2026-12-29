@@ -17,6 +17,7 @@
 #include "meshy_dm_picker.h"
 #include "sd_logger.h"
 
+#include <atomic>
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
@@ -279,6 +280,11 @@ static meshy_stats_t s_stats;
 static meshy_msg_t *s_msg_history = nullptr;  // allocated in PSRAM by meshy_start()
 static int s_msg_write_idx = 0;
 static int s_msg_count = 0;
+static std::atomic<uint32_t> s_msg_seq{0};
+
+extern "C" uint32_t meshy_msg_seq(void) {
+    return s_msg_seq.load(std::memory_order_acquire);
+}
 
 // ─── SD Card Logging ────────────────────────────────────────────────────────
 // Uses shared sd_logger module for flush/recovery coordination with ADS-B.
@@ -1125,6 +1131,7 @@ static void meshcore_deliver_text(const mcnode::RxEvent &ev, uint32_t id, float 
     s_msg_history[s_msg_write_idx] = msg;
     s_msg_write_idx = (s_msg_write_idx + 1) % MESHY_MSG_HISTORY;
     if (s_msg_count < MESHY_MSG_HISTORY) s_msg_count++;
+    s_msg_seq.fetch_add(1, std::memory_order_release);
     meshy_console_safe(name_safe, sizeof name_safe, ev.name[0] ? ev.name : "?", sizeof ev.name);
     MESHY_LOGI("[TEXT] !%08lx (%s) id:%08lx RSSI:%.0f SNR:%.1f hop:0/%u ch:%s",
                (unsigned long)from, name_safe, (unsigned long)id, rssi, snr, ev.hops, dm ? "PKI" : "0");
@@ -1353,6 +1360,7 @@ static void meshy_rx_task(void *arg) {
                     for (int i = 0; i < s_msg_count; i++) {
                         if (s_msg_history[i].id == result.packet.id && s_msg_history[i].from == result.packet.from) {
                             s_msg_history[i].rx_count++;
+                            s_msg_seq.fetch_add(1, std::memory_order_release);
                             break;
                         }
                     }
@@ -1376,6 +1384,7 @@ static void meshy_rx_task(void *arg) {
                 s_msg_history[s_msg_write_idx] = msg;
                 s_msg_write_idx = (s_msg_write_idx + 1) % MESHY_MSG_HISTORY;
                 if (s_msg_count < MESHY_MSG_HISTORY) s_msg_count++;
+                s_msg_seq.fetch_add(1, std::memory_order_release);
 
                 // Log decoded messages
                 const char *port_name = "?";
@@ -1904,6 +1913,7 @@ static void meshy_tx_task(void *arg) {
                     s_msg_history[s_msg_write_idx] = echo;
                     s_msg_write_idx = (s_msg_write_idx + 1) % MESHY_MSG_HISTORY;
                     if (s_msg_count < MESHY_MSG_HISTORY) s_msg_count++;
+                    s_msg_seq.fetch_add(1, std::memory_order_release);
 
                     // Also log to SD
                     meshy_sd_log_msg(&echo);
@@ -2413,12 +2423,27 @@ extern "C" int meshy_format_contacts(char *buf, int bufsize, int *with_route) {
     return n;
 }
 
-extern "C" int meshy_format_messages(char *buf, int bufsize) {
+static bool meshy_msg_is_displayable(const meshy_msg_t *m) {
+    switch (m->portnum) {
+        case PORT_TEXT_MESSAGE: return true;
+        case PORT_POSITION:     return m->has_position;
+        case PORT_NODEINFO:     return m->has_nodeinfo;
+        case PORT_TELEMETRY:    return m->has_telemetry;
+        default:                return false;
+    }
+}
+
+extern "C" int meshy_format_recent_messages(char *buf, int bufsize, int max_recent) {
+    if (!buf || bufsize <= 0) return 0;
+    buf[0] = '\0';
+
     int pos = 0;
     int count = 0;
+    const int msg_count = s_msg_count;
+    const int write_idx = s_msg_write_idx;
 
-    if (!s_msg_history || s_msg_count == 0) {
-        pos += snprintf(buf + pos, bufsize - pos, "No messages yet\nListening on %.3f MHz...", s_stats.freq_mhz);
+    if (!s_msg_history || msg_count == 0) {
+        snprintf(buf, bufsize, "No messages yet\nListening on %.3f MHz...", s_stats.freq_mhz);
         return 0;
     }
 
@@ -2428,12 +2453,23 @@ extern "C" int meshy_format_messages(char *buf, int bufsize) {
     uint32_t now_ms = esp_log_timestamp();
     bool have_time = (now_epoch > 1700000000);  // sanity: after ~2023
 
-    // Walk ring buffer from oldest to newest
-    int start = (s_msg_count < MESHY_MSG_HISTORY)
-              ? 0
-              : s_msg_write_idx;
+    // Walk ring buffer from oldest to newest (or just the newest max_recent
+    // displayable messages so the newest lines are never truncated off the end).
+    int start = (msg_count < MESHY_MSG_HISTORY) ? 0 : write_idx;
+    int first_i = 0;
+    if (max_recent > 0) {
+        int found = 0;
+        for (int i = msg_count - 1; i >= 0; i--) {
+            int idx = (start + i) % MESHY_MSG_HISTORY;
+            if (meshy_msg_is_displayable(&s_msg_history[idx])) {
+                first_i = i;
+                found++;
+                if (found >= max_recent) break;
+            }
+        }
+    }
 
-    for (int i = 0; i < s_msg_count && pos < bufsize - 120; i++) {
+    for (int i = first_i; i < msg_count && pos < bufsize - 120; i++) {
         int idx = (start + i) % MESHY_MSG_HISTORY;
         meshy_msg_t *m = &s_msg_history[idx];
 
@@ -2526,8 +2562,17 @@ extern "C" int meshy_format_messages(char *buf, int bufsize) {
             default:
                 break;
         }
+        if (pos >= bufsize) {
+            pos = bufsize - 1;
+            buf[pos] = '\0';
+            break;
+        }
     }
 
-    if (pos == 0) pos += snprintf(buf + pos, bufsize - pos, "No messages yet\nListening on %.3f MHz...", s_stats.freq_mhz);
+    if (pos == 0) snprintf(buf, bufsize, "No messages yet\nListening on %.3f MHz...", s_stats.freq_mhz);
     return count;
+}
+
+extern "C" int meshy_format_messages(char *buf, int bufsize) {
+    return meshy_format_recent_messages(buf, bufsize, 0);
 }

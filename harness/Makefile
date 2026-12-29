@@ -13,7 +13,9 @@
 #                 (test_emoji_pack), the UI data model's seqlock and
 #                 triple buffer on two threads, also under ThreadSanitizer
 #                 (test_ui_model, test_ui_model_tsan), ADS-B list sorting
-#                 and formatting on typed snapshots (test_ui_adsb), and - against a simulated device on a
+#                 and formatting on typed snapshots (test_ui_adsb), Meshy
+#                 redraw-on-change-only state machine and line formatting
+#                 (test_ui_meshy), and - against a simulated device on a
 #                 pseudo-terminal - the logger (link/check_fastlog.py, 2 min)
 #                 and the web app's own serial code (link/check_page.js,
 #                 4 min) and its flashing, with the real esptool-js against
@@ -39,7 +41,7 @@ CC     ?= gcc
 PYTHON ?= python3
 CFLAGS := -std=gnu17 -O2 -Wall
 LDLIBS := -lm
-BINS   := test_fields host_mode_s host_mode_s_plain host_mode_s_df18off host_mode_s_baseline test_fix_c test_batch test_ring sim_gain test_fmt test_link test_wifi_sup test_dm_picker test_tz test_sdr_logic test_ui_remote test_ondemand test_ui_router test_ui_model test_ui_model_tsan test_ui_adsb test_emoji_pack sim_device
+BINS   := test_fields host_mode_s host_mode_s_plain host_mode_s_df18off host_mode_s_baseline test_fix_c test_batch test_ring sim_gain test_fmt test_link test_wifi_sup test_dm_picker test_tz test_sdr_logic test_ui_remote test_ondemand test_ui_router test_ui_model test_ui_model_tsan test_ui_adsb test_ui_meshy test_emoji_pack sim_device
 
 all: $(BINS)
 
@@ -181,6 +183,10 @@ test_ui_model_tsan: $(UI_MODEL_DEP)
 test_ui_adsb: test_ui_adsb.c $(APP)/ui_adsb_fmt.c $(APP)/ui_adsb_fmt.h $(APP)/adsb_fmt.c $(APP)/adsb_fmt.h $(APP)/ui_model.c $(APP)/ui_model.h $(APP)/ui_seqlock.h $(APP)/ui_tbuf.h
 	$(CC) $(CFLAGS) -Wextra -Werror -I$(APP) -o $@ test_ui_adsb.c $(APP)/ui_adsb_fmt.c $(APP)/adsb_fmt.c $(APP)/ui_model.c $(LDLIBS)
 
+# Meshy chat screen redraw-on-change-only & line formatting (plan S4d)
+test_ui_meshy: test_ui_meshy.c $(APP)/ui_meshy_fmt.c $(APP)/ui_meshy_fmt.h $(APP)/ui_model.c $(APP)/ui_model.h $(APP)/ui_seqlock.h $(APP)/ui_tbuf.h
+	$(CC) $(CFLAGS) -Wextra -Werror -I$(APP) -o $@ test_ui_meshy.c $(APP)/ui_meshy_fmt.c $(APP)/ui_model.c
+
 sim_device: link/sim_device.c $(APP)/console_link.c $(APP)/console_link.h
 	$(CC) $(CFLAGS) -Wextra -I$(APP) -o $@ link/sim_device.c $(APP)/console_link.c
 
@@ -212,6 +218,7 @@ check: all
 	./test_ui_model
 	$(TSAN_RUN) ./test_ui_model_tsan
 	./test_ui_adsb
+	./test_ui_meshy
 	$(MAKE) --no-print-directory run-test-meshy
 	@if command -v node >/dev/null 2>&1; then node link/check_page_inject.js; \
 	 elif command -v gjs >/dev/null 2>&1; then gjs link/check_page_inject.js; \
@@ -242,6 +249,7 @@ check-quick: all
 	./test_ui_model
 	$(TSAN_RUN) ./test_ui_model_tsan
 	./test_ui_adsb
+	./test_ui_meshy
 	$(MAKE) --no-print-directory run-test-meshy
 	@if command -v node >/dev/null 2>&1; then node link/check_page_inject.js; \
 	 elif command -v gjs >/dev/null 2>&1; then gjs link/check_page_inject.js; \

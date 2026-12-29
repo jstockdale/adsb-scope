@@ -42,4 +42,5 @@ harness/test_emoji_pack
 harness/test_ui_model
 harness/test_ui_model_tsan
 harness/test_ui_adsb
+harness/test_ui_meshy
 /dependencies.lock

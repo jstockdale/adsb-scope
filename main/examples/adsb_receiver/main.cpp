@@ -99,6 +99,7 @@ meshy_channel_store_t g_meshy_channels;
 #include "screenshot.h"
 #include "ondemand_task.h"
 #include "ui_model.h"
+#include "ui_meshy_fmt.h"
 
 #define CONFIG_APP_QUIT_PIN 0
 // The USB host library task passes every finished sample transfer to the
@@ -1768,75 +1769,103 @@ void device_adsb_app_task(void *arg)
 
 void device_meshy_app_task(void *arg)
 {
+    (void)arg;
     printf("device_meshy_app_task start\n");
-    // Nothing is allocated until the window is opened for the first time
-    while (!s_meshy_app_open) ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
 
-    static char stats_buf[256];
-    static const size_t MSG_BUF_SIZE = 65536;  // 64KB — enough for 1000 messages
-    static char *msg_buf = nullptr;
-    if (!msg_buf) {
-        msg_buf = (char *)heap_caps_malloc(MSG_BUF_SIZE, MALLOC_CAP_SPIRAM);
-        if (!msg_buf) {
-            printf("meshy_app_task: failed to alloc msg_buf in PSRAM\n");
-            vTaskDelete(NULL);
-            return;
-        }
-    }
-
-    size_t cycle_time = 0;
+    // Publishes typed Meshy snapshots into ui_model's PSRAM triple buffer on
+    // change only while the Meshy screen is open (plan S4d, rule T1: zero
+    // LVGL lock, zero widget calls, zero permanent 64 KiB scratch buffer).
+    bool     published = false;
+    bool     last_mc = false;
+    uint32_t last_stats_hash = 0;
+    uint32_t last_msg_seq = 0;
+    bool     last_have_time = false;
+    int32_t  last_freq_khz = -1;
 
     while (1)
     {
         if (!s_meshy_app_open)
         {
-            // Window closed: wait here until it opens (no lock is held)
+            // Window closed: sleep with zero CPU until opened
             ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
             continue;
         }
 
-        if (esp_log_timestamp() > cycle_time)
-        {
-            if (System_Ui->get_current_win() == Lvgl_Ui::System::Current_Win::MESHY)
-            {
-                meshy_stats_t stats = meshy_get_stats();
-                bool mc = stats.running ? meshy_mc_active() : (g_settings.meshy_protocol == 1);
-                uint32_t mc_freq_hz = 0, mc_bw_hz = 0;
-                uint8_t mc_sf = 0;
-                if (mc) {
-                    meshy_mc_preset_info(g_settings.meshcore_preset, &mc_freq_hz, &mc_bw_hz, &mc_sf);
-                }
-
-                meshy_ui_stats_info_t ui_info = {};
-                ui_info.mc_mode           = mc;
-                ui_info.running           = stats.running;
-                ui_info.freq_mhz          = stats.freq_mhz;
-                ui_info.rx_decoded        = stats.rx_decoded;
-                ui_info.known_nodes       = stats.known_nodes;
-                ui_info.tx_packets        = stats.tx_packets;
-                ui_info.tx_power          = g_settings.meshy_tx_power;
-                ui_info.mc_net_name       = mc ? meshy_mc_preset_name(g_settings.meshcore_preset) : nullptr;
-                ui_info.mc_freq_hz        = mc_freq_hz;
-                ui_info.mc_bw_hz          = mc_bw_hz;
-                ui_info.mc_sf             = mc_sf;
-                ui_info.mt_region         = settings_region_name(g_settings.meshy_region);
-                ui_info.mt_preset         = settings_preset_name(g_settings.meshy_preset);
-                ui_info.mt_role           = settings_role_name(g_settings.meshy_role);
-                ui_info.mt_freq_slot      = g_settings.meshy_freq_slot;
-                ui_info.mt_extra_channels = meshy_channels_count();
-                meshy_format_ui_stats(&ui_info, stats_buf, sizeof(stats_buf));
-
-                meshy_format_messages(msg_buf, MSG_BUF_SIZE);
-
-                _lock_acquire(&lvgl_api_lock);
-                System_Ui->win_meshy_update(stats_buf, msg_buf);
-                _lock_release(&lvgl_api_lock);
-            }
-
-            cycle_time = esp_log_timestamp() + 500;
+        meshy_stats_t stats = meshy_get_stats();
+        bool mc = stats.running ? meshy_mc_active() : (g_settings.meshy_protocol == 1);
+        uint32_t mc_freq_hz = 0, mc_bw_hz = 0;
+        uint8_t mc_sf = 0;
+        if (mc) {
+            meshy_mc_preset_info(g_settings.meshcore_preset, &mc_freq_hz, &mc_bw_hz, &mc_sf);
         }
 
-        vTaskDelay(pdMS_TO_TICKS(10));
+        meshy_ui_stats_info_t ui_info = {};
+        ui_info.mc_mode           = mc;
+        ui_info.running           = stats.running;
+        ui_info.freq_mhz          = stats.freq_mhz;
+        ui_info.rx_decoded        = stats.rx_decoded;
+        ui_info.known_nodes       = stats.known_nodes;
+        ui_info.tx_packets        = stats.tx_packets;
+        ui_info.tx_power          = g_settings.meshy_tx_power;
+        ui_info.mc_net_name       = mc ? meshy_mc_preset_name(g_settings.meshcore_preset) : nullptr;
+        ui_info.mc_freq_hz        = mc_freq_hz;
+        ui_info.mc_bw_hz          = mc_bw_hz;
+        ui_info.mc_sf             = mc_sf;
+        ui_info.mt_region         = settings_region_name(g_settings.meshy_region);
+        ui_info.mt_preset         = settings_preset_name(g_settings.meshy_preset);
+        ui_info.mt_role           = settings_role_name(g_settings.meshy_role);
+        ui_info.mt_freq_slot      = g_settings.meshy_freq_slot;
+        ui_info.mt_extra_channels = meshy_channels_count();
+
+        char stats_tmp[UI_MESHY_STATS_BUF_SIZE];
+        meshy_format_ui_stats(&ui_info, stats_tmp, sizeof(stats_tmp));
+        uint32_t stats_hash = ui_meshy_fnv1a(stats_tmp, strlen(stats_tmp));
+
+        uint32_t seq = meshy_msg_seq();
+        time_t now_epoch;
+        time(&now_epoch);
+        bool have_time = (now_epoch > 1700000000);
+        int32_t freq_khz = (int32_t)(stats.freq_mhz * 1000.0f + 0.5f);
+
+        bool changed = !published ||
+                       (mc != last_mc) ||
+                       (stats_hash != last_stats_hash) ||
+                       (seq != last_msg_seq) ||
+                       (have_time != last_have_time) ||
+                       (seq == 0 && freq_khz != last_freq_khz);
+
+        if (changed)
+        {
+            ui_meshy_snap_t *snap = ui_model_meshy_write_slot();
+            if (snap)
+            {
+                snap->mc_mode     = mc;
+                snap->running     = stats.running;
+                snap->freq_mhz    = stats.freq_mhz;
+                snap->rx_decoded  = stats.rx_decoded;
+                snap->known_nodes = stats.known_nodes;
+                snap->tx_packets  = stats.tx_packets;
+                snap->msg_seq     = seq;
+                snap->stats_hash  = stats_hash;
+                memcpy(snap->stats_text, stats_tmp, sizeof(snap->stats_text));
+
+                meshy_format_recent_messages(snap->msg_text, sizeof(snap->msg_text), UI_MESHY_MAX_MESSAGES);
+                snap->msg_len  = (uint32_t)strlen(snap->msg_text);
+                snap->msg_hash = ui_meshy_fnv1a(snap->msg_text, snap->msg_len);
+
+                ui_model_meshy_publish();
+
+                published       = true;
+                last_mc         = mc;
+                last_stats_hash = stats_hash;
+                last_msg_seq    = seq;
+                last_have_time  = have_time;
+                last_freq_khz   = freq_khz;
+            }
+        }
+
+        // Sleep 500 ms or wake immediately if notified on open
+        ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(500));
     }
 }
 

@@ -97,6 +97,35 @@ ui_adsb_snap_t *ui_model_adsb_write_slot(void);
 void ui_model_adsb_publish(void);
 const ui_adsb_snap_t *ui_model_adsb_read(bool *fresh);
 
+// Meshy snapshot (plan S4d, DESIGN-UI.md §2.3).
+// The 1800 px canvas displays at most ~42 messages; 16 KiB holds the newest 56
+// messages even at maximum 280 B/line length (3 slots = ~50 KB PSRAM total).
+#define UI_MESHY_MAX_MESSAGES   56
+#define UI_MESHY_STATS_BUF_SIZE 256
+#define UI_MESHY_MSG_BUF_SIZE   16384
+
+typedef struct {
+    bool     mc_mode;           // true = MeshCore, false = Meshtastic
+    bool     running;
+    float    freq_mhz;
+    uint32_t rx_decoded;
+    uint32_t known_nodes;
+    uint32_t tx_packets;
+    uint32_t msg_seq;           // monotonic message-history revision
+    uint32_t msg_hash;          // FNV-1a hash of msg_text
+    uint32_t stats_hash;        // FNV-1a hash of stats_text
+    uint32_t msg_len;           // byte length of msg_text
+    char     stats_text[UI_MESHY_STATS_BUF_SIZE];
+    char     msg_text[UI_MESHY_MSG_BUF_SIZE];
+} ui_meshy_snap_t;
+
+// Meshy triple-buffer accessors (PSRAM on ESP32-P4).
+// Producer fills ui_model_meshy_write_slot(), then calls ui_model_meshy_publish().
+// LVGL task calls ui_model_meshy_read(&fresh) — returns latest slot or NULL.
+ui_meshy_snap_t *ui_model_meshy_write_slot(void);
+void ui_model_meshy_publish(void);
+const ui_meshy_snap_t *ui_model_meshy_read(bool *fresh);
+
 #ifdef __cplusplus
 }
 #endif
