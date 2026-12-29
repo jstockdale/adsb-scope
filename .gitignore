@@ -41,4 +41,5 @@ harness/test_ui_router
 harness/test_emoji_pack
 harness/test_ui_model
 harness/test_ui_model_tsan
+harness/test_ui_adsb
 /dependencies.lock

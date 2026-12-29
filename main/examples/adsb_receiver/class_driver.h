@@ -14,6 +14,7 @@
 #include "rtl-sdr.h"
 #include "mode-s.h"
 #include "lvgl.h"
+#include "ui_model.h"
 
 
 #define CLIENT_NUM_EVENT_MSG 5
@@ -291,21 +292,10 @@ extern void adsb_gain_restart(void);
 // this build's demodulator has no level statistics (2.0 Msps).
 extern bool adsb_gain_sweep(int seconds);
 
-// Sort column for on-device aircraft list
-typedef enum {
-    ADSB_SORT_DIST = 0,  // default
-    ADSB_SORT_ICAO,
-    ADSB_SORT_CALL,
-    ADSB_SORT_ALT,
-    ADSB_SORT_SPD,
-    ADSB_SORT_HDG,
-} adsb_sort_col_t;
-
-extern void adsb_set_sort(int col, bool ascending);
-
-// Format aircraft list into text buffer, sorted by current sort column.
-// Returns number of aircraft written.
-extern int adsb_format_aircraft_list(char *buf, int bufsize);
+// Populate a typed UI ADS-B snapshot (stats + active aircraft with distances).
+// Takes aircraft_mutex once to copy active entries, then computes distances
+// and nearest aircraft outside the lock. Returns number of active aircraft.
+extern int adsb_fill_ui_snapshot(ui_adsb_snap_t *snap);
 
 // Pre-allocate USB transfer buffers — call after usb_host_install(),
 // before class_driver_task starts.  Idempotent (safe to call from rtlsdr_open too).
@@ -329,11 +319,6 @@ extern void free_adsb_transfer(void);
 
 // Aircraft data for scope radar display
 #define MAX_SCOPE_AIRCRAFT ADSB_MAX_AIRCRAFT
-
-// Text buffer for adsb_format_aircraft_list(): one row of ADSB_LIST_ROW_LEN
-// characters per aircraft, plus the margin the formatter keeps free.
-#define ADSB_LIST_ROW_LEN  37
-#define ADSB_LIST_BUF_SIZE (ADSB_MAX_AIRCRAFT * ADSB_LIST_ROW_LEN + 128)
 
 typedef struct {
     uint32_t icao;

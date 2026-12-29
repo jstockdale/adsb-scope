@@ -1739,98 +1739,30 @@ void device_adsb_status_task(void *arg)
 
 void device_adsb_app_task(void *arg)
 {
+    (void)arg;
     printf("device_adsb_app_task start\n");
 
-    // Buffers for formatting — allocated once on task stack
-    static char stats_buf[512];
-    // One row per aircraft, up to ADSB_MAX_AIRCRAFT. In PSRAM: it was 4 kB
-    // of internal RAM for about 108 rows.
-    static EXT_RAM_BSS_ATTR char list_buf[ADSB_LIST_BUF_SIZE];
-
-    size_t cycle_time = 0;
-
+    // Publishes typed ADS-B snapshots into ui_model's PSRAM triple buffer
+    // every 500 ms while the ADS-B screen is open (plan S4b, rule T1: no
+    // LVGL lock, no widget calls, no text formatting on this task).
     while (1)
     {
         if (!s_adsb_app_open)
         {
-            // Window closed: wait here until it opens (no lock is held)
+            // Window closed: wait here until it opens (zero CPU, no lock held)
             ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
             continue;
         }
 
-        if (esp_log_timestamp() > cycle_time)
+        ui_adsb_snap_t *snap = ui_model_adsb_write_slot();
+        if (snap)
         {
-            if (System_Ui->get_current_win() == Lvgl_Ui::System::Current_Win::ADSB)
-            {
-                adsb_stats_t stats = adsb_get_stats();
-                receiver_pos_t rx = adsb_get_receiver_pos();
-
-                // Format stats panel
-                int pos = 0;
-                if (stats.rtlsdr_error) {
-                    pos += snprintf(stats_buf + pos, sizeof(stats_buf) - pos,
-                        "RTL-SDR: ERROR (buffer alloc failed)");
-                } else {
-                    pos += snprintf(stats_buf + pos, sizeof(stats_buf) - pos,
-                        "RTL-SDR: %s", stats.rtlsdr_connected ? "connected" : "disconnected");
-                }
-
-                if (stats.rtlsdr_connected) {
-                    pos += snprintf(stats_buf + pos, sizeof(stats_buf) - pos,
-                        "   %.1f msg/s", stats.msg_rate);
-                }
-
-                pos += snprintf(stats_buf + pos, sizeof(stats_buf) - pos,
-                    "\nAircraft: %d   Messages: %lu",
-                    stats.active_aircraft, (unsigned long)stats.total_messages);
-
-                // DF18 (TIS-B / ADS-R / non-transponder ADS-B): counted, not shown as aircraft
-                pos += snprintf(stats_buf + pos, sizeof(stats_buf) - pos,
-                    "\nDF18: %lu  (%lu/min)",
-                    (unsigned long)stats.df18_total, (unsigned long)stats.df18_last_min);
-
-                // GPS line
-                if (rx.fix_valid) {
-                    pos += snprintf(stats_buf + pos, sizeof(stats_buf) - pos,
-                        "\nGPS: %.4f, %.4f (%d sats)",
-                        rx.lat, rx.lon, rx.sats);
-                } else {
-                    pos += snprintf(stats_buf + pos, sizeof(stats_buf) - pos,
-                        "\nGPS: searching...");
-                }
-
-                // Nearest aircraft
-                if (stats.nearest_icao) {
-                    pos += snprintf(stats_buf + pos, sizeof(stats_buf) - pos,
-                        "\nNearest: %06lX %s  %.1fnm  %dft",
-                        (unsigned long)stats.nearest_icao,
-                        stats.nearest_callsign[0] ? stats.nearest_callsign : "----",
-                        stats.nearest_dist_nm, stats.nearest_alt);
-                }
-
-                // UTC time
-                struct timeval tv;
-                gettimeofday(&tv, NULL);
-                struct tm tm_info;
-                gmtime_r(&tv.tv_sec, &tm_info);
-                if (tm_info.tm_year + 1900 >= 2024) {
-                    pos += snprintf(stats_buf + pos, sizeof(stats_buf) - pos,
-                        "\nUTC: %02d:%02d:%02d",
-                        tm_info.tm_hour, tm_info.tm_min, tm_info.tm_sec);
-                }
-
-                // Format aircraft list
-                adsb_format_aircraft_list(list_buf, sizeof(list_buf));
-
-                _lock_acquire(&lvgl_api_lock);
-                System_Ui->win_adsb_update(stats_buf, list_buf);
-                _lock_release(&lvgl_api_lock);
-            }
-
-            cycle_time = esp_log_timestamp() + 500;  // update every 500ms for responsive feel
+            adsb_fill_ui_snapshot(snap);
+            ui_model_adsb_publish();
         }
 
-        vTaskDelay(pdMS_TO_TICKS(10));
+        // Sleep 500 ms or wake immediately if notified on open
+        ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(500));
     }
 }
 

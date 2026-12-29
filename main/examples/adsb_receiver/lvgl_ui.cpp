@@ -132,6 +132,10 @@ namespace Lvgl_Ui
                     lv_obj_delete_async(home_root);
                 lv_timer_create([](lv_timer_t *t) {
                     System *s = static_cast<System *>(lv_timer_get_user_data(t));
+                    if (s->_current_win != System::Current_Win::ADSB) {
+                        lv_timer_delete(t);
+                        return;
+                    }
                     lv_obj_t *old_root = s->_registry.win.adsb.root;
                     lv_display_set_rotation(lv_display_get_default(), s->_registry.win.adsb.user_rotation);
                     s->_registry.win.adsb.rotated = true;
@@ -151,6 +155,10 @@ namespace Lvgl_Ui
         void leave_adsb_app(void *ctx)
         {
             System *self = static_cast<System *>(ctx);
+            if (self->_registry.win.adsb.update_timer) {
+                lv_timer_delete(self->_registry.win.adsb.update_timer);
+                self->_registry.win.adsb.update_timer = nullptr;
+            }
             if (self->_win_adsb_status_callback)
                 self->_win_adsb_status_callback(false);
             lv_display_set_rotation(lv_display_get_default(), self->_home_rotation);

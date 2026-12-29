@@ -19,8 +19,6 @@
 #include <string.h>
 
 extern "C" {
-    extern void adsb_set_sort(int col, bool ascending);
-
     extern bool sd_msc_enter_fn(void);
     extern void sd_msc_exit_fn(void);
     extern bool sd_msc_is_active_fn(void);
