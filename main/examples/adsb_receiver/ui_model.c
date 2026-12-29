@@ -15,6 +15,8 @@ static _Atomic uint32_t s_status_words[UI_SEQLOCK_WORDS(sizeof(ui_status_snap_t)
 static ui_seqlock_t s_status;
 static EXT_RAM_BSS_ATTR ui_adsb_snap_t s_adsb_slots[3];
 static ui_tbuf_t s_adsb;
+static EXT_RAM_BSS_ATTR ui_meshy_snap_t s_meshy_slots[3];
+static ui_tbuf_t s_meshy;
 static bool s_inited;
 
 void ui_model_init(void)
@@ -25,6 +27,8 @@ void ui_model_init(void)
     ui_seqlock_init(&s_status, s_status_words, UI_SEQLOCK_WORDS(sizeof(ui_status_snap_t)));
     ui_tbuf_init(&s_adsb, &s_adsb_slots[0], &s_adsb_slots[1], &s_adsb_slots[2],
                  sizeof(ui_adsb_snap_t));
+    ui_tbuf_init(&s_meshy, &s_meshy_slots[0], &s_meshy_slots[1], &s_meshy_slots[2],
+                 sizeof(ui_meshy_snap_t));
     s_inited = true;
 }
 
@@ -70,4 +74,28 @@ const ui_adsb_snap_t *ui_model_adsb_read(bool *fresh)
         return NULL;
     }
     return (const ui_adsb_snap_t *)ui_tbuf_read(&s_adsb, fresh);
+}
+
+ui_meshy_snap_t *ui_model_meshy_write_slot(void)
+{
+    if (!s_inited)
+        return NULL;
+    return (ui_meshy_snap_t *)ui_tbuf_write_slot(&s_meshy);
+}
+
+void ui_model_meshy_publish(void)
+{
+    if (!s_inited)
+        return;
+    ui_tbuf_publish(&s_meshy);
+}
+
+const ui_meshy_snap_t *ui_model_meshy_read(bool *fresh)
+{
+    if (!s_inited) {
+        if (fresh)
+            *fresh = false;
+        return NULL;
+    }
+    return (const ui_meshy_snap_t *)ui_tbuf_read(&s_meshy, fresh);
 }

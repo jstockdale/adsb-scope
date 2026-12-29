@@ -12,6 +12,7 @@
 #include "t_display_p4_config.h"
 #include "ui_router.h"
 #include "ui_model.h"
+#include "ui_meshy_fmt.h"
 
 extern const lv_image_dsc_t win_home_app_icon_cit_110x110px_rgb565a8;
 extern const lv_image_dsc_t win_home_app_icon_camera_110x110px_rgb565a8;
@@ -320,27 +321,33 @@ namespace Lvgl_Ui
 
                 struct
                 {
-                    lv_obj_t *root;
-                    lv_obj_t *title_bar;
-                    lv_obj_t *mode_badge;
-                    lv_obj_t *mode_badge_label;
-                    lv_obj_t *stats_label;
-                    lv_obj_t *tx_textarea;
-                    lv_obj_t *kb;
-                    lv_obj_t *preview_bar;
-                    lv_obj_t *preview_label;
-                    lv_obj_t *dm_btn;
-                    lv_obj_t *dm_btn_label;
-                    lv_obj_t *dm_picker_overlay;
-                    uint32_t  dm_target;        // 0 = broadcast, else destination NodeNum
-                    char      dm_target_name[20];
-                    bool      dm_last_mc;       // last observed meshy_mc_active() state
-                    lv_obj_t *msg_label;        // fallback if canvas fails
-                    lv_obj_t *msg_canvas;       // emoji-capable message display
-                    void     *msg_canvas_buf;
-                    int32_t   msg_canvas_w;
-                    int32_t   msg_canvas_max_h;
-                    int32_t   msg_canvas_stride;
+                    lv_obj_t *root = nullptr;
+                    lv_obj_t *title_bar = nullptr;
+                    lv_obj_t *mode_badge = nullptr;
+                    lv_obj_t *mode_badge_label = nullptr;
+                    lv_obj_t *stats_label = nullptr;
+                    lv_obj_t *tx_textarea = nullptr;
+                    lv_obj_t *kb = nullptr;
+                    lv_obj_t *preview_bar = nullptr;
+                    lv_obj_t *preview_label = nullptr;
+                    lv_obj_t *dm_btn = nullptr;
+                    lv_obj_t *dm_btn_label = nullptr;
+                    lv_obj_t *dm_picker_overlay = nullptr;
+                    uint32_t  dm_target = 0;        // 0 = broadcast, else destination NodeNum
+                    char      dm_target_name[20] = {};
+                    bool      dm_last_mc = false;   // last observed meshy_mc_active() state
+                    lv_obj_t *msg_label = nullptr;  // fallback if canvas fails
+                    lv_obj_t *msg_canvas = nullptr; // emoji-capable message display
+                    void     *msg_canvas_buf = nullptr;
+                    int32_t   msg_canvas_w = 0;
+                    int32_t   msg_canvas_max_h = 0;
+                    int32_t   msg_canvas_stride = 0;
+                    // Model consumer state (plan S4d: redraw on change only)
+                    lv_timer_t *update_timer = nullptr;
+                    ui_meshy_view_state_t view_state = {};
+                    int32_t   prev_content_y = 0;
+                    uint32_t  poll_count = 0;
+                    uint32_t  canvas_redraws = 0;
                 } meshy;
 
                 struct
@@ -851,7 +858,7 @@ namespace Lvgl_Ui
         void win_adsb_refresh(bool force = false);
         void win_adsb_update_headers(void);
         void init_win_meshy(void);
-        void win_meshy_update(const char *stats_text, const char *msg_text);
+        void win_meshy_refresh(bool force = false);
         void meshy_update_dm_ui(void);
         void meshy_open_dm_picker(void);
         void meshy_close_dm_picker(void);

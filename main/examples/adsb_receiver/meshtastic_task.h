@@ -204,6 +204,18 @@ int meshy_format_contacts(char *buf, int bufsize, int *with_route);
 int meshy_format_messages(char *buf, int bufsize);
 
 /**
+ * Format at most the newest max_recent displayable messages (0 = all) into
+ * buf (oldest-to-newest among the selected tail). Returns messages written.
+ */
+int meshy_format_recent_messages(char *buf, int bufsize, int max_recent);
+
+/**
+ * Monotonic revision counter bumped whenever s_msg_history changes (new RX,
+ * TX echo, or duplicate rx_count increment). Lock-free atomic read.
+ */
+uint32_t meshy_msg_seq(void);
+
+/**
  * Close the Meshy SD log (flush + mark closed).
  * Call before unmounting SD card (e.g. entering USB MSC mode).
  */

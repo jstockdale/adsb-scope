@@ -109,6 +109,10 @@ namespace Lvgl_Ui
         void leave_meshy_app(void *ctx)
         {
             System *self = static_cast<System *>(ctx);
+            if (self->_registry.win.meshy.update_timer) {
+                lv_timer_delete(self->_registry.win.meshy.update_timer);
+                self->_registry.win.meshy.update_timer = nullptr;
+            }
             if (self->_win_meshy_status_callback)
                 self->_win_meshy_status_callback(false);
             lv_display_set_rotation(lv_display_get_default(), self->_home_rotation);

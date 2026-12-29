@@ -227,6 +227,26 @@ static void model_snapshots(void)
     CHECK(r != NULL && fresh && r->count == 1 && r->aircraft[0].icao == 0xA12345u, "adsb: first publish read");
     const ui_adsb_snap_t *r2 = ui_model_adsb_read(&fresh);
     CHECK(r2 == r && !fresh, "adsb: second read keeps slot, not fresh");
+
+    // Meshy triple-buffered snapshot
+    fresh = true;
+    CHECK(ui_model_meshy_read(&fresh) == NULL && !fresh, "meshy: nothing yet");
+    ui_meshy_snap_t *mw = ui_model_meshy_write_slot();
+    CHECK(mw != NULL, "meshy: write slot non-NULL");
+    memset(mw, 0, sizeof(*mw));
+    mw->running = true;
+    mw->mc_mode = true;
+    mw->msg_seq = 42;
+    strcpy(mw->stats_text, "MeshCore | us-ca");
+    strcpy(mw->msg_text, "12:34 [You] hello\n");
+    mw->msg_len = (uint32_t)strlen(mw->msg_text);
+    ui_model_meshy_publish();
+
+    const ui_meshy_snap_t *mr = ui_model_meshy_read(&fresh);
+    CHECK(mr != NULL && fresh && mr->mc_mode && mr->msg_seq == 42 && strcmp(mr->msg_text, "12:34 [You] hello\n") == 0,
+          "meshy: first publish read");
+    const ui_meshy_snap_t *mr2 = ui_model_meshy_read(&fresh);
+    CHECK(mr2 == mr && !fresh, "meshy: second read keeps slot, not fresh");
 }
 
 int main(void)
