@@ -4,6 +4,7 @@
 #include "ui_internal.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "freertos/semphr.h"
 #include "music_player.h"
 #include "driver/jpeg_decode.h"
 #include <atomic>
@@ -33,6 +34,12 @@ namespace Lvgl_Ui
     #define ART_SHOWN_MAX_BYTES (544 * 544 * 2)  // ART_DISPLAY_SIZE squared, RGB565
     static std::atomic<int>  s_art_want{-2};     // track whose art the screen wants (-2 none)
     static std::atomic<int>  s_art_ready{-2};    // track whose art waits in s_art_pixels (-2 none)
+    // Taking a picture (the LVGL task), dropping it (the screen closing) and
+    // publishing one (the worker) happen under s_art_lock, so s_art_ready
+    // leaves a track number for -2 only there; the worker frees s_art_pixels
+    // only while it is -2. The worker publishes nothing to a closed screen.
+    static SemaphoreHandle_t s_art_lock = nullptr;
+    static bool              s_art_screen_open = false;   // under s_art_lock
     static std::atomic<bool> s_music_scan_want{false};
     static std::atomic<bool> s_music_scanning{false};  // the track list is being rewritten
     static std::atomic<int>  s_music_scan_gen{0};      // count of finished scans
@@ -49,10 +56,12 @@ namespace Lvgl_Ui
     #define ART_PIXEL_BUF_SIZE (ART_PIXEL_MAX_W * ART_PIXEL_MAX_H * 2)
     #define ART_DISPLAY_SIZE 544    // target display size (padded to 16 for HW compat)
 
-    // Persistent HW JPEG decoder — acquired once, never released
+    // The HW JPEG decoder and the 2 MB decode buffer exist only while the
+    // worker has art to make: art_ensure_resources() before a picture,
+    // art_release_resources() once none is wanted (plan S4: they used to be
+    // kept from the first open of the Music screen on, 2 MB of PSRAM).
     static jpeg_decoder_handle_t s_jpeg_decoder = NULL;
 
-    // Lazy-init: allocate pixel buffer and JPEG engine once on first use
     static bool art_ensure_resources(void) {
         if (!s_art_pixels) {
             // Must use jpeg_alloc_decoder_mem for DMA-aligned output buffer
@@ -79,6 +88,21 @@ namespace Lvgl_Ui
             }
         }
         return s_art_pixels && s_jpeg_decoder;
+    }
+
+    // music_io_task only, while it owns s_art_pixels (s_art_ready is -2)
+    static void art_release_resources(void) {
+        if (s_art_pixels) {
+            free(s_art_pixels);   // from jpeg_alloc_decoder_mem
+            s_art_pixels = nullptr;
+            s_art_pixels_alloc = 0;
+            s_art_work_dsc.data = nullptr;
+            ESP_LOGI("ART", "Released the art pixel buffer");
+        }
+        if (s_jpeg_decoder) {
+            jpeg_del_decoder_engine(s_jpeg_decoder);
+            s_jpeg_decoder = NULL;
+        }
     }
 
     // In-place box downscale RGB565 pixels in a buffer.
@@ -258,9 +282,15 @@ namespace Lvgl_Ui
             }
             if (s_art_ready.load() != -2) continue;   // the last picture is not taken yet
             const int idx = s_art_want.exchange(-2);
-            if (idx == -2) continue;
+            if (idx == -2) {
+                // Nothing to make: the picture was taken (the screen keeps its
+                // own copy) or dropped. Give the decode memory back.
+                art_release_resources();
+                continue;
+            }
             if (!art_ensure_resources()) {
                 ESP_LOGW("ART", "Art resources unavailable");
+                art_release_resources();   // whichever half was had
                 continue;
             }
             bool has_art = idx >= 0 && music_player_load_album_art(idx) && decode_album_art_jpeg();
@@ -268,12 +298,19 @@ namespace Lvgl_Ui
                 ESP_LOGI("ART", "No embedded art for track %d, using gradient", idx);
                 generate_fallback_art(270, 270);  // half-size, LVGL will scale up to 540
             }
-            if (s_art_work_dsc.data && s_art_work_dsc.data_size <= ART_SHOWN_MAX_BYTES) s_art_ready = idx;
+            xSemaphoreTake(s_art_lock, portMAX_DELAY);
+            if (s_art_screen_open && s_art_work_dsc.data && s_art_work_dsc.data_size <= ART_SHOWN_MAX_BYTES)
+                s_art_ready = idx;
+            const bool published = s_art_ready.load() != -2;
+            xSemaphoreGive(s_art_lock);
+            if (!published) xTaskNotifyGive(s_music_io_task);   // come round once more, to free
         }
     }
 
     static bool music_io_start(void) {
         if (s_music_io_task) return true;
+        if (!s_art_lock) s_art_lock = xSemaphoreCreateMutex();
+        if (!s_art_lock) return false;
         if (xTaskCreateWithCaps(music_io_task, "music_io", 6 * 1024, nullptr, 2, &s_music_io_task,
                                 MALLOC_CAP_SPIRAM) != pdPASS) {
             ESP_LOGE("ART", "music_io task not started - no scans or album art");
@@ -287,7 +324,8 @@ namespace Lvgl_Ui
     // if that is not the one shown or on its way. Called from init_win_music
     // and the screen's timer.
     static void refresh_album_art(lv_obj_t *art_widget, int track_idx) {
-        if (!art_widget) return;
+        if (!art_widget || !s_art_lock) return;   // no worker, no art
+        xSemaphoreTake(s_art_lock, portMAX_DELAY);
         const int ready = s_art_ready.load();
         if (ready != -2) {
             if (!s_art_shown)
@@ -304,7 +342,10 @@ namespace Lvgl_Ui
                 lv_obj_invalidate(art_widget);
             }
             s_art_ready = -2;     // s_art_pixels is the worker's again
+            xSemaphoreGive(s_art_lock);
             music_io_kick();      // it may have a newer request waiting
+        } else {
+            xSemaphoreGive(s_art_lock);
         }
         if (track_idx != s_art_track_idx && track_idx != s_art_want.load()) {
             s_art_want = track_idx;
@@ -323,6 +364,11 @@ namespace Lvgl_Ui
         static int s_scan_gen_seen = 0;
         static bool s_autoplay_pending = false;
         const bool io_up = music_io_start();
+        if (io_up) {
+            xSemaphoreTake(s_art_lock, portMAX_DELAY);
+            s_art_screen_open = true;
+            xSemaphoreGive(s_art_lock);
+        }
         s_autoplay_pending = false;   // a scan left unfinished by an earlier visit does not count
         if (pre_info.state == MUSIC_STATE_STOPPED && io_up) {
             s_scan_gen_seen = s_music_scan_gen.load();
@@ -915,6 +961,24 @@ namespace Lvgl_Ui
             s_rebuild_fn = nullptr;
             // Reset art track index so next open forces a refresh
             s_art_track_idx = -1;
+            // The picture on screen goes with the screen (plan S4, 579 KiB);
+            // the image widget is gone, so nothing draws from it. A picture
+            // not yet taken, or a request not yet made, is dropped, and the
+            // worker then frees its decode memory.
+            s_art_want = -2;
+            if (s_art_shown) {
+                lv_image_cache_drop(&s_art_dsc);
+                heap_caps_free(s_art_shown);
+                s_art_shown = nullptr;
+                s_art_dsc.data = nullptr;
+            }
+            if (s_art_lock) {
+                xSemaphoreTake(s_art_lock, portMAX_DELAY);
+                s_art_screen_open = false;
+                s_art_ready = -2;
+                xSemaphoreGive(s_art_lock);
+            }
+            music_io_kick();
         }, LV_EVENT_DELETE, nullptr);
 
         init_status_bar(_registry.win.music.root);
