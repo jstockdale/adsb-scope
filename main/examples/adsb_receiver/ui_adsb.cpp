@@ -1,10 +1,99 @@
 /*
- * ui_adsb.cpp — ADS-B aircraft list screen (mechanically split from lvgl_ui.cpp).
+ * ui_adsb.cpp — ADS-B aircraft list screen (plan S4b: pulls typed snapshots
+ * from ui_model on an LVGL timer; sorts and formats in place via ui_adsb_fmt).
  */
 #include "ui_internal.h"
+#include "ui_model.h"
+#include "ui_adsb_fmt.h"
+#include <sys/time.h>
+#include <time.h>
 
 namespace Lvgl_Ui
 {
+    namespace
+    {
+        struct AdsbColSpec {
+            const char *name;
+            int x;
+            int sort_col;
+        };
+
+        constexpr AdsbColSpec kAdsbCols[6] = {
+            {"ICAO",  0,   UI_ADSB_SORT_ICAO},
+            {"CALL",  78,  UI_ADSB_SORT_CALL},
+            {"ALT",   185, UI_ADSB_SORT_ALT},
+            {"SPD",   260, UI_ADSB_SORT_SPD},
+            {"HDG",   320, UI_ADSB_SORT_HDG},
+            {"DIST",  385, UI_ADSB_SORT_DIST},
+        };
+    }
+
+    void System::win_adsb_update_headers(void)
+    {
+        for (int c = 0; c < 6; c++) {
+            lv_obj_t *lbl = _registry.win.adsb.col_labels[c];
+            if (!lbl) continue;
+            bool active = (_registry.win.adsb.sort_col == kAdsbCols[c].sort_col);
+            char hdr_txt[16];
+            if (active) {
+                snprintf(hdr_txt, sizeof(hdr_txt), "%s%s", kAdsbCols[c].name,
+                         _registry.win.adsb.sort_asc ? LV_SYMBOL_UP : LV_SYMBOL_DOWN);
+            } else {
+                snprintf(hdr_txt, sizeof(hdr_txt), "%s", kAdsbCols[c].name);
+            }
+            lv_label_set_text(lbl, hdr_txt);
+            lv_obj_set_style_text_color(lbl,
+                active ? lv_color_hex(0xFFFFFF) : lv_color_hex(0x88AACC),
+                (lv_style_selector_t)LV_PART_MAIN);
+        }
+    }
+
+    void System::win_adsb_refresh(bool force)
+    {
+        if (!_registry.win.adsb.stats_label || !_registry.win.adsb.list_label)
+            return;
+
+        bool fresh = false;
+        const ui_adsb_snap_t *snap = ui_model_adsb_read(&fresh);
+        if (!snap)
+            return;
+
+        struct timeval tv;
+        gettimeofday(&tv, NULL);
+        struct tm tm_info;
+        gmtime_r(&tv.tv_sec, &tm_info);
+        bool has_utc = (tm_info.tm_year + 1900 >= 2024);
+        int utc_sec = has_utc
+            ? (tm_info.tm_hour * 3600 + tm_info.tm_min * 60 + tm_info.tm_sec)
+            : -2;
+        bool utc_changed = (utc_sec != _registry.win.adsb.last_utc_sec);
+
+        if (force || fresh || utc_changed) {
+            _registry.win.adsb.last_utc_sec = utc_sec;
+            char stats_buf[UI_ADSB_STATS_BUF_SIZE];
+            ui_adsb_format_stats(snap, has_utc,
+                                 tm_info.tm_hour, tm_info.tm_min, tm_info.tm_sec,
+                                 stats_buf, sizeof(stats_buf));
+            const char *cur = lv_label_get_text(_registry.win.adsb.stats_label);
+            if (force || !cur || strcmp(cur, stats_buf) != 0) {
+                lv_label_set_text(_registry.win.adsb.stats_label, stats_buf);
+            }
+        }
+
+        if ((force || fresh || _registry.win.adsb.sort_dirty) && _registry.win.adsb.list_buf) {
+            _registry.win.adsb.sort_dirty = false;
+            ui_adsb_format_list(snap,
+                                (ui_adsb_sort_col_t)_registry.win.adsb.sort_col,
+                                _registry.win.adsb.sort_asc,
+                                _registry.win.adsb.list_buf,
+                                UI_ADSB_LIST_BUF_SIZE);
+            const char *cur = lv_label_get_text(_registry.win.adsb.list_label);
+            if (force || !cur || strcmp(cur, _registry.win.adsb.list_buf) != 0) {
+                lv_label_set_text(_registry.win.adsb.list_label, _registry.win.adsb.list_buf);
+            }
+        }
+    }
+
     void System::init_win_adsb(void)
     {
         lv_display_t *disp = lv_display_get_default();
@@ -14,15 +103,49 @@ namespace Lvgl_Ui
         int32_t h = lv_display_get_vertical_resolution(disp);
         bool is_landscape = (w > h);
 
-        // Sync sort state with backend
-        adsb_set_sort(_registry.win.adsb.sort_col,
-                      _registry.win.adsb.sort_asc);
+        // Screen-owned PSRAM formatting buffer: allocated on open (reused across
+        // in-place 90-degree rotations) and freed on LV_EVENT_DELETE.
+        if (!_registry.win.adsb.list_buf) {
+            _registry.win.adsb.list_buf = static_cast<char *>(
+                heap_caps_malloc(UI_ADSB_LIST_BUF_SIZE, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+            if (!_registry.win.adsb.list_buf) {
+                _registry.win.adsb.list_buf = static_cast<char *>(malloc(UI_ADSB_LIST_BUF_SIZE));
+            }
+        }
 
         // Root screen
         _registry.win.adsb.root = lv_obj_create(NULL);
         lv_obj_set_style_bg_color(_registry.win.adsb.root, lv_color_hex(0x0A1520), (lv_style_selector_t)LV_PART_MAIN);
         lv_obj_set_size(_registry.win.adsb.root, w, h);
         lv_obj_set_scrollbar_mode(_registry.win.adsb.root, LV_SCROLLBAR_MODE_OFF);
+
+        // Free screen-owned timer & scratch buffer when the active ADS-B root is
+        // deleted. Guarded by target == root so async deletion of an old rotated
+        // screen (or a fading-out screen during fast reopen) never tears down the
+        // live replacement screen.
+        lv_obj_add_event_cb(_registry.win.adsb.root, [](lv_event_t *e) {
+            System *self = static_cast<System *>(lv_event_get_user_data(e));
+            lv_obj_t *target = static_cast<lv_obj_t *>(lv_event_get_target(e));
+            if (target != self->_registry.win.adsb.root) return;
+
+            if (self->_registry.win.adsb.update_timer) {
+                lv_timer_delete(self->_registry.win.adsb.update_timer);
+                self->_registry.win.adsb.update_timer = nullptr;
+            }
+            if (self->_registry.win.adsb.list_buf) {
+                heap_caps_free(self->_registry.win.adsb.list_buf);
+                self->_registry.win.adsb.list_buf = nullptr;
+            }
+            self->_registry.win.adsb.root = nullptr;
+            self->_registry.win.adsb.stats_panel = nullptr;
+            self->_registry.win.adsb.stats_label = nullptr;
+            self->_registry.win.adsb.divider = nullptr;
+            self->_registry.win.adsb.list_header = nullptr;
+            self->_registry.win.adsb.list_panel = nullptr;
+            self->_registry.win.adsb.list_label = nullptr;
+            for (int i = 0; i < 6; i++)
+                self->_registry.win.adsb.col_labels[i] = nullptr;
+        }, LV_EVENT_DELETE, this);
 
         // Title bar
         int32_t status_h = is_landscape ? 0 : 50;  // hide status bar in landscape for max space
@@ -105,7 +228,6 @@ namespace Lvgl_Ui
                             }, LV_EVENT_ALL, this);
 
         int32_t content_top = status_h + title_h + 4;
-        int32_t content_h = h - content_top - 4;
 
         // Default divider position — just below the 5 stats lines.
         // Only set on first entry; user's drag position persists across visits.
@@ -206,61 +328,37 @@ namespace Lvgl_Ui
         lv_obj_set_style_pad_all(_registry.win.adsb.list_header, 4, (lv_style_selector_t)LV_PART_MAIN);
         lv_obj_remove_flag(_registry.win.adsb.list_header, LV_OBJ_FLAG_SCROLLABLE);
 
-        // Sortable column headers — each is a clickable label
-        // Sort indicator: ▲ ascending, ▼ descending appended to active column
-        struct { const char *name; int x; int sort_col; } cols[] = {
-            {"ICAO",  0,   1},  // ADSB_SORT_ICAO
-            {"CALL",  78,  2},  // ADSB_SORT_CALL
-            {"ALT",   185, 3},  // ADSB_SORT_ALT
-            {"SPD",   260, 4},  // ADSB_SORT_SPD
-            {"HDG",   320, 5},  // ADSB_SORT_HDG
-            {"DIST",  385, 0},  // ADSB_SORT_DIST
-        };
+        // Sortable column headers — tapping re-sorts in place from the cached
+        // ui_adsb_snap_t with zero screen rebuild and zero backend round-trip.
         for (int c = 0; c < 6; c++) {
             lv_obj_t *col_btn = lv_label_create(_registry.win.adsb.list_header);
-            char hdr_txt[16];
-            if (_registry.win.adsb.sort_col == cols[c].sort_col) {
-                snprintf(hdr_txt, sizeof(hdr_txt), "%s%s", cols[c].name,
-                         _registry.win.adsb.sort_asc ? LV_SYMBOL_UP : LV_SYMBOL_DOWN);
-            } else {
-                snprintf(hdr_txt, sizeof(hdr_txt), "%s", cols[c].name);
-            }
-            lv_label_set_text(col_btn, hdr_txt);
+            _registry.win.adsb.col_labels[c] = col_btn;
             lv_obj_set_style_text_font(col_btn, &lv_font_montserrat_22, (lv_style_selector_t)LV_PART_MAIN);
-            lv_obj_set_style_text_color(col_btn,
-                (_registry.win.adsb.sort_col == cols[c].sort_col)
-                    ? lv_color_hex(0xFFFFFF)
-                    : lv_color_hex(0x88AACC),
-                (lv_style_selector_t)LV_PART_MAIN);
-            lv_obj_align(col_btn, LV_ALIGN_LEFT_MID, cols[c].x, 0);
+            lv_obj_align(col_btn, LV_ALIGN_LEFT_MID, kAdsbCols[c].x, 0);
             lv_obj_add_flag(col_btn, LV_OBJ_FLAG_CLICKABLE);
 
-            // Store sort_col in user_data for the click handler
-            lv_obj_set_user_data(col_btn, (void *)(intptr_t)cols[c].sort_col);
+            lv_obj_set_user_data(col_btn, (void *)(intptr_t)kAdsbCols[c].sort_col);
             lv_obj_add_event_cb(col_btn, [](lv_event_t *e) {
                 if (lv_event_get_code(e) != LV_EVENT_CLICKED) return;
                 System *self = static_cast<System *>(lv_event_get_user_data(e));
-                lv_obj_t *target = lv_event_get_target(e);
+                lv_obj_t *target = static_cast<lv_obj_t *>(lv_event_get_target(e));
                 int col_id = (int)(intptr_t)lv_obj_get_user_data(target);
 
                 if (self->_registry.win.adsb.sort_col == col_id) {
-                    // Same column — toggle direction
                     self->_registry.win.adsb.sort_asc = !self->_registry.win.adsb.sort_asc;
                 } else {
-                    // New column — default ascending (except DIST defaults descending... no, ascending = nearest first)
                     self->_registry.win.adsb.sort_col = col_id;
                     self->_registry.win.adsb.sort_asc = true;
                 }
-                adsb_set_sort(self->_registry.win.adsb.sort_col,
-                              self->_registry.win.adsb.sort_asc);
-                // Rebuild to update header visuals; the old screen is deleted
-                // once this event is over (up to coh8 each sort leaked a screen)
-                lv_obj_t *old_root = self->_registry.win.adsb.root;
-                self->init_win_adsb();
-                lv_screen_load(self->_registry.win.adsb.root);
-                if (old_root && old_root != self->_registry.win.adsb.root) lv_obj_delete_async(old_root);
+                self->win_adsb_update_headers();
+                self->_registry.win.adsb.sort_dirty = true;
+                if (self->_registry.win.adsb.list_panel) {
+                    lv_obj_scroll_to_y(self->_registry.win.adsb.list_panel, 0, LV_ANIM_OFF);
+                }
+                self->win_adsb_refresh(false);
             }, LV_EVENT_ALL, this);
         }
+        win_adsb_update_headers();
 
         // Aircraft list — below header, fills remaining space
         int32_t list_top = hdr_y + 34;
@@ -305,18 +403,23 @@ namespace Lvgl_Ui
 
         lv_obj_update_layout(_registry.win.adsb.root);
 
+        _registry.win.adsb.sort_dirty = true;
+        _registry.win.adsb.last_utc_sec = -1;
+
+        if (!_registry.win.adsb.update_timer) {
+            _registry.win.adsb.update_timer = lv_timer_create([](lv_timer_t *t) {
+                static_cast<System *>(lv_timer_get_user_data(t))->win_adsb_refresh(false);
+            }, 250, this);
+        }
+
         if (_win_adsb_status_callback)
             _win_adsb_status_callback(true);
 
         _current_win = Current_Win::ADSB;
-    }
 
-    void System::win_adsb_update(const char *stats_text, const char *list_text)
-    {
-        if (_registry.win.adsb.stats_label)
-            lv_label_set_text(_registry.win.adsb.stats_label, stats_text);
-        if (_registry.win.adsb.list_label)
-            lv_label_set_text(_registry.win.adsb.list_label, list_text);
+        // Populate immediately from any cached snapshot (avoids a blank flash on
+        // 90-degree rotation or quick reopen).
+        win_adsb_refresh(true);
     }
 
 } // namespace Lvgl_Ui

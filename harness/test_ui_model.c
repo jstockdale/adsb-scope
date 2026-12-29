@@ -207,6 +207,26 @@ static void model_snapshots(void)
     ui_model_status_publish(&si);
     CHECK(ui_model_status_read(&s, &st) && memcmp(&s, &si, sizeof(s)) == 0, "status round trip");
     CHECK(!ui_model_status_read(&s, &st), "status: nothing new");
+
+    // ADS-B triple-buffered snapshot
+    bool fresh = true;
+    CHECK(ui_model_adsb_read(&fresh) == NULL && !fresh, "adsb: nothing yet");
+    ui_adsb_snap_t *w = ui_model_adsb_write_slot();
+    CHECK(w != NULL, "adsb: write slot non-NULL");
+    memset(w, 0, sizeof(*w));
+    w->initialized = true;
+    w->rtlsdr_connected = true;
+    w->active_aircraft = 1;
+    w->count = 1;
+    w->aircraft[0].icao = 0xA12345u;
+    strcpy(w->aircraft[0].callsign, "UAL123");
+    w->aircraft[0].altitude = 35000;
+    ui_model_adsb_publish();
+
+    const ui_adsb_snap_t *r = ui_model_adsb_read(&fresh);
+    CHECK(r != NULL && fresh && r->count == 1 && r->aircraft[0].icao == 0xA12345u, "adsb: first publish read");
+    const ui_adsb_snap_t *r2 = ui_model_adsb_read(&fresh);
+    CHECK(r2 == r && !fresh, "adsb: second read keeps slot, not fresh");
 }
 
 int main(void)

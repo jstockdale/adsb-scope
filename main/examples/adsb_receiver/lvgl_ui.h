@@ -308,9 +308,14 @@ namespace Lvgl_Ui
                     lv_obj_t *list_header;
                     int32_t divider_y = 0;  // current Y position of divider
 
-                    // Sort state
-                    int sort_col;        // adsb_sort_col_t value (0=DIST default)
+                    // Sort state & model consumer state (plan S4b)
+                    int sort_col;        // ui_adsb_sort_col_t value (0=DIST default)
                     bool sort_asc = true; // true = ascending (nearest first for DIST)
+                    lv_obj_t *col_labels[6] = {};
+                    lv_timer_t *update_timer = nullptr;
+                    char *list_buf = nullptr;  // PSRAM scratch (UI_ADSB_LIST_BUF_SIZE), freed on delete
+                    bool sort_dirty = true;
+                    int last_utc_sec = -1;
                 } adsb;
 
                 struct
@@ -843,7 +848,8 @@ namespace Lvgl_Ui
         void init_win_camera(void);
 
         void init_win_adsb(void);
-        void win_adsb_update(const char *stats_text, const char *list_text);
+        void win_adsb_refresh(bool force = false);
+        void win_adsb_update_headers(void);
         void init_win_meshy(void);
         void win_meshy_update(const char *stats_text, const char *msg_text);
         void meshy_update_dm_ui(void);

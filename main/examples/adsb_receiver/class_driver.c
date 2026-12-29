@@ -20,6 +20,7 @@
 #include <math.h>
 #include <stdarg.h>
 #include <stdatomic.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
@@ -55,7 +56,7 @@ extern void sd_io_give(void);
 // and the list buffer a row for each (the formatter stops 80 bytes short
 // of the end of its buffer).
 _Static_assert(MQTT_BATCH_SLOTS >= ADSB_MAX_AIRCRAFT, "MQTT batch smaller than the aircraft table");
-_Static_assert(ADSB_LIST_BUF_SIZE - 80 > (ADSB_MAX_AIRCRAFT - 1) * ADSB_LIST_ROW_LEN, "aircraft list buffer too small");
+_Static_assert(UI_ADSB_MAX_AIRCRAFT == ADSB_MAX_AIRCRAFT, "UI ADS-B snapshot capacity must match aircraft table");
 #define AIRCRAFT_MAX_AGE_US   60000000LL   // 60 seconds: counted as active, listed
 #define AIRCRAFT_FORGET_US   180000000LL   // 3 minutes: removed (the scope shows aircraft this long)
 
@@ -1776,141 +1777,87 @@ static void gain_level_tick(mode_s_t *st)
     if (idx != old_idx) gain_level_set(idx, now);
 }
 
-// --- Sort state for on-device aircraft list ---
-static adsb_sort_col_t s_sort_col = ADSB_SORT_DIST;
-static bool s_sort_asc = true;
-
-void adsb_set_sort(int col, bool ascending) {
-    s_sort_col = (adsb_sort_col_t)col;
-    s_sort_asc = ascending;
-}
-
-// One row of the list as copied out of the aircraft table.
+// --- Typed UI snapshot for the ADS-B list screen (plan S4b) ---
+// Temporary lat/lon copy held in PSRAM for the single producer task
+// (device_adsb_app_task) so aircraft_mutex is released before adsb_gc() runs.
 typedef struct {
-    uint32_t icao;
-    char callsign[9];
-    uint8_t has_position, has_heading;
-    int altitude, speed, heading;
-    double lat, lon;
-    float dist_km;
-} list_row_t;
+    double lat;
+    double lon;
+} adsb_snap_pos_t;
 
-// The copy is in PSRAM and belongs to the one caller (the ADS-B app task).
-static EXT_RAM_BSS_ATTR list_row_t s_list_rows[AIRCRAFT_TABLE_SIZE];
+static EXT_RAM_BSS_ATTR adsb_snap_pos_t s_snap_pos[AIRCRAFT_TABLE_SIZE];
 
-static int list_row_cmp(const list_row_t *a, const list_row_t *b, adsb_sort_col_t col)
-{
-    switch (col) {
-        case ADSB_SORT_ICAO: return (int)(a->icao > b->icao) - (int)(a->icao < b->icao);
-        case ADSB_SORT_CALL: return strcmp(a->callsign, b->callsign);
-        case ADSB_SORT_ALT:  return (a->altitude > b->altitude) - (a->altitude < b->altitude);
-        case ADSB_SORT_SPD:  return (a->speed > b->speed) - (a->speed < b->speed);
-        case ADSB_SORT_HDG:  return (a->heading > b->heading) - (a->heading < b->heading);
-        case ADSB_SORT_DIST:
-        default:             return (a->dist_km > b->dist_km) - (a->dist_km < b->dist_km);
-    }
-}
+// Populate snap with receiver stats and all active aircraft.
+// Takes aircraft_mutex once (copy only, no trig under the lock), then computes
+// single-precision distances and finds the nearest aircraft after releasing it.
+// Sorting and text formatting happen on the LVGL task (ui_adsb_fmt.c).
+int adsb_fill_ui_snapshot(ui_adsb_snap_t *snap) {
+    if (!snap) return 0;
 
-// The aircraft list as text, one row per aircraft, sorted.
-//
-// The aircraft table is only copied under its lock; distances, the sort and
-// the text are done after it is released, in single precision and without
-// printf's "%f". Up to coh3 all of it ran inside the lock, with a
-// double-precision haversine per aircraft: 4.2 million instructions for 100
-// aircraft, during which the decoder could not deliver a message
-// (docs/UPLINK.md section 9.7).
-//
-// One caller at a time: the copy is a static buffer.
-int adsb_format_aircraft_list(char *buf, int bufsize) {
-    int pos = 0;
-    int64_t now = esp_timer_get_time();
+    // Zero scalar header fields only (not the 8 KB aircraft array).
+    memset(snap, 0, offsetof(ui_adsb_snap_t, aircraft));
+
+    snap->total_messages = s_total_messages;
+    snap->msg_rate = s_msg_rate;
+    snap->rtlsdr_connected = s_rtlsdr_connected;
+    snap->rtlsdr_error = s_rtlsdr_error;
+    snap->df18_total = s_df18_total;
+    snap->df18_last_min = s_df18_last_min;
+
     receiver_pos_t rx = adsb_get_receiver_pos();
+    snap->rx_fix_valid = rx.fix_valid != 0;
+    snap->rx_lat = rx.lat;
+    snap->rx_lon = rx.lon;
+    snap->rx_sats = rx.sats;
 
     if (!aircraft_mutex) {
-        pos += snprintf(buf + pos, bufsize - pos, "Not initialized");
-        return pos;
+        snap->initialized = false;
+        return 0;
     }
+    snap->initialized = true;
 
+    int64_t now = esp_timer_get_time();
     int count = 0;
+
     xSemaphoreTake(aircraft_mutex, portMAX_DELAY);
-    for (int i = 0; i < AIRCRAFT_TABLE_SIZE; i++) {
+    for (int i = 0; i < AIRCRAFT_TABLE_SIZE && count < UI_ADSB_MAX_AIRCRAFT; i++) {
         const aircraft_t *a = &aircraft_table[i];
         if (!a->active) continue;
         if ((now - a->last_seen) > AIRCRAFT_MAX_AGE_US) continue;
-        list_row_t *r = &s_list_rows[count++];
+        ui_aircraft_t *r = &snap->aircraft[count];
         r->icao = a->icao;
         memcpy(r->callsign, a->callsign, sizeof(r->callsign));
-        r->has_position = a->has_position ? 1 : 0;
-        r->has_heading = a->has_heading ? 1 : 0;
+        r->callsign[8] = '\0';
         r->altitude = a->altitude;
         r->speed = a->speed;
-        r->heading = a->heading;
-        r->lat = a->lat;
-        r->lon = a->lon;
+        r->heading = (int16_t)a->heading;
+        r->has_position = a->has_position ? 1 : 0;
+        r->has_heading = a->has_heading ? 1 : 0;
+        r->dist_km = 1e9f;
+        s_snap_pos[count].lat = a->lat;
+        s_snap_pos[count].lon = a->lon;
+        count++;
     }
     xSemaphoreGive(aircraft_mutex);
 
-    // Distances
+    snap->count = (uint16_t)count;
+    snap->active_aircraft = (uint16_t)count;
+
+    float best_km = 1e9f;
     for (int i = 0; i < count; i++) {
-        list_row_t *r = &s_list_rows[i];
-        r->callsign[8] = '\0';
-        r->dist_km = 1e9f;   // no position: sorts last by distance
-        if (rx.fix_valid && r->has_position) {
+        ui_aircraft_t *ac = &snap->aircraft[i];
+        if (rx.fix_valid && ac->has_position) {
             float brg;
-            adsb_gc(rx.lat, rx.lon, r->lat, r->lon, &r->dist_km, &brg);
+            adsb_gc(rx.lat, rx.lon, s_snap_pos[i].lat, s_snap_pos[i].lon,
+                    &ac->dist_km, &brg);
+            if (ac->dist_km < best_km) {
+                best_km = ac->dist_km;
+                snap->nearest_icao = ac->icao;
+                snap->nearest_dist_nm = ac->dist_km * 0.539957f;
+                snap->nearest_alt = ac->altitude;
+                memcpy(snap->nearest_callsign, ac->callsign, sizeof(snap->nearest_callsign));
+            }
         }
-    }
-
-    // Insertion sort of an index by the selected column (stable, as before)
-    const adsb_sort_col_t col = s_sort_col;
-    const bool asc = s_sort_asc;
-    uint16_t order[AIRCRAFT_TABLE_SIZE];
-    for (int i = 0; i < count; i++) {
-        int j = i - 1;
-        while (j >= 0) {
-            int cmp = list_row_cmp(&s_list_rows[order[j]], &s_list_rows[i], col);
-            if (!asc) cmp = -cmp;
-            if (cmp <= 0) break;
-            order[j + 1] = order[j];
-            j--;
-        }
-        order[j + 1] = (uint16_t)i;
-    }
-
-    if (count == 0) {
-        pos += snprintf(buf + pos, bufsize - pos, "No aircraft");
-    }
-
-    for (int e = 0; e < count && pos < bufsize - 80; e++) {
-        const list_row_t *ac = &s_list_rows[order[e]];
-        char call[9] = "--------";
-        if (ac->callsign[0]) {
-            snprintf(call, sizeof(call), "%-8s", ac->callsign);
-        }
-
-        char dist_str[12] = "   --";
-        if (rx.fix_valid && ac->has_position && ac->dist_km < 1e8f) {
-            adsb_put_fixed_f(dist_str, sizeof(dist_str), ac->dist_km * 0.539957f, 1, 5, ' ');
-        }
-
-        char alt_str[12] = "  ----";
-        if (ac->altitude != 0) {
-            snprintf(alt_str, sizeof(alt_str), "%6d", ac->altitude);
-        }
-
-        char spd_str[12] = " ---";
-        if (ac->speed > 0) {
-            snprintf(spd_str, sizeof(spd_str), "%4d", ac->speed);
-        }
-
-        char hdg_str[12] = "---";
-        if (ac->has_heading) {     // (up to coh8: heading > 0, so due north showed as unknown)
-            snprintf(hdg_str, sizeof(hdg_str), "%3d", (int)ac->heading);
-        }
-
-        pos += snprintf(buf + pos, bufsize - pos,
-            "%06lX %-8s%s %s %s %s\n",
-            (unsigned long)ac->icao, call, alt_str, spd_str, hdg_str, dist_str);
     }
 
     return count;
