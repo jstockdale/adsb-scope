@@ -321,6 +321,7 @@ static void start_job(const sdr_cmd_t *c)
 
     adsb_sdr_state_t st;
     adsb_sdr_get_state(&st);
+    if (st.rate_sps == 0) { printf("  The dongle is not there (unplugged?)\n"); return; }
     if (st.freq_rc != 0) printf("  Note: the last tune FAILED (PLL not locked?); recording anyway\n");
 
     const uint64_t target = c->kind == SDR_CMD_SOAK ? 0 : (uint64_t)st.rate_sps * 2ULL * c->seconds;
