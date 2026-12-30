@@ -3670,6 +3670,8 @@ static void sdr_apply_now(void)
             s_rate_now = ADSB_SAMPLE_RATE;
             gain_apply_now();                 // the decoder's own gain
             s_live_gap_pending = true;        // its samples restart here
+            s_window_restart = true;          // the 5 s window in progress spans the sdr time: drop it,
+                                              // or capture and decode load read as lost air time
             s_sdr_mode = false;
             ESP_LOGI(TAG, "sdr: dongle back on ADS-B (%s)",
                      s_sdr_freq_rc == 0 && s_sdr_rate_rc == 0 ? "1090 MHz" : "retune FAILED");
