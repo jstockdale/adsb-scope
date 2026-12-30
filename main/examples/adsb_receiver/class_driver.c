@@ -213,6 +213,11 @@ static SemaphoreHandle_t s_sdr_done = NULL, s_sdr_lock = NULL;
 static volatile int  s_sdr_freq_rc = 0, s_sdr_rate_rc = 0, s_sdr_gain_rc = 0;
 static volatile int  s_sdr_gain_tenths = 0;
 static volatile uint32_t s_rate_now = ADSB_SAMPLE_RATE;
+// What the dongle is set to, as the reader task last set it, for other
+// tasks to read without touching rtldev (which goes away on unplug).
+static volatile uint32_t s_sdr_cur_freq = 0, s_sdr_cur_rate = 0;
+static const char *volatile s_sdr_cur_tuner = "none";
+static volatile bool s_sdr_cur_force_bt = false;
 
 // ---- Decoder options (adsb_decoder_opts_t in class_driver.h) ----
 // s_dec_req is what was asked for, packed into one word so that a change
@@ -3672,6 +3677,8 @@ static void sdr_apply_now(void)
     } else if (op == ADSB_SDR_SINK) {
         s_sdr_sink = s_sdr_sink_req;
     }
+    s_sdr_cur_freq = rtlsdr_get_center_freq(rtldev);
+    s_sdr_cur_rate = rtlsdr_get_sample_rate(rtldev);
     s_sdr_op = 0;
     xSemaphoreGive(s_sdr_done);
 }
@@ -3687,13 +3694,19 @@ static bool sdr_receiver_ready(char *err, size_t err_len)
     return why == NULL;
 }
 
-static bool sdr_send(int op, uint32_t timeout_ms, char *err, size_t err_len)
+// One request at a time: its fields are written under the lock, so a
+// request from another task (the recorder letting go of its ring while the
+// console changes the gain) cannot overwrite them.
+static bool sdr_send(int op, const adsb_sdr_req_t *req, sample_ring_t *sink,
+                     uint32_t timeout_ms, char *err, size_t err_len)
 {
     if (xSemaphoreTake(s_sdr_lock, pdMS_TO_TICKS(timeout_ms)) != pdTRUE) {
         if (err && err_len) snprintf(err, err_len, "another sdr request is in progress");
         return false;
     }
     xSemaphoreTake(s_sdr_done, 0);   // an answer left from a request that timed out
+    if (op == ADSB_SDR_TUNE && req) s_sdr_req = *req;
+    if (op == ADSB_SDR_SINK) s_sdr_sink_req = sink;
     s_sdr_op = op;
     bool ok = xSemaphoreTake(s_sdr_done, pdMS_TO_TICKS(timeout_ms)) == pdTRUE;
     xSemaphoreGive(s_sdr_lock);
@@ -3705,11 +3718,8 @@ bool adsb_sdr_request(adsb_sdr_op_t op, const adsb_sdr_req_t *req,
                       uint32_t timeout_ms, char *err, size_t err_len)
 {
     if (!sdr_receiver_ready(err, err_len)) return false;
-    if (op == ADSB_SDR_TUNE) {
-        if (!req) return false;
-        s_sdr_req = *req;
-    }
-    return sdr_send((int)op, timeout_ms, err, err_len);
+    if (op == ADSB_SDR_TUNE && !req) return false;
+    return sdr_send((int)op, req, NULL, timeout_ms, err, err_len);
 }
 
 bool adsb_sdr_set_sink(sample_ring_t *ring, uint32_t timeout_ms)
@@ -3719,8 +3729,7 @@ bool adsb_sdr_set_sink(sample_ring_t *ring, uint32_t timeout_ms)
         return true;
     }
     if (!sdr_receiver_ready(NULL, 0)) return false;
-    s_sdr_sink_req = ring;
-    return sdr_send(ADSB_SDR_SINK, timeout_ms, NULL, 0);
+    return sdr_send(ADSB_SDR_SINK, NULL, ring, timeout_ms, NULL, 0);
 }
 
 bool adsb_sdr_mode(void)
@@ -3735,16 +3744,10 @@ void adsb_sdr_get_state(adsb_sdr_state_t *out)
     out->freq_rc = s_sdr_freq_rc;
     out->rate_rc = s_sdr_rate_rc;
     out->gain_rc = s_sdr_gain_rc;
-    out->tuner = sdr_tuner_name();
-    out->bias_tee = g_settings.adsb_bias_tee;
-    if (rtldev) {
-        out->freq_hz = rtlsdr_get_center_freq(rtldev);
-        out->rate_sps = rtlsdr_get_sample_rate(rtldev);
-        char model[64];
-        int force_bt = 0;
-        rtlsdr_get_dongle_info(rtldev, model, sizeof(model), NULL, &force_bt);
-        if (force_bt) out->bias_tee = true;
-    }
+    out->tuner = s_sdr_cur_tuner;
+    out->bias_tee = g_settings.adsb_bias_tee || s_sdr_cur_force_bt;
+    out->freq_hz = s_sdr_cur_freq;
+    out->rate_sps = s_sdr_cur_rate;
     out->gain_tenths = s_sdr_mode ? s_sdr_gain_tenths : s_gains[s_gain_idx];
 }
 
@@ -3775,6 +3778,7 @@ static void adsb_reader_task(void *arg)
         int force_bt = 0;
         rtlsdr_get_dongle_info(rtldev, model_str, sizeof(model_str), NULL, &force_bt);
         ESP_LOGI(TAG, "RTL-SDR: %s%s", model_str, force_bt ? ", bias-T forced ON" : "");
+        s_sdr_cur_force_bt = force_bt != 0;
     }
 
     // A new reader starts on ADS-B; a recording left from a dongle that
@@ -3796,6 +3800,9 @@ static void adsb_reader_task(void *arg)
     else       fprintf(stderr, "Tuned to %u Hz.\n", 1090000000);
 
     r = rtlsdr_set_sample_rate(rtldev, ADSB_SAMPLE_RATE);
+    s_sdr_cur_freq = rtlsdr_get_center_freq(rtldev);
+    s_sdr_cur_rate = rtlsdr_get_sample_rate(rtldev);
+    s_sdr_cur_tuner = sdr_tuner_name();
     if (r < 0) fprintf(stderr, "WARNING: Failed to set sample rate.\n");
     else       fprintf(stderr, "Sampling at %u S/s.\n", (unsigned)ADSB_SAMPLE_RATE);
 
@@ -4005,6 +4012,9 @@ static void adsb_reader_task(void *arg)
 
 done:
     s_rtlsdr_connected = false;
+    s_sdr_cur_freq = s_sdr_cur_rate = 0;
+    s_sdr_cur_tuner = "none";
+    s_sdr_cur_force_bt = false;
     s_rtlsdr_error = false;  // device gone, no longer an error — just disconnected
     // Close RTL-SDR device (releases USB interface claims)
     if (rtldev != NULL) {
