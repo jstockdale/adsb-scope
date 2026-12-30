@@ -110,6 +110,14 @@ void hackrf_iq_to_u8(uint8_t *buf, size_t len)
 
 void hackrf_iq_copy_u8(uint8_t *dst, const uint8_t *src, size_t len)
 {
-    memcpy(dst, src, len);
-    hackrf_iq_to_u8(dst, len);
+    // One pass: each source word is read once and written once, flipped
+    // (a memcpy then an in-place flip would read and write PSRAM twice).
+    size_t i = 0;
+    for (; i + 8 <= len; i += 8) {
+        uint64_t w;
+        memcpy(&w, src + i, 8);
+        w ^= 0x8080808080808080ULL;
+        memcpy(dst + i, &w, 8);
+    }
+    for (; i < len; i++) dst[i] = src[i] ^ 0x80;
 }
