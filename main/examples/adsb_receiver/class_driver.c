@@ -13,6 +13,7 @@
 #include "mqtt_batch.h"    // MQTT_BATCH_SLOTS, checked against ADSB_MAX_AIRCRAFT
 #include "rtlsdr_i2c.h"
 #include "sample_ring.h"
+#include "sdr_dev.h"
 #include "usb_stream.h"
 #include "gain_ctl.h"
 #include "adsb_fmt.h"
@@ -194,6 +195,24 @@ static volatile bool s_live_gap_pending = false;   // tell the decoder live samp
 static volatile uint32_t s_replay_msgs = 0;
 static uint64_t s_replay_busy_us = 0;              // decoder task only
 static adsb_replay_status_t s_replay;              // written by the replay task
+
+// ---- Developer SDR mode (sdr_dev.h) ----
+// s_sdr_mode    the dongle is away from the decoder (`sdr tune`): the USB
+//               stream goes to s_sdr_sink, or nowhere
+// s_sdr_op      a request for the reader task (adsb_sdr_op_t, 0 = none),
+//               with s_sdr_req; it answers on s_sdr_done. Requests come one
+//               at a time (s_sdr_lock).
+// s_rate_now    the sample rate the dongle is set to: the decoder's, or
+//               the one `sdr tune` asked for
+static volatile bool s_sdr_mode = false;
+static volatile int  s_sdr_op = 0;
+static adsb_sdr_req_t s_sdr_req;
+static sample_ring_t *s_sdr_sink_req = NULL;
+static sample_ring_t *volatile s_sdr_sink = NULL;  // read in the USB callback (reader task)
+static SemaphoreHandle_t s_sdr_done = NULL, s_sdr_lock = NULL;
+static volatile int  s_sdr_freq_rc = 0, s_sdr_rate_rc = 0, s_sdr_gain_rc = 0;
+static volatile int  s_sdr_gain_tenths = 0;
+static volatile uint32_t s_rate_now = ADSB_SAMPLE_RATE;
 
 // ---- Decoder options (adsb_decoder_opts_t in class_driver.h) ----
 // s_dec_req is what was asked for, packed into one word so that a change
@@ -3314,6 +3333,7 @@ bool adsb_replay_start(const char *path, char *err, size_t err_len)
     const char *why = NULL;
     if (!path || !path[0])                        why = "no file given";
     else if (s_replay.running)                    why = "a replay is already running";
+    else if (s_sdr_mode)                          why = "the dongle is in `sdr` mode (sdr adsb gives it back)";
     else if (s_decode_task_hdl == NULL || !s_ring_mem || !s_rtlsdr_connected)
                                                   why = "the receiver is not running (attach the dongle first)";
     if (!why) {
@@ -3357,8 +3377,39 @@ void adsb_replay_get(adsb_replay_status_t *out)
 // One finished USB transfer. Runs inside rtlsdr_stream_poll(), in the
 // reader task. Everything here must be quick: while it runs, the
 // transfer it was called for is not queued.
+// Samples lost while the endpoint was dry (see usb_stream_data_cb), or -1
+// if the loss is not worth counting.
+static int64_t usb_starved_loss(int64_t t_us)
+{
+    if (s_usb_prev_cb_us == 0) return -1;
+    const uint32_t rate = s_rate_now;
+    const int64_t period_us = (int64_t)(ADSB_USB_XFER_BYTES / 2) * 1000000LL / rate;
+    int64_t idle_us = (t_us - s_usb_prev_cb_us) - (int64_t)s_usb_xfers * period_us;
+    uint32_t lost = idle_us > 0 ? (uint32_t)(idle_us * (int64_t)rate / 1000000LL) : 0;
+    // With a single transfer (memory was short) every completion finds
+    // the endpoint dry; count only those that cost samples.
+    if (s_usb_xfers > 1 || lost > 0) return lost;
+    return -1;
+}
+
 static void usb_stream_data_cb(const uint8_t *data, int len, int64_t t_us, bool starved, void *ctx)
 {
+    if (s_sdr_mode) {
+        // The dongle is away from the decoder (`sdr`): to the sink ring if
+        // there is one, else nowhere. Starvation is counted either way.
+        sample_ring_t *sink = s_sdr_sink;
+        if (starved) {
+            int64_t lost = usb_starved_loss(t_us);
+            if (lost >= 0) {
+                if (sink) sample_ring_note_loss(sink, (uint32_t)lost);
+                s_usb_starved++;
+            }
+        }
+        s_usb_prev_cb_us = t_us;
+        s_usb_bytes_total += (uint32_t)len;
+        if (sink) sample_ring_put(sink, data, (uint32_t)len, t_us);
+        return;
+    }
     if (s_replay_feed) {
         // A recording is being replayed: the replay task is the ring's
         // only writer. Keep reading the dongle, discard what it sends.
@@ -3378,16 +3429,10 @@ static void usb_stream_data_cb(const uint8_t *data, int len, int64_t t_us, bool 
         // period each; the rest of the elapsed time is the loss. This is
         // an estimate – it is off by however late that previous callback
         // was – and the capture figure in adsb status is the measurement.
-        if (s_usb_prev_cb_us != 0) {
-            const int64_t period_us = (int64_t)(ADSB_USB_XFER_BYTES / 2) * 1000000LL / ADSB_SAMPLE_RATE;
-            int64_t idle_us = (t_us - s_usb_prev_cb_us) - (int64_t)s_usb_xfers * period_us;
-            uint32_t lost = idle_us > 0 ? (uint32_t)(idle_us * (int64_t)ADSB_SAMPLE_RATE / 1000000LL) : 0;
-            // With a single transfer (memory was short) every completion
-            // finds the endpoint dry; count only those that cost samples.
-            if (s_usb_xfers > 1 || lost > 0) {
-                sample_ring_note_loss(&s_ring, lost);
-                s_usb_starved++;
-            }
+        int64_t lost = usb_starved_loss(t_us);
+        if (lost >= 0) {
+            sample_ring_note_loss(&s_ring, (uint32_t)lost);
+            s_usb_starved++;
         }
     }
     s_usb_prev_cb_us = t_us;
@@ -3564,6 +3609,151 @@ static void adsb_decode_task(void *arg)
 // moving into the ring until the device goes away.
 // ============================================================
 
+// ============================================================
+// Developer SDR mode (sdr_dev.h): requests applied by the reader task
+// ============================================================
+
+static const char *sdr_tuner_name(void)
+{
+    if (!rtldev) return "none";
+    switch (rtlsdr_get_tuner_type(rtldev)) {
+        case RTLSDR_TUNER_E4000:  return "E4000";
+        case RTLSDR_TUNER_FC0012: return "FC0012";
+        case RTLSDR_TUNER_FC0013: return "FC0013";
+        case RTLSDR_TUNER_FC2580: return "FC2580";
+        case RTLSDR_TUNER_R820T:  return "R820T";
+        case RTLSDR_TUNER_R828D:  return "R828D";
+        default:                  return "unknown";
+    }
+}
+
+// Reader task only, between USB polls: no sample callback is running.
+static void sdr_apply_now(void)
+{
+    const int op = s_sdr_op;
+    if (op == ADSB_SDR_TUNE) {
+        const adsb_sdr_req_t q = s_sdr_req;
+        if (!s_sdr_mode) {
+            // Taking the dongle: the decoder's gain is the starting point.
+            s_sdr_gain_tenths = s_gains[s_gain_idx];
+            s_sdr_freq_rc = s_sdr_rate_rc = s_sdr_gain_rc = 0;
+            s_sdr_sink = NULL;
+            s_sdr_mode = true;
+        }
+        if (q.freq_hz) {
+            s_sdr_freq_rc = rtlsdr_set_center_freq(rtldev, q.freq_hz);
+            ESP_LOGI(TAG, "sdr: tuned to %lu Hz: %s", (unsigned long)q.freq_hz,
+                     s_sdr_freq_rc == 0 ? "locked" : "FAILED (PLL not locked?)");
+        }
+        if (q.rate_sps) {
+            s_sdr_rate_rc = rtlsdr_set_sample_rate(rtldev, q.rate_sps);
+            if (s_sdr_rate_rc == 0) {
+                uint32_t actual = rtlsdr_get_sample_rate(rtldev);
+                s_rate_now = actual ? actual : q.rate_sps;
+            }
+        }
+        if (q.has_gain) {
+            int idx = gain_find_idx((uint16_t)(q.gain_tenths < 0 ? 0 : q.gain_tenths));
+            s_sdr_gain_rc = rtlsdr_set_tuner_gain(rtldev, s_gains[idx]);
+            if (s_sdr_gain_rc == 0) s_sdr_gain_tenths = s_gains[idx];
+        }
+    } else if (op == ADSB_SDR_ADSB) {
+        if (s_sdr_mode) {
+            s_sdr_sink = NULL;
+            s_sdr_freq_rc = rtlsdr_set_center_freq(rtldev, 1090000000);
+            s_sdr_rate_rc = rtlsdr_set_sample_rate(rtldev, ADSB_SAMPLE_RATE);
+            s_rate_now = ADSB_SAMPLE_RATE;
+            gain_apply_now();                 // the decoder's own gain
+            s_live_gap_pending = true;        // its samples restart here
+            s_sdr_mode = false;
+            ESP_LOGI(TAG, "sdr: dongle back on ADS-B (%s)",
+                     s_sdr_freq_rc == 0 && s_sdr_rate_rc == 0 ? "1090 MHz" : "retune FAILED");
+        }
+    } else if (op == ADSB_SDR_SINK) {
+        s_sdr_sink = s_sdr_sink_req;
+    }
+    s_sdr_op = 0;
+    xSemaphoreGive(s_sdr_done);
+}
+
+static bool sdr_receiver_ready(char *err, size_t err_len)
+{
+    const char *why = NULL;
+    if (s_adsb_reader_task_hdl == NULL || !rtldev || !s_rtlsdr_connected || !s_sdr_lock || !s_sdr_done)
+        why = "the receiver is not running (attach the dongle first)";
+    else if (s_replay.running)
+        why = "a replay is running (adsb replay stop)";
+    if (why && err && err_len) snprintf(err, err_len, "%s", why);
+    return why == NULL;
+}
+
+static bool sdr_send(int op, uint32_t timeout_ms, char *err, size_t err_len)
+{
+    if (xSemaphoreTake(s_sdr_lock, pdMS_TO_TICKS(timeout_ms)) != pdTRUE) {
+        if (err && err_len) snprintf(err, err_len, "another sdr request is in progress");
+        return false;
+    }
+    xSemaphoreTake(s_sdr_done, 0);   // an answer left from a request that timed out
+    s_sdr_op = op;
+    bool ok = xSemaphoreTake(s_sdr_done, pdMS_TO_TICKS(timeout_ms)) == pdTRUE;
+    xSemaphoreGive(s_sdr_lock);
+    if (!ok && err && err_len) snprintf(err, err_len, "the receiver did not answer");
+    return ok;
+}
+
+bool adsb_sdr_request(adsb_sdr_op_t op, const adsb_sdr_req_t *req,
+                      uint32_t timeout_ms, char *err, size_t err_len)
+{
+    if (!sdr_receiver_ready(err, err_len)) return false;
+    if (op == ADSB_SDR_TUNE) {
+        if (!req) return false;
+        s_sdr_req = *req;
+    }
+    return sdr_send((int)op, timeout_ms, err, err_len);
+}
+
+bool adsb_sdr_set_sink(sample_ring_t *ring, uint32_t timeout_ms)
+{
+    if (ring == NULL && (s_adsb_reader_task_hdl == NULL || !s_sdr_lock)) {
+        s_sdr_sink = NULL;      // no reader: no callback can be using it
+        return true;
+    }
+    if (!sdr_receiver_ready(NULL, 0)) return false;
+    s_sdr_sink_req = ring;
+    return sdr_send(ADSB_SDR_SINK, timeout_ms, NULL, 0);
+}
+
+bool adsb_sdr_mode(void)
+{
+    return s_sdr_mode;
+}
+
+void adsb_sdr_get_state(adsb_sdr_state_t *out)
+{
+    memset(out, 0, sizeof(*out));
+    out->sdr_mode = s_sdr_mode;
+    out->freq_rc = s_sdr_freq_rc;
+    out->rate_rc = s_sdr_rate_rc;
+    out->gain_rc = s_sdr_gain_rc;
+    out->tuner = sdr_tuner_name();
+    out->bias_tee = g_settings.adsb_bias_tee;
+    if (rtldev) {
+        out->freq_hz = rtlsdr_get_center_freq(rtldev);
+        out->rate_sps = rtlsdr_get_sample_rate(rtldev);
+        char model[64];
+        int force_bt = 0;
+        rtlsdr_get_dongle_info(rtldev, model, sizeof(model), NULL, &force_bt);
+        if (force_bt) out->bias_tee = true;
+    }
+    out->gain_tenths = s_sdr_mode ? s_sdr_gain_tenths : s_gains[s_gain_idx];
+}
+
+void adsb_sdr_usb_counters(uint32_t *starved, uint32_t *capture_permille)
+{
+    if (starved) *starved = s_usb_starved;
+    if (capture_permille) *capture_permille = s_usb_capture_permille;
+}
+
 static void adsb_reader_task(void *arg)
 {
     class_driver_t *driver_obj = (class_driver_t *)arg;
@@ -3586,6 +3776,15 @@ static void adsb_reader_task(void *arg)
         rtlsdr_get_dongle_info(rtldev, model_str, sizeof(model_str), NULL, &force_bt);
         ESP_LOGI(TAG, "RTL-SDR: %s%s", model_str, force_bt ? ", bias-T forced ON" : "");
     }
+
+    // A new reader starts on ADS-B; a recording left from a dongle that
+    // went away has lost its sink (its task notices the silence).
+    s_sdr_mode = false;
+    s_sdr_sink = NULL;
+    s_sdr_op = 0;
+    s_rate_now = ADSB_SAMPLE_RATE;
+    if (s_sdr_done == NULL) s_sdr_done = xSemaphoreCreateBinary();
+    if (s_sdr_lock == NULL) s_sdr_lock = xSemaphoreCreateMutex();
 
     // Gain steps from this tuner, before any gain is set or read below.
     // A different kind of tuner from the last one starts the 2.4 Msps
@@ -3743,7 +3942,10 @@ static void adsb_reader_task(void *arg)
         while (!s_adsb_reader_stop) {
             // Tuner and bias-T writes requested by other tasks: only this
             // task may talk to the device.
-            if (s_gain_pending) {
+            if (s_sdr_op) {
+                sdr_apply_now();
+            }
+            if (s_gain_pending && !s_sdr_mode) {   // the decoder's gain waits while the dongle is away
                 s_gain_pending = false;
                 gain_apply_now();
             }
@@ -3769,7 +3971,7 @@ static void adsb_reader_task(void *arg)
             int64_t now_us = esp_timer_get_time();
             if (now_us - usb_win_start >= 5000000LL) {
                 uint64_t got = s_usb_bytes_total - usb_win_bytes0;
-                uint64_t produced = (uint64_t)(now_us - usb_win_start) * (uint64_t)ADSB_SAMPLE_RATE * 2ULL / 1000000ULL;
+                uint64_t produced = (uint64_t)(now_us - usb_win_start) * (uint64_t)s_rate_now * 2ULL / 1000000ULL;
                 s_usb_capture_permille = produced ? (uint32_t)(got * 1000ULL / produced) : 0;
                 if (got == 0) {
                     if ((silent_windows++ % 12) == 0)
