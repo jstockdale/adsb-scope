@@ -3726,8 +3726,11 @@ bool adsb_sdr_request(adsb_sdr_op_t op, const adsb_sdr_req_t *req,
 
 bool adsb_sdr_set_sink(sample_ring_t *ring, uint32_t timeout_ms)
 {
-    if (ring == NULL && (s_adsb_reader_task_hdl == NULL || !s_sdr_lock)) {
-        s_sdr_sink = NULL;      // no reader: no callback can be using it
+    // Letting go needs no answer when no sample callback can run: no reader
+    // task, or one that is not streaming (it clears s_rtlsdr_connected only
+    // after rtlsdr_stream_stop(), and sets it before starting the stream).
+    if (ring == NULL && (s_adsb_reader_task_hdl == NULL || !s_sdr_lock || !s_rtlsdr_connected)) {
+        s_sdr_sink = NULL;
         return true;
     }
     if (!sdr_receiver_ready(NULL, 0)) return false;
@@ -4014,6 +4017,10 @@ static void adsb_reader_task(void *arg)
 
 done:
     s_rtlsdr_connected = false;
+    // No dongle, no sdr mode: the next one starts on ADS-B (a job still
+    // running notices the silence and lets go of its ring directly).
+    s_sdr_mode = false;
+    s_sdr_freq_rc = s_sdr_rate_rc = s_sdr_gain_rc = 0;
     s_sdr_cur_freq = s_sdr_cur_rate = 0;
     s_sdr_cur_tuner = "none";
     s_sdr_cur_force_bt = false;
