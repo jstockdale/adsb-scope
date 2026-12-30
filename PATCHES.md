@@ -1,8 +1,9 @@
 # PATCHES.md – local patches and how they work
 
-Three patches.  One is applied to **your ESP-IDF checkout** (required
-before building); two are **already applied** to vendored components in
-this tree, cpp_bus_driver and esp_hosted (recorded for provenance).
+Four patches.  Two are applied to **your ESP-IDF checkout** (required
+before building: sections 1 and 4); two are **already applied** to vendored
+components in this tree, cpp_bus_driver and esp_hosted (recorded for
+provenance).
 
 ---
 
@@ -237,4 +238,40 @@ it.
   receive packet is also allocated after the size check, which returned
   with it allocated.  Under a 3-minute flood with UDP blast: no reboot,
   1 stream and 1 packet dropped, `sdtest` 12 MB read back the same.
+
+---
+
+## 4. `patches/esp-idf-v5.4.1-usb-hub-port-reset.patch`  (APPLY TO ESP-IDF)
+
+```
+cd $IDF_PATH        # must be ESP-IDF v5.4.1
+git apply /path/to/adsb-scope/patches/esp-idf-v5.4.1-usb-hub-port-reset.patch
+```
+
+One file, `components/usb/ext_port.c`, 11 lines added. CI applies it before
+every firmware build, after section 1's.
+
+### The problem it addresses
+
+With USB hub support on (`CONFIG_USB_HOST_HUBS_SUPPORTED`), a device behind
+a hub that keeps failing its first transfer ("Dev 0 EP 0 Error",
+`CHECK_SHORT_DEV_DESC FAILED`) makes the enumerator ask for a port reset
+over and over. IDF's port state machine reaches the RESETTING state with
+`dev_reset_attempts` still 1 from the previous try: the "Device gone during
+port reset" path moves the port to DISCONNECTED without clearing it, and a
+reset asked for from DISCONNECTED (`ext_port_process()`, PORT_ACTION_RESET)
+does not clear it either. `handle_port_state()` then asserts it is 0
+(`ext_port.c:725`, "First reset, attempts always should be 0") and the chip
+reboots. On unit 3 with a HackRF that could not come up behind a hub:
+a reboot every 15–20 minutes.
+
+The assert and the counter logic are unchanged in v5.4.2, v5.4.3,
+release/v5.4 and release/v5.5 (checked 2026-12-30), so upgrading IDF does
+not fix it.
+
+### The change
+
+When a reset requested from DISCONNECTED moves the port to RESETTING, the
+counter is set to 0: it is a first reset again. A device that never comes
+up is still retried (as before), without the reboot.
 

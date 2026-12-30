@@ -1,0 +1,22 @@
+diff --git a/components/usb/ext_port.c b/components/usb/ext_port.c
+index efce9ed7..683f4c4f 100644
+--- a/components/usb/ext_port.c
++++ b/components/usb/ext_port.c
+@@ -1385,6 +1385,17 @@ esp_err_t ext_port_process(void)
+                 */
+                 assert(ext_port->state ==  USB_PORT_STATE_DISCONNECTED ||
+                        ext_port->state == USB_PORT_STATE_ENABLED);
++                if (ext_port->state == USB_PORT_STATE_DISCONNECTED) {
++                    // adsb-scope: a reset asked for from DISCONNECTED (the
++                    // enumerator retrying a device whose first transfer
++                    // failed) is a first reset again. The counter can still
++                    // hold the attempt from before the port went to
++                    // DISCONNECTED ("Device gone during port reset" does
++                    // not clear it), and handle_port_state() asserts it is
++                    // 0 in RESETTING: ext_port.c:725 rebooted the chip
++                    // every 15-20 min with a flapping device behind a hub.
++                    ext_port->dev_reset_attempts = 0;
++                }
+                 ext_port->state = USB_PORT_STATE_RESETTING;
+             }
+             port_set_feature(ext_port, USB_FEATURE_PORT_RESET);

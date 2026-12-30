@@ -596,13 +596,17 @@ Run it next to an unpacked release kit. It checks for esptool first, reads the d
 - **ESP-IDF v5.4.1 exactly** (hard rule for every board – do not assume newer-IDF APIs anywhere in this tree)
 - Visual Studio Code + ESP-IDF extension (recommended)
 
-### Apply the ESP-IDF coexistence patch
+### Apply the ESP-IDF patches
 
-Once, to your IDF checkout – the SD/WiFi coexistence fence needs it (`PATCHES.md`):
+Once, to your IDF checkout – the SD/WiFi coexistence fence needs the first
+(`PATCHES.md`); the second fixes an assert in IDF's USB hub driver
+(`ext_port.c:725`) that reboots the unit when a device behind a hub keeps
+failing to enumerate:
 
 ```
 cd $IDF_PATH
 git apply /path/to/adsb-scope/patches/esp-idf-v5.4.1-sd-coexistence.patch
+git apply /path/to/adsb-scope/patches/esp-idf-v5.4.1-usb-hub-port-reset.patch
 ```
 
 ### Apply cpp_bus_driver patch
