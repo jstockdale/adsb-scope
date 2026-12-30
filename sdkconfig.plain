@@ -10,3 +10,6 @@ CONFIG_ADSB_DECODE_COH=n
 # Also the build with wired Ethernet left out, so CI compiles that side of
 # CONFIG_ADSB_ETHERNET too. The units in use have no Ethernet cable.
 CONFIG_ADSB_ETHERNET=n
+
+# External USB hubs (several dongles; one is used at a time)
+CONFIG_USB_HOST_HUBS_SUPPORTED=y

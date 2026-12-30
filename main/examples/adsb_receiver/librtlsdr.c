@@ -1569,6 +1569,17 @@ int rtlsdr_open(rtlsdr_dev_t **out_dev, uint8_t index, usb_host_client_handle_t 
             const char *board = hackrf_board_name(dd->idVendor, dd->idProduct);
             if (board)
                 return hackrf_open_tail(dev, out_dev, board);
+            /* Behind a hub other devices appear too (the hub itself first):
+             * touch only what is known to be an RTL-SDR. Claiming a hub's
+             * interface would take its endpoint from the hub driver. */
+            if (!find_known_device(dd->idVendor, dd->idProduct)) {
+                ESP_LOGI(TAG_ADSB, "USB device %04x:%04x (class %u) is not a supported SDR: left alone",
+                         dd->idVendor, dd->idProduct, (unsigned)dd->bDeviceClass);
+                usb_host_device_close(driver_obj->client_hdl, driver_obj->dev_hdl);
+                free(driver_obj);
+                free(dev);
+                return -ENODEV;
+            }
         }
     }
 
@@ -1743,6 +1754,11 @@ found:
     *out_dev = dev;
 
     return 0;
+}
+
+usb_device_handle_t rtlsdr_get_usb_handle(rtlsdr_dev_t *dev)
+{
+    return (dev && dev->driver_obj) ? dev->driver_obj->dev_hdl : NULL;
 }
 
 int rtlsdr_close(rtlsdr_dev_t *dev)
