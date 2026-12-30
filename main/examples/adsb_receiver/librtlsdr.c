@@ -1565,7 +1565,15 @@ int rtlsdr_open(rtlsdr_dev_t **out_dev, uint8_t index, usb_host_client_handle_t 
      * USB IDs before the first one (hackrf_proto.h). */
     {
         const usb_device_desc_t *dd = NULL;
-        if (usb_host_get_device_descriptor(driver_obj->dev_hdl, &dd) == ESP_OK && dd) {
+        if (usb_host_get_device_descriptor(driver_obj->dev_hdl, &dd) != ESP_OK || !dd) {
+            /* Unidentified: touch nothing. */
+            ESP_LOGE(TAG_ADSB, "USB device %u: no device descriptor, left alone", (unsigned)index);
+            usb_host_device_close(driver_obj->client_hdl, driver_obj->dev_hdl);
+            free(driver_obj);
+            free(dev);
+            return -EIO;
+        }
+        {
             const char *board = hackrf_board_name(dd->idVendor, dd->idProduct);
             if (board)
                 return hackrf_open_tail(dev, out_dev, board);
