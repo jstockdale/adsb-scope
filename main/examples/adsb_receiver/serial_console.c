@@ -59,6 +59,7 @@
 #include <math.h>
 
 #include "class_driver.h"  // for adsb_get_receiver_pos, aircraft count
+#include "sdr_dev.h"       // the developer `sdr` command
 #include "mqtt_feeder.h"   // for mqtt_feeder_update_status
 #include "tz_lookup.h"     // for timezone lookup and manual override
 #include "device_settings.h"
@@ -565,6 +566,12 @@ static void cmd_help(void) {
         "  \033[32madsb replay\033[0m <file>|stop  decode a recorded sample file (raw 8-bit I/Q); no argument: progress\n"
         "  \033[32madsb dec\033[0m [default|soft|fix2]  error correction: 1-bit only, + soft rescue, + soft rescue and 2-bit\n"
         "  \033[32madsb coh\033[0m [on|off]    coherent second look at frames that fail their CRC; no argument: show\n"
+        "  \033[32msdr\033[0m [status]      developer: the dongle's tuning, and the recording or soak running\n"
+        "  \033[32msdr tune\033[0m <freq> [rate <sps>] [gain <dB>]  developer: take the dongle from ADS-B and tune it (e.g. 1694.1M rate 2.4M)\n"
+        "  \033[32msdr gain\033[0m <dB>      developer: tuner gain while tuned (nearest step)\n"
+        "  \033[32msdr rec\033[0m <s> [name]  developer: raw 8-bit I/Q to /sdcard/iq/<name>_<freq>_<rate>_<utc>.cu8 (+ .txt)\n"
+        "  \033[32msdr soak\033[0m <s>       developer: count samples for s seconds without writing (USB endurance)\n"
+        "  \033[32msdr stop\033[0m | \033[32msdr adsb\033[0m  stop the recording or soak | give the dongle back to ADS-B\n"
         "  \033[32mdiag\033[0m [mark]       everything a field report needs, in one block; mark: restart its checks\n"
         "  \033[32mmeshy\033[0m [on|off|status|relay [on|off]|undecoded [on|off]]  Meshtastic radio; relay of received packets (default off); raw log of undecoded packets\n"
         "  \033[32mmeshy nodes\033[0m       nodes heard; [key] marks those that can be sent a direct message\n"
@@ -2973,6 +2980,8 @@ static void dispatch_command(char *line) {
         if (arg1 && strcmp(arg1, "replay") == 0) cmd_adsb_replay(arg2);
         else if (arg1 && (strcmp(arg1, "dec") == 0 || strcmp(arg1, "coh") == 0)) cmd_adsb_decoder(arg1, arg2);
         else cmd_adsb(arg1);
+    } else if (strcmp(cmd, "sdr") == 0) {
+        sdr_dev_command(arg1, arg2);
     } else if (strcmp(cmd, "diag") == 0) {
         cmd_diag(arg1);
     } else if (strcmp(cmd, "meshy") == 0) {
