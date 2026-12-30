@@ -3927,7 +3927,10 @@ static void usb_enum_watch_task(void *arg)
         adsb_ctl_lock();
         usb_host_lib_info_t info;
         const bool host_up = s_host_lib_task_hdl != NULL && s_class_driver_task_hdl != NULL;
-        const bool attached = host_up && usb_host_lib_info(&info) == ESP_OK && info.num_devices > 0;
+        // Devices refused as non-SDRs (a hub) do not count: only a device
+        // that might be a dongle and is not open is worth a restart.
+        const bool attached = host_up && usb_host_lib_info(&info) == ESP_OK && info.num_devices > 0 &&
+                              adsb_usb_unopened_device_attached();
         switch (usb_enum_watch_step(&w, host_up, attached, adsb_usb_dongle_active())) {
         case USB_ENUM_RESTART:
             ESP_LOGW(TAG, "USB: a device is attached but no dongle opened; restarting the USB host (try %d of %d)",

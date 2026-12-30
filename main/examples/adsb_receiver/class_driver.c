@@ -93,12 +93,41 @@ static volatile usb_device_handle_t s_reader_dev_hdl = NULL;
 static volatile uint8_t s_pending_devs[PENDING_DEV_MAX];
 static volatile uint8_t s_pending_n = 0;
 
+// Devices refused at open because they are not SDRs (a hub, ...). Kept so
+// the USB enumeration watch does not take them for a dongle that failed to
+// open and restart the USB host over and over. Cleared when the host starts.
+#define REFUSED_DEV_MAX 8
+static volatile uint8_t s_refused_devs[REFUSED_DEV_MAX];
+static volatile uint8_t s_refused_n = 0;
+
+static void refused_add(uint8_t addr)
+{
+    for (int i = 0; i < s_refused_n; i++)
+        if (s_refused_devs[i] == addr) return;
+    if (s_refused_n < REFUSED_DEV_MAX) s_refused_devs[s_refused_n++] = addr;
+}
+
+static bool refused_has(uint8_t addr)
+{
+    for (int i = 0; i < s_refused_n; i++)
+        if (s_refused_devs[i] == addr) return true;
+    return false;
+}
+
 static void pending_push(uint8_t addr)
 {
     for (int i = 0; i < s_pending_n; i++)
         if (s_pending_devs[i] == addr) return;
-    if (s_pending_n < PENDING_DEV_MAX) s_pending_devs[s_pending_n++] = addr;
-    else ESP_LOGW(TAG, "USB device %u: too many waiting devices, ignored", (unsigned)addr);
+    if (s_pending_n == PENDING_DEV_MAX) {
+        // Full: drop the oldest. A device that is never opened sends no
+        // DEV_GONE, so a flapping hub port (addresses 3, 4, 5, ...) would
+        // otherwise fill the queue with dead addresses and lock out the
+        // next real plug-in.
+        ESP_LOGW(TAG, "USB device %u dropped from the waiting queue (full)", (unsigned)s_pending_devs[0]);
+        for (int i = 1; i < s_pending_n; i++) s_pending_devs[i - 1] = s_pending_devs[i];
+        s_pending_n--;
+    }
+    s_pending_devs[s_pending_n++] = addr;
 }
 
 static uint8_t pending_pop(void)
@@ -906,6 +935,16 @@ void adsb_set_gain(int mode, uint16_t gain_tenths) {
 // See class_driver.h.
 bool adsb_usb_dongle_active(void) {
     return s_adsb_reader_task_hdl != NULL;
+}
+
+// See class_driver.h.
+bool adsb_usb_unopened_device_attached(void) {
+    uint8_t addrs[16];
+    int n = 0;
+    if (usb_host_device_addr_list_fill(sizeof addrs, addrs, &n) != ESP_OK) return false;
+    for (int i = 0; i < n; i++)
+        if (!refused_has(addrs[i])) return true;
+    return false;
 }
 
 // See class_driver.h.
@@ -3802,6 +3841,7 @@ static void adsb_reader_task(void *arg)
     r = rtlsdr_open(&rtldev, dev_addr,
         driver_obj->mux_protected.device[dev_addr].client_hdl);
     if (r < 0) {
+        if (r == -ENODEV) refused_add(dev_addr);   // not an SDR: left alone for good
         ESP_LOGE(TAG, "rtlsdr_open failed: %d", r);
         goto done;
     }
@@ -4096,9 +4136,14 @@ static void client_event_cb(const usb_host_client_event_msg_t *event_msg, void *
             s_new_dev_addr = event_msg->new_dev.address;
             s_adsb_reader_stop = false;
             s_reader_owns_events = true;
-            xTaskCreate(adsb_reader_task, "adsb_reader", ADSB_READER_TASK_STACK,
-                        (void *)driver_obj, ADSB_READER_TASK_PRIO,
-                        &s_adsb_reader_task_hdl);
+            if (xTaskCreate(adsb_reader_task, "adsb_reader", ADSB_READER_TASK_STACK,
+                            (void *)driver_obj, ADSB_READER_TASK_PRIO,
+                            &s_adsb_reader_task_hdl) != pdPASS) {
+                // No reader: give the event pump back, or nothing handles USB events.
+                s_adsb_reader_task_hdl = NULL;
+                s_reader_owns_events = false;
+                ESP_LOGE(TAG, "could not start the reader task");
+            }
         } else {
             // A second dongle (behind a hub): one at a time for now. It is
             // taken when the one in use goes away.
@@ -4234,6 +4279,7 @@ static void class_driver_device_handle(usb_device_t *device_obj)
 
 void class_driver_task(void *arg)
 {
+    s_refused_n = 0;      // a new USB host: every device enumerates again
     class_driver_t driver_obj = {0};
     usb_host_client_handle_t class_driver_client_hdl = NULL;
 
@@ -4286,9 +4332,13 @@ void class_driver_task(void *arg)
             ESP_LOGI(TAG, "taking the waiting USB device %u", (unsigned)s_new_dev_addr);
             s_adsb_reader_stop = false;
             s_reader_owns_events = true;
-            xTaskCreate(adsb_reader_task, "adsb_reader", ADSB_READER_TASK_STACK,
-                        (void *)&driver_obj, ADSB_READER_TASK_PRIO,
-                        &s_adsb_reader_task_hdl);
+            if (xTaskCreate(adsb_reader_task, "adsb_reader", ADSB_READER_TASK_STACK,
+                            (void *)&driver_obj, ADSB_READER_TASK_PRIO,
+                            &s_adsb_reader_task_hdl) != pdPASS) {
+                s_adsb_reader_task_hdl = NULL;
+                s_reader_owns_events = false;
+                ESP_LOGE(TAG, "could not start the reader task");
+            }
         } else if (s_reader_owns_events) {
             // Reader task is pumping USB events via bulk/control transfers.
             // We must NOT call usb_host_client_handle_events concurrently.

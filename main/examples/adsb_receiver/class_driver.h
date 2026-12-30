@@ -283,6 +283,9 @@ extern int adsb_gain_steps(const uint16_t **steps, int *floor_idx);
 // True while a dongle is open or being opened (between the USB host's new-device
 // event and the reader task's exit).
 extern bool adsb_usb_dongle_active(void);
+// A USB device is attached that is not open and was not refused as a non-SDR
+// (a hub is refused): what the USB enumeration watch should react to.
+extern bool adsb_usb_unopened_device_attached(void);
 
 // Restart adaptive gain from current level — re-enters P1 without resetting to max.
 extern void adsb_gain_restart(void);
