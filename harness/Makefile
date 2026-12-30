@@ -16,7 +16,9 @@
 #                 and formatting on typed snapshots (test_ui_adsb), Meshy
 #                 redraw-on-change-only state machine and line formatting
 #                 (test_ui_meshy), the developer `sdr` command's arguments
-#                 and recordings through the sample ring (test_sdr_dev), and - against a simulated device on a
+#                 and recordings through the sample ring (test_sdr_dev), the
+#                 HackRF receive backend's protocol arithmetic (test_hackrf),
+#                 and - against a simulated device on a
 #                 pseudo-terminal - the logger (link/check_fastlog.py, 2 min)
 #                 and the web app's own serial code (link/check_page.js,
 #                 4 min) and its flashing, with the real esptool-js against
@@ -42,7 +44,7 @@ CC     ?= gcc
 PYTHON ?= python3
 CFLAGS := -std=gnu17 -O2 -Wall
 LDLIBS := -lm
-BINS   := test_fields host_mode_s host_mode_s_plain host_mode_s_df18off host_mode_s_baseline test_fix_c test_batch test_ring sim_gain test_fmt test_link test_wifi_sup test_dm_picker test_tz test_sdr_logic test_ui_remote test_ondemand test_ui_router test_ui_model test_ui_model_tsan test_ui_adsb test_ui_meshy test_emoji_pack test_sdr_dev sim_device
+BINS   := test_fields host_mode_s host_mode_s_plain host_mode_s_df18off host_mode_s_baseline test_fix_c test_batch test_ring sim_gain test_fmt test_link test_wifi_sup test_dm_picker test_tz test_sdr_logic test_ui_remote test_ondemand test_ui_router test_ui_model test_ui_model_tsan test_ui_adsb test_ui_meshy test_emoji_pack test_sdr_dev test_hackrf sim_device
 
 all: $(BINS)
 
@@ -193,6 +195,11 @@ test_ui_meshy: test_ui_meshy.c $(APP)/ui_meshy_fmt.c $(APP)/ui_meshy_fmt.h $(APP
 test_sdr_dev: test_sdr_dev.c $(APP)/sdr_dev_core.c $(APP)/sdr_dev_core.h $(APP)/sample_ring.c $(APP)/sample_ring.h
 	$(CC) $(CFLAGS) -Wextra -Werror -I$(APP) -o $@ test_sdr_dev.c $(APP)/sdr_dev_core.c $(APP)/sample_ring.c -lm
 
+# The HackRF receive backend's pure part: IDs, receive-only modes, request
+# payloads, sample rate and filter, the gain split, the sample conversion
+test_hackrf: test_hackrf.c $(APP)/hackrf_proto.c $(APP)/hackrf_proto.h
+	$(CC) $(CFLAGS) -Wextra -Werror -I$(APP) -o $@ test_hackrf.c $(APP)/hackrf_proto.c
+
 sim_device: link/sim_device.c $(APP)/console_link.c $(APP)/console_link.h
 	$(CC) $(CFLAGS) -Wextra -I$(APP) -o $@ link/sim_device.c $(APP)/console_link.c
 
@@ -222,6 +229,7 @@ check: all
 	./test_ui_router
 	./test_emoji_pack
 	./test_sdr_dev
+	./test_hackrf
 	./test_ui_model
 	$(TSAN_RUN) ./test_ui_model_tsan
 	./test_ui_adsb
@@ -254,6 +262,7 @@ check-quick: all
 	./test_ui_router
 	./test_emoji_pack
 	./test_sdr_dev
+	./test_hackrf
 	./test_ui_model
 	$(TSAN_RUN) ./test_ui_model_tsan
 	./test_ui_adsb

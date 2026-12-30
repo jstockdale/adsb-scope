@@ -3628,6 +3628,7 @@ static const char *sdr_tuner_name(void)
         case RTLSDR_TUNER_FC2580: return "FC2580";
         case RTLSDR_TUNER_R820T:  return "R820T";
         case RTLSDR_TUNER_R828D:  return "R828D";
+        case RTLSDR_TUNER_HACKRF: return "HackRF";
         default:                  return "unknown";
     }
 }
