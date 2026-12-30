@@ -190,6 +190,25 @@ namespace Lvgl_Ui
             lv_display_set_rotation(lv_display_get_default(), self->_home_rotation);
         }
 
+        bool enter_goes_app(void *parent_obj, void *ctx)
+        {
+            (void)parent_obj;
+            System *self = static_cast<System *>(ctx);
+            self->init_win_goes();
+            lv_screen_load_anim(self->_registry.win.goes.root, LV_SCR_LOAD_ANIM_FADE_OUT, 500, 0, true);
+            return true;
+        }
+
+        void leave_goes_app(void *ctx)
+        {
+            System *self = static_cast<System *>(ctx);
+            if (self->_registry.win.goes.update_timer) {
+                lv_timer_delete(self->_registry.win.goes.update_timer);
+                self->_registry.win.goes.update_timer = nullptr;
+            }
+            lv_display_set_rotation(lv_display_get_default(), self->_home_rotation);
+        }
+
         bool enter_diag_app(void *parent_obj, void *ctx)
         {
             (void)parent_obj;
@@ -395,6 +414,25 @@ namespace Lvgl_Ui
         diag.enter = enter_diag_app;
         diag.ctx = this;
         ui_router_register(&_ui_router, &diag);
+
+        ui_app_t goes = {};
+        goes.id = UI_APP_GOES;
+        goes.name = "GOES";
+        goes.show_on_home = true;
+        goes.tile.slot = UI_HOME_GRID_ROW2;
+        goes.tile.order = 1;
+        goes.tile.symbol = LV_SYMBOL_IMAGE;
+        goes.tile.bg_hex = 0x0B3D6B;
+        goes.tile.grad_hex = 0x0E7490;
+        goes.tile.pressed_hex = 0x082A4A;
+        goes.tile.fg_hex = 0x38BDF8;
+        goes.tick_ms = 250;
+        goes.budget_psram_kb = 1024;
+        goes.budget_internal_kb = 32;
+        goes.enter = enter_goes_app;
+        goes.leave = leave_goes_app;
+        goes.ctx = this;
+        ui_router_register(&_ui_router, &goes);
 
         ui_app_t camera = {};
         camera.id = UI_APP_CAMERA;

@@ -13,6 +13,7 @@
 #include "ui_router.h"
 #include "ui_model.h"
 #include "ui_meshy_fmt.h"
+#include "ui_goes_core.h"
 
 extern const lv_image_dsc_t win_home_app_icon_cit_110x110px_rgb565a8;
 extern const lv_image_dsc_t win_home_app_icon_camera_110x110px_rgb565a8;
@@ -93,6 +94,7 @@ namespace Lvgl_Ui
             RF,
             RF_SETINGS,
             MUSIC,
+            GOES,
         };
 
         enum class Sleep_Mode
@@ -349,6 +351,42 @@ namespace Lvgl_Ui
                     uint32_t  poll_count = 0;
                     uint32_t  canvas_redraws = 0;
                 } meshy;
+
+                struct
+                {
+                    lv_obj_t *root = nullptr;
+                    lv_obj_t *mode_badge = nullptr;
+                    lv_obj_t *mode_badge_label = nullptr;
+                    lv_obj_t *tab_btns[UI_GOES_TAB_COUNT] = {};
+                    lv_obj_t *tab_views[UI_GOES_TAB_COUNT] = {};
+                    // Aim view
+                    lv_obj_t *lock_badge = nullptr;
+                    lv_obj_t *lock_label = nullptr;
+                    lv_obj_t *snr_bar = nullptr;
+                    lv_obj_t *snr_label = nullptr;
+                    lv_obj_t *vit_label = nullptr;
+                    lv_obj_t *const_canvas = nullptr;
+                    void     *const_buf = nullptr;
+                    int32_t   const_stride_px = 0;
+                    lv_obj_t *telem_label = nullptr;
+                    // Image view
+                    lv_obj_t *disk_canvas = nullptr;
+                    void     *disk_buf = nullptr;
+                    int32_t   disk_stride_px = 0;
+                    int32_t   disk_size = 0;
+                    lv_obj_t *band_btns[UI_GOES_BAND_COUNT] = {};
+                    lv_obj_t *pal_btn_label = nullptr;
+                    lv_obj_t *disk_meta_label = nullptr;
+                    // State
+                    ui_goes_tab_t     active_tab = UI_GOES_TAB_AIM;
+                    ui_goes_band_t    active_band = UI_GOES_BAND_B13;
+                    ui_goes_palette_t active_pal = UI_GOES_PAL_ENHANCED;
+                    bool              disk_rendered = false;
+                    bool              live_seen = false;
+                    uint32_t          last_seq = 0;
+                    uint32_t          demo_tick = 0;
+                    lv_timer_t       *update_timer = nullptr;
+                } goes;
 
                 struct
                 {
@@ -882,6 +920,10 @@ namespace Lvgl_Ui
         void set_rf_status_callback(bool status);
 
         void init_win_music(void);
+        void init_win_goes(void);
+        void win_goes_refresh(void);
+        void win_goes_select_tab(ui_goes_tab_t tab);
+        void win_goes_redraw_disk(void);
         void set_win_music_play_imagebutton_status(bool status);
         void set_win_music_current_total_time(double current_time_s, double total_time_s);
         void set_music_current_time_s(double current_time_s);

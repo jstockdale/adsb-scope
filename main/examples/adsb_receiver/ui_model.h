@@ -126,6 +126,29 @@ ui_meshy_snap_t *ui_model_meshy_write_slot(void);
 void ui_model_meshy_publish(void);
 const ui_meshy_snap_t *ui_model_meshy_read(bool *fresh);
 
+// GOES HRIT receiver telemetry snapshot (plan G1, DESIGN-GOES-HRIT.md §7.4).
+// Small fixed-size snapshot transported via seqlock (zero PSRAM slots).
+// Writer: future goes_dsp/goes_proto task; when never published, the GOES app
+// shell renders deterministic demo data marked DEMO.
+typedef struct {
+    bool     live;                // false = dummy/demo data, true = live GOES receiver
+    bool     locked;              // true = CADU ASM frame sync LOCKED
+    uint8_t  scid;                // spacecraft ID (e.g. 18 = GOES-18, 19 = GOES-19)
+    float    snr_db;              // estimated BPSK Es/N0 in dB
+    uint16_t vit_avg;             // avg Viterbi bit corrections per CADU (<=100 solid, ~2000 off-sat)
+    float    cadu_per_sec;        // decoded CADUs/s (target 56.58)
+    uint32_t rs_ok;               // RS-verified VCDUs since lock/start
+    uint32_t rs_fail;             // uncorrectable VCDUs dropped
+    int32_t  freq_offset_hz;      // carrier offset in Hz
+    int16_t  gain_tenths;         // tuner gain in tenths of dB
+    uint32_t products_rx;         // completed xRIT/EMWIN products saved
+    char     satellite[16];       // e.g. "GOES-18 (West)"
+    char     last_product[48];    // e.g. "OR_ABI-L2-FD-B13_1800Z"
+} ui_goes_snap_t;
+
+void ui_model_goes_publish(const ui_goes_snap_t *s);
+bool ui_model_goes_read(ui_goes_snap_t *out, uint32_t *last_seq);
+
 #ifdef __cplusplus
 }
 #endif
