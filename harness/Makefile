@@ -15,9 +15,10 @@
 #                 (test_ui_model, test_ui_model_tsan), ADS-B list sorting
 #                 and formatting on typed snapshots (test_ui_adsb), Meshy
 #                 redraw-on-change-only state machine and line formatting
-#                 (test_ui_meshy), the developer `sdr` command's arguments
-#                 and recordings through the sample ring (test_sdr_dev), the
-#                 HackRF receive backend's protocol arithmetic (test_hackrf),
+#                 (test_ui_meshy), GOES HRIT app shell core (test_ui_goes),
+#                 the developer `sdr` command's arguments and recordings
+#                 through the sample ring (test_sdr_dev), the HackRF receive
+#                 backend's protocol arithmetic (test_hackrf),
 #                 and - against a simulated device on a
 #                 pseudo-terminal - the logger (link/check_fastlog.py, 2 min)
 #                 and the web app's own serial code (link/check_page.js,
@@ -44,7 +45,7 @@ CC     ?= gcc
 PYTHON ?= python3
 CFLAGS := -std=gnu17 -O2 -Wall
 LDLIBS := -lm
-BINS   := test_fields host_mode_s host_mode_s_plain host_mode_s_df18off host_mode_s_baseline test_fix_c test_batch test_ring sim_gain test_fmt test_link test_wifi_sup test_dm_picker test_tz test_sdr_logic test_ui_remote test_ondemand test_ui_router test_ui_model test_ui_model_tsan test_ui_adsb test_ui_meshy test_emoji_pack test_sdr_dev test_hackrf sim_device
+BINS   := test_fields host_mode_s host_mode_s_plain host_mode_s_df18off host_mode_s_baseline test_fix_c test_batch test_ring sim_gain test_fmt test_link test_wifi_sup test_dm_picker test_tz test_sdr_logic test_ui_remote test_ondemand test_ui_router test_ui_model test_ui_model_tsan test_ui_adsb test_ui_meshy test_ui_goes test_emoji_pack test_sdr_dev test_hackrf sim_device
 
 all: $(BINS)
 
@@ -190,6 +191,10 @@ test_ui_adsb: test_ui_adsb.c $(APP)/ui_adsb_fmt.c $(APP)/ui_adsb_fmt.h $(APP)/ad
 test_ui_meshy: test_ui_meshy.c $(APP)/ui_meshy_fmt.c $(APP)/ui_meshy_fmt.h $(APP)/ui_model.c $(APP)/ui_model.h $(APP)/ui_seqlock.h $(APP)/ui_tbuf.h
 	$(CC) $(CFLAGS) -Wextra -Werror -I$(APP) -o $@ test_ui_meshy.c $(APP)/ui_meshy_fmt.c $(APP)/ui_model.c
 
+# GOES HRIT app shell core, constellation/disk renderers, and model (plan G1)
+test_ui_goes: test_ui_goes.c $(APP)/ui_goes_core.c $(APP)/ui_goes_core.h $(APP)/ui_model.c $(APP)/ui_model.h $(APP)/ui_seqlock.h $(APP)/ui_tbuf.h
+	$(CC) $(CFLAGS) -Wextra -Werror -I$(APP) -o $@ test_ui_goes.c $(APP)/ui_goes_core.c $(APP)/ui_model.c $(LDLIBS)
+
 # The developer `sdr` command's pure part: arguments, limits, and a
 # recording through the real sample ring that keeps its timing across drops
 test_sdr_dev: test_sdr_dev.c $(APP)/sdr_dev_core.c $(APP)/sdr_dev_core.h $(APP)/sample_ring.c $(APP)/sample_ring.h
@@ -234,6 +239,7 @@ check: all
 	$(TSAN_RUN) ./test_ui_model_tsan
 	./test_ui_adsb
 	./test_ui_meshy
+	./test_ui_goes
 	$(MAKE) --no-print-directory run-test-meshy
 	@if command -v node >/dev/null 2>&1; then node link/check_page_inject.js; \
 	 elif command -v gjs >/dev/null 2>&1; then gjs link/check_page_inject.js; \
@@ -267,6 +273,7 @@ check-quick: all
 	$(TSAN_RUN) ./test_ui_model_tsan
 	./test_ui_adsb
 	./test_ui_meshy
+	./test_ui_goes
 	$(MAKE) --no-print-directory run-test-meshy
 	@if command -v node >/dev/null 2>&1; then node link/check_page_inject.js; \
 	 elif command -v gjs >/dev/null 2>&1; then gjs link/check_page_inject.js; \

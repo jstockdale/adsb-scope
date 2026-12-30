@@ -247,6 +247,22 @@ static void model_snapshots(void)
           "meshy: first publish read");
     const ui_meshy_snap_t *mr2 = ui_model_meshy_read(&fresh);
     CHECK(mr2 == mr && !fresh, "meshy: second read keeps slot, not fresh");
+
+    // GOES seqlock snapshot
+    uint32_t gs = 0;
+    ui_goes_snap_t go, gi;
+    memset(&gi, 0, sizeof(gi));
+    CHECK(!ui_model_goes_read(&go, &gs), "goes: nothing yet");
+    gi.live = true;
+    gi.locked = true;
+    gi.scid = 18;
+    gi.snr_db = 7.4f;
+    gi.vit_avg = 42;
+    gi.rs_ok = 1234;
+    strcpy(gi.satellite, "GOES-18");
+    ui_model_goes_publish(&gi);
+    CHECK(ui_model_goes_read(&go, &gs) && memcmp(&go, &gi, sizeof(go)) == 0, "goes round trip");
+    CHECK(!ui_model_goes_read(&go, &gs), "goes: nothing new");
 }
 
 int main(void)
