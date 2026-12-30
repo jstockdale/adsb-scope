@@ -223,7 +223,17 @@ namespace Lvgl_Ui
             (void)parent_obj;
             System *self = static_cast<System *>(ctx);
             self->init_win_camera();
+            // Loaded with no fade (the preview is drawn straight to the
+            // panel), so nothing deletes the screen it replaces: up to now
+            // every Camera open left a whole Home screen behind, about 10 kB
+            // of PSRAM a time, as ADS-B did up to coh8. Home is deleted once
+            // this event (on one of its tiles) is over; lv_obj_is_valid
+            // skips a screen LVGL already deleted while loading this one
+            // (a fade still under way when the tile was tapped).
+            lv_obj_t *home_root = lv_screen_active();
             lv_screen_load(self->_registry.win.camera.root);
+            if (home_root && home_root != self->_registry.win.camera.root && lv_obj_is_valid(home_root))
+                lv_obj_delete_async(home_root);
             return true;
         }
 
