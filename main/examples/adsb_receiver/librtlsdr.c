@@ -1583,6 +1583,16 @@ int rtlsdr_open(rtlsdr_dev_t **out_dev, uint8_t index, usb_host_client_handle_t 
             if (!find_known_device(dd->idVendor, dd->idProduct)) {
                 ESP_LOGI(TAG_ADSB, "USB device %04x:%04x (class %u) is not a supported SDR: left alone",
                          dd->idVendor, dd->idProduct, (unsigned)dd->bDeviceClass);
+                if (dd->bDeviceClass == USB_CLASS_HUB) {
+                    /* Whether the hub powers its ports itself: a bus-powered
+                     * hub shares the P4's 500 mA among them, too little for a
+                     * HackRF (up to ~500 mA) or two dongles. */
+                    const usb_config_desc_t *cd = NULL;
+                    if (usb_host_get_active_config_descriptor(driver_obj->dev_hdl, &cd) == ESP_OK && cd)
+                        ESP_LOGW(TAG_ADSB, "USB hub: %s-powered by its descriptor (bmAttributes 0x%02x), asks for %u mA",
+                                 (cd->bmAttributes & 0x40) ? "self" : "bus", cd->bmAttributes,
+                                 (unsigned)cd->bMaxPower * 2u);
+                }
                 usb_host_device_close(driver_obj->client_hdl, driver_obj->dev_hdl);
                 free(driver_obj);
                 free(dev);

@@ -94,13 +94,15 @@ jobs:
       - name: Trust the checkout (the container's user differs from its owner)
         run: git config --global --add safe.directory '*'
 
-      - name: Apply patches/esp-idf-v5.4.1-sd-coexistence.patch to ESP-IDF (README)
+      - name: Apply patches/esp-idf-v5.4.1-*.patch to ESP-IDF (README)
         run: |
           . "$IDF_PATH/export.sh" > /dev/null
           idf.py --version | tee /dev/stderr | grep -q 'v5\.4\.1'
           cd "$IDF_PATH"
           git apply --check "$GITHUB_WORKSPACE/patches/esp-idf-v5.4.1-sd-coexistence.patch"
           git apply "$GITHUB_WORKSPACE/patches/esp-idf-v5.4.1-sd-coexistence.patch"
+          git apply --check "$GITHUB_WORKSPACE/patches/esp-idf-v5.4.1-usb-hub-port-reset.patch"
+          git apply "$GITHUB_WORKSPACE/patches/esp-idf-v5.4.1-usb-hub-port-reset.patch"
           git status --short
 
       # dependencies.lock was written by idf-component-manager 2.5.3. The one
