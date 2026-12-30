@@ -34,6 +34,9 @@
 #define TWO_POW(n) ((double)(1ULL << (n)))
 
 #include "rtl-sdr.h"
+#include "hackrf_proto.h"
+#include "usb_stream.h"
+#include "esp_heap_caps.h"
 #include "tuner_e4k.h"
 #include "tuner_fc0012.h"
 #include "tuner_fc0013.h"
@@ -117,6 +120,13 @@ struct rtlsdr_dev
     char manufact[256];
     char product[256];
     int force_bt;   /* force bias tee always on (EEPROM IR-Endpoint bit cleared) */
+    /* A HackRF behind the rtlsdr_* calls (hackrf_proto.h): receive only */
+    int is_hackrf;
+    uint8_t hackrf_board_id;
+    char hackrf_fw[48];
+    uint8_t *hackrf_conv;          /* signed -> unsigned samples, one transfer, PSRAM */
+    adsb_stream_cb_t hackrf_cb;    /* the caller's stream callback */
+    void *hackrf_cb_ctx;
 };
 
 void rtlsdr_set_gpio_bit(rtlsdr_dev_t *dev, uint8_t gpio, int val);
@@ -845,12 +855,133 @@ int rtlsdr_check_dongle_model(void *dev, const char *manufact_check, const char 
 }
 
 /* Accessor for dongle identification — class_driver.c can't see struct internals. */
+/* ---------------------------------------------------------------------------
+ * HackRF (receive only) - see hackrf_proto.h. A HackRF's own MCU drives its
+ * RF chips; these are the few vendor requests a receiver needs.
+ * ------------------------------------------------------------------------- */
+#define HACKRF_CTRL_TIMEOUT 500
+
+static int hackrf_out(rtlsdr_dev_t *dev, uint8_t req, uint16_t val, uint16_t idx,
+                      uint8_t *data, uint16_t len)
+{
+    return esp_libusb_control_transfer(dev->driver_obj, CTRL_OUT, req, val, idx, data, len, HACKRF_CTRL_TIMEOUT);
+}
+
+static int hackrf_in(rtlsdr_dev_t *dev, uint8_t req, uint16_t val, uint16_t idx,
+                     uint8_t *data, uint16_t len)
+{
+    return esp_libusb_control_transfer(dev->driver_obj, CTRL_IN, req, val, idx, data, len, HACKRF_CTRL_TIMEOUT);
+}
+
+/* The only way a transceiver mode reaches the board: OFF or RECEIVE. */
+static int hackrf_set_mode(rtlsdr_dev_t *dev, int mode)
+{
+    if (!hackrf_mode_allowed(mode)) {
+        ESP_LOGE("HACKRF", "transceiver mode %d refused: this firmware only receives", mode);
+        return -1;
+    }
+    return hackrf_out(dev, HACKRF_REQ_SET_TRANSCEIVER_MODE, (uint16_t)mode, 0, NULL, 0) == 0 ? 0 : -1;
+}
+
+static int hackrf_set_freq(rtlsdr_dev_t *dev, uint32_t freq)
+{
+    uint8_t p[8];
+    hackrf_pack_freq(freq, p);
+    if (hackrf_out(dev, HACKRF_REQ_SET_FREQ, 0, 0, p, 8) < 8) return -1;
+    dev->freq = freq;
+    return 0;
+}
+
+static int hackrf_set_rate(rtlsdr_dev_t *dev, uint32_t sps)
+{
+    uint32_t f, d;
+    if (!hackrf_rate_params(sps, &f, &d)) {
+        ESP_LOGE("HACKRF", "sample rate %lu outside %lu..%lu", (unsigned long)sps,
+                 (unsigned long)HACKRF_RATE_MIN, (unsigned long)HACKRF_RATE_MAX);
+        return -EINVAL;
+    }
+    uint8_t p[8];
+    hackrf_pack_rate(f, d, p);
+    if (hackrf_out(dev, HACKRF_REQ_SAMPLE_RATE_SET, 0, 0, p, 8) < 8) return -1;
+    const uint32_t bw = hackrf_baseband_bw_for_rate(sps);
+    if (hackrf_out(dev, HACKRF_REQ_BASEBAND_FILTER_BW_SET, (uint16_t)(bw & 0xffff), (uint16_t)(bw >> 16), NULL, 0) != 0)
+        return -1;
+    dev->rate = sps;
+    dev->bw = bw;
+    return 0;
+}
+
+static int hackrf_set_gain(rtlsdr_dev_t *dev, int tenths)
+{
+    int lna, vga, set;
+    hackrf_gain_split(tenths, &lna, &vga, &set);
+    uint8_t ok = 0;
+    if (hackrf_in(dev, HACKRF_REQ_SET_LNA_GAIN, 0, (uint16_t)lna, &ok, 1) != 1 || !ok) return -1;
+    ok = 0;
+    if (hackrf_in(dev, HACKRF_REQ_SET_VGA_GAIN, 0, (uint16_t)vga, &ok, 1) != 1 || !ok) return -1;
+    dev->gain = set;
+    return 0;
+}
+
+static void hackrf_stream_cb(const uint8_t *data, int len, int64_t t_us, bool starved, void *ctx)
+{
+    rtlsdr_dev_t *dev = (rtlsdr_dev_t *)ctx;
+    if (!dev->hackrf_cb || !dev->hackrf_conv || len <= 0) return;
+    if (len > ADSB_USB_XFER_BYTES) len = ADSB_USB_XFER_BYTES;
+    hackrf_iq_copy_u8(dev->hackrf_conv, data, (size_t)len);
+    dev->hackrf_cb(dev->hackrf_conv, len, t_us, starved, dev->hackrf_cb_ctx);
+}
+
+/* rtlsdr_open() for a HackRF: the device is open, the RTL path not taken. */
+static int hackrf_open_tail(rtlsdr_dev_t *dev, rtlsdr_dev_t **out_dev, const char *board)
+{
+    class_driver_t *driver_obj = dev->driver_obj;
+    esp_err_t claim_err = usb_host_interface_claim(driver_obj->client_hdl, driver_obj->dev_hdl, 0, 0);
+    if (claim_err != ESP_OK) {
+        ESP_LOGE("HACKRF", "usb_host_interface_claim failed: %d", claim_err);
+        usb_host_device_close(driver_obj->client_hdl, driver_obj->dev_hdl);
+        free(driver_obj);
+        free(dev);
+        return -EIO;
+    }
+    dev->is_hackrf = 1;
+    dev->tuner_type = RTLSDR_TUNER_HACKRF;
+    dev->hackrf_conv = heap_caps_malloc(ADSB_USB_XFER_BYTES, MALLOC_CAP_SPIRAM);
+    snprintf(dev->manufact, sizeof dev->manufact, "Great Scott Gadgets");
+    snprintf(dev->product, sizeof dev->product, "%s", board);
+
+    // Known state: not streaming, RF amplifier and antenna power off.
+    hackrf_set_mode(dev, HACKRF_MODE_OFF);
+    hackrf_out(dev, HACKRF_REQ_AMP_ENABLE, 0, 0, NULL, 0);
+    hackrf_out(dev, HACKRF_REQ_ANTENNA_ENABLE, 0, 0, NULL, 0);
+
+    uint8_t id = 0xff;
+    if (hackrf_in(dev, HACKRF_REQ_BOARD_ID_READ, 0, 0, &id, 1) == 1) dev->hackrf_board_id = id;
+    char ver[sizeof dev->hackrf_fw];
+    memset(ver, 0, sizeof ver);
+    int n = hackrf_in(dev, HACKRF_REQ_VERSION_STRING_READ, 0, 0, (uint8_t *)ver, sizeof ver - 1);
+    if (n > 0) {
+        ver[n < (int)sizeof ver ? n : (int)sizeof ver - 1] = '\0';
+        snprintf(dev->hackrf_fw, sizeof dev->hackrf_fw, "%s", ver);
+    }
+    ESP_LOGI("HACKRF", "%s, board id %u, firmware \"%s\" (receive only)",
+             board, (unsigned)dev->hackrf_board_id, dev->hackrf_fw);
+    dev->dev_lost = 0;
+    *out_dev = dev;
+    return 0;
+}
+
 void rtlsdr_get_dongle_info(void *dev, char *model_out, int model_len,
                             int *tuner_type_out, int *force_bt_out)
 {
     rtlsdr_dev_t *d = (rtlsdr_dev_t *)dev;
     if (tuner_type_out) *tuner_type_out = (int)d->tuner_type;
     if (force_bt_out)   *force_bt_out = d->force_bt;
+    if (d->is_hackrf) {
+        if (model_out && model_len > 0)
+            snprintf(model_out, model_len, "%s (firmware %s)", d->product, d->hackrf_fw[0] ? d->hackrf_fw : "?");
+        return;
+    }
     if (model_out && model_len > 0) {
         const char *tuner_name = "Unknown";
         switch (d->tuner_type) {
@@ -932,6 +1063,9 @@ int rtlsdr_set_center_freq(rtlsdr_dev_t *dev, uint32_t freq)
 {
     int r = -1;
 
+    if (dev && dev->is_hackrf)
+        return hackrf_set_freq(dev, freq);
+
     if (!dev || !dev->tuner)
         return -1;
 
@@ -1007,6 +1141,11 @@ enum rtlsdr_tuner rtlsdr_get_tuner_type(rtlsdr_dev_t *dev)
 int rtlsdr_get_tuner_gains(rtlsdr_dev_t *dev, int *gains)
 {
     /* all gain values are expressed in tenths of a dB */
+    if (dev && dev->is_hackrf) {
+        const int n = hackrf_gain_table(NULL, 0);
+        if (gains) hackrf_gain_table(gains, n);
+        return n;
+    }
     const int e4k_gains[] = {-10, 15, 40, 65, 90, 115, 140, 165, 190, 215,
                              240, 290, 340, 420};
     const int fc0012_gains[] = {-99, -40, 71, 179, 192};
@@ -1091,6 +1230,9 @@ int rtlsdr_set_tuner_gain(rtlsdr_dev_t *dev, int gain)
 {
     int r = 0;
 
+    if (dev && dev->is_hackrf)
+        return hackrf_set_gain(dev, gain);
+
     if (!dev || !dev->tuner)
         return -1;
 
@@ -1138,6 +1280,9 @@ int rtlsdr_set_tuner_gain_mode(rtlsdr_dev_t *dev, int mode)
 {
     int r = 0;
 
+    if (dev && dev->is_hackrf)
+        return 0;   /* always manual: the LNA and VGA steps */
+
     if (!dev || !dev->tuner)
         return -1;
 
@@ -1157,6 +1302,9 @@ int rtlsdr_set_sample_rate(rtlsdr_dev_t *dev, uint32_t samp_rate)
     uint16_t tmp;
     uint32_t rsamp_ratio, real_rsamp_ratio;
     double real_rate;
+
+    if (dev && dev->is_hackrf)
+        return hackrf_set_rate(dev, samp_rate);
 
     if (!dev)
         return -1;
@@ -1412,6 +1560,18 @@ int rtlsdr_open(rtlsdr_dev_t **out_dev, uint8_t index, usb_host_client_handle_t 
     }
     dev->driver_obj = driver_obj;
     init_adsb_dev();
+
+    /* A HackRF answers none of the RTL2832 requests below: take it by its
+     * USB IDs before the first one (hackrf_proto.h). */
+    {
+        const usb_device_desc_t *dd = NULL;
+        if (usb_host_get_device_descriptor(driver_obj->dev_hdl, &dd) == ESP_OK && dd) {
+            const char *board = hackrf_board_name(dd->idVendor, dd->idProduct);
+            if (board)
+                return hackrf_open_tail(dev, out_dev, board);
+        }
+    }
+
     /* perform a dummy write, if it fails, reset the device */
     if (rtlsdr_write_reg(dev, USBB, USB_SYSCTL, 0x09, 1) < 0)
     {
@@ -1590,6 +1750,15 @@ int rtlsdr_close(rtlsdr_dev_t *dev)
     if (!dev)
         return -1;
 
+    if (dev->is_hackrf) {
+        if (dev->driver_obj && dev->driver_obj->dev_hdl)
+            hackrf_set_mode(dev, HACKRF_MODE_OFF);   /* may fail: the board may be gone */
+        if (dev->hackrf_conv) {
+            heap_caps_free(dev->hackrf_conv);
+            dev->hackrf_conv = NULL;
+        }
+    }
+
     if (dev->driver_obj) {
         if (dev->driver_obj->dev_hdl) {
             // Release USB interface claim, then close device.
@@ -1619,6 +1788,8 @@ int rtlsdr_reset_buffer(rtlsdr_dev_t *dev)
 {
     if (!dev)
         return -1;
+    if (dev->is_hackrf)
+        return 0;
 
     rtlsdr_write_reg(dev, USBB, USB_EPA_CTL, 0x1002, 2);
     rtlsdr_write_reg(dev, USBB, USB_EPA_CTL, 0x0000, 2);
@@ -1632,6 +1803,13 @@ int rtlsdr_stream_start(struct rtlsdr_dev *dev, adsb_stream_cb_t cb, void *ctx)
 {
     if (!dev || !dev->driver_obj)
         return -1;
+    if (dev->is_hackrf) {
+        if (!dev->hackrf_conv) return -1;
+        dev->hackrf_cb = cb;
+        dev->hackrf_cb_ctx = ctx;
+        if (hackrf_set_mode(dev, HACKRF_MODE_RECEIVE) != 0) return -1;
+        return esp_libusb_stream_start(dev->driver_obj, HACKRF_EP_RX, hackrf_stream_cb, dev);
+    }
     return esp_libusb_stream_start(dev->driver_obj, 0x81, cb, ctx);
 }
 
@@ -1645,6 +1823,8 @@ void rtlsdr_stream_stop(struct rtlsdr_dev *dev)
 {
     if (dev && dev->driver_obj)
         esp_libusb_stream_stop(dev->driver_obj);
+    if (dev && dev->is_hackrf && dev->driver_obj)
+        hackrf_set_mode(dev, HACKRF_MODE_OFF);
 }
 
 int rtlsdr_read_sync(rtlsdr_dev_t *dev, void *buf, int len, int *n_read)
@@ -2025,5 +2205,13 @@ int rtlsdr_set_bias_tee_gpio(rtlsdr_dev_t *dev, int gpio, int on)
 
 int rtlsdr_set_bias_tee(rtlsdr_dev_t *dev, int on)
 {
+    if (dev && dev->is_hackrf) {
+        /* The HackRF's antenna port power (3.3 V) stays off: the saved bias-T
+         * setting was chosen for an RTL-SDR and whatever was on its input
+         * (an LNA), not for what is on the HackRF's. Switching it on would
+         * need its own, explicit setting. */
+        if (on) ESP_LOGW("HACKRF", "bias-T setting is on: HackRF antenna power left OFF (not switched by that setting)");
+        return hackrf_out(dev, HACKRF_REQ_ANTENNA_ENABLE, 0, 0, NULL, 0) == 0 ? 0 : -1;
+    }
     return rtlsdr_set_bias_tee_gpio(dev, 0, on);
 }

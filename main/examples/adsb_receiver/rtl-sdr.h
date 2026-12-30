@@ -148,7 +148,8 @@ extern "C"
         RTLSDR_TUNER_FC0013,
         RTLSDR_TUNER_FC2580,
         RTLSDR_TUNER_R820T,
-        RTLSDR_TUNER_R828D
+        RTLSDR_TUNER_R828D,
+        RTLSDR_TUNER_HACKRF   /* not an RTL-SDR: a HackRF behind the same calls (hackrf_proto.h) */
     };
 
     /*!
