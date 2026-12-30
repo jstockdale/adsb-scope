@@ -278,6 +278,10 @@ static void print_status(void)
     adsb_sdr_get_state(&st);
     uint32_t starved = 0, cap = 0;
     adsb_sdr_usb_counters(&starved, &cap);
+    if (st.rate_sps == 0) {
+        printf("  Dongle:   none attached\n");
+        return;
+    }
     printf("  Dongle:   %s, %s\n", st.tuner, st.sdr_mode ? "in sdr mode (ADS-B paused)" : "on ADS-B");
     printf("  Tuned:    %lu Hz%s\n", (unsigned long)st.freq_hz,
            st.sdr_mode ? (st.freq_rc == 0 ? " (PLL locked)" : " (TUNING FAILED: PLL not locked?)") : "");
