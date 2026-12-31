@@ -44,7 +44,7 @@ decode it standalone in the field with no laptop required.
 | PSRAM | 32 MB | Ample headroom (LVGL framebuffers, aircraft DB cache, replay buffer, TZ table) | Easily holds multi-megabyte GOES HRIT / LRPT image assembly buffers and dual-dongle sample rings. |
 | USB Host | USB 2.0 High-Speed (480 Mbps raw; ~35–40 MB/s practical) | 2.4 MS/s × 2 B = **4.8 MB/s** (~12% of bus) | Bus bandwidth accommodates **two simultaneous dongles**: ~5.3 MB/s for 1090 MHz + single-ch VHF (256 ksps), or ~9.8 MB/s for 1090 MHz + full-band ACARS (2.5 MS/s). |
 | USB VBUS 5 V | Board 5 V rail / battery boost | 1× RTL-SDR ≈ 250–300 mA | **Power, not USB bandwidth, is the constraint** for dual dongles or always-on bias-T + external LNA. Must be measured on battery and USB-C power. |
-| SD card (SPI) | FAT32, mutex-serialized (`sd_io_take`) | Lightweight text/JSONL logs; boot updates config in place without FAT writes after PR #11 | GOES HRIT (~50 kB/s sustained, bursty image files) is well within SD SPI write throughput; keep writes batched to avoid FAT churn. |
+| SD card (SPI) | FAT32, 20 MHz SPI, **~1.05 MB/s** sustained write (*measured*, PR #36), mutex-serialized (`sd_io_take`) | Lightweight text/JSONL logs; boot updates config in place without FAT writes after PR #11 | GOES HRIT (~50 kB/s sustained, bursty image files) is well within the ~1.05 MB/s SPI SD ceiling; full-rate raw IQ (`sdr rec`) uses PSRAM bursts (~2.5–3 s lossless). Keep writes batched to avoid FAT churn. |
 
 ### 1.2 Dongle & tuner compatibility matrix
 
@@ -56,16 +56,15 @@ power draw) is a core deliverable alongside the code.
 | --- | --- | --- | --- | --- | --- |
 | **RTL-SDR Blog V3** | R820T2 | 24–1766 MHz | Switchable (GPIO 0) | **Validated** | Reference baseline. |
 | **RTL-SDR Blog V4 / V4 Lite** | R828D (28.8 MHz shared xtal + HF upconverter) | 0.5–1766 MHz | Switchable (GPIO 0) | **Validated** | `librtlsdr.c` detects Blog V4 USB strings and keeps 28.8 MHz xtal. |
-| **Nooelec NESDR SMArt v5** | R820T2 (0.5 ppm TCXO) | 25–1750 MHz | None | **Bench test in progress** | Same R820T2 family as V3; first Nooelec baseline row (10-min side-by-side vs V4 on unit 2). |
-| **Nooelec NESDR SMArTee v5** | R820T2 (0.5 ppm TCXO) | 25–1750 MHz | **Always-on** 4.5 V (hardware) | **Queued** | Characterize USB Host VBUS inrush/droop at enumeration and with an LNA attached; UI/console must report bias-T as hardware always-on rather than toggleable. |
+| **Nooelec NESDR SMArt v5** | R820T2 (0.5 ppm TCXO) | 25–1750 MHz | None | **Validated** | ADS-B up to 73 msg/s (100% capture), 1694.1 MHz PLL lock, lossless 3 s recording @ 2.048 MS/s, and **4 h M3b USB soak** (2 h @ 2.4 MS/s + 2 h @ 2.048 MS/s, 0 drops) through a 4-port powered USB 2.0 hub on Unit 3. |
+| **Nooelec NESDR SMArTee v5** | R820T2 (0.5 ppm TCXO) | 25–1750 MHz | **Always-on** 4.5 V (hardware) | **Queued** | Characterize USB Host VBUS inrush/droop at enumeration and with an LNA attached; firmware/UI now reports hardware always-on bias-T. |
 | **Nooelec NESDR Nano 3 (×2)** | R820T2 (0.5 ppm TCXO) | 25–1750 MHz | None | **Queued** | Target for **dual-dongle** concurrent 1090 MHz + VHF ACARS via USB hub; characterize combined 5 V draw and thermal drift. |
-| **Nooelec NESDR SMArTee XTR** | **Elonics E4000** | ~65–2300 MHz (**gap ~1100–1250 MHz**) | **Always-on** 4.5 V (hardware) | **Bring-up in progress** | Target for **GOES-18/19 HRIT (1694.1 MHz)** and **Inmarsat STD-C (1545 MHz)**. Needs driver work below before it will run. |
+| **Nooelec NESDR SMArTee XTR** | **Elonics E4000** | ~65–2300 MHz (**gap ~1100–1250 MHz**) | **Always-on** 4.5 V (hardware) | **Validated (1090 & 1694.1 MHz)** | E4000 probe, 13-step dynamic gain table, and always-on bias-T reporting merged; ADS-B baseline and **1694.1 MHz PLL lock (M3a PASS)** verified on Unit 3. GOES dish measurements (M1/M2/M4) queued. |
+| **Great Scott Gadgets HackRF One** | MAX2837 + RFFC5072 | 1–6000 MHz | Switchable 3.3 V (**forced OFF** in firmware) | **Validated (RX-only, PR #38)** | Receive-only backend by construction (no TX mode/requests; RF amp and antenna power forced off). Verified on Unit 3: 1090 MHz ADS-B (99.9% capture, ~15.5% reader CPU), 1694.1 MHz tune, 60 s soak @ 2.4 MS/s (0 drops), 2 s lossless recording. |
 
-### 1.3 What the NESDR SMArTee XTR (E4000) needs right now
+### 1.3 NESDR SMArTee XTR (E4000) bring-up status *(Phase 0 complete)*
 
-Auditing `main/examples/adsb_receiver/` shows the E4000 driver (`tuner_e4k.c`)
-is already compiled and wired into `librtlsdr.c`'s tuner dispatch table, but
-four concrete gaps block XTR bring-up:
+All four initial E4000 driver gaps identified in Draft 1.0 have now been resolved on `main` (dynamic `rtlsdr_get_tuner_gains()`, E4000 I2C probe, hardware always-on bias-T reporting, and verified 1694.1 MHz PLL lock in M3a); retained below for historical reference:
 
 1. **Tuner probe commented out (`librtlsdr.c:1446`):** Only R820T and R828D are
    probed today; an E4000 falls through to `"No supported tuner found"` and

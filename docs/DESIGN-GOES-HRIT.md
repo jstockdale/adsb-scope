@@ -4,7 +4,7 @@ Draft 1.1, 2026-12-26. Companion to [`docs/ROADMAP-SDR.md`](ROADMAP-SDR.md) and 
 
 This document specifies the complete end-to-end architecture for receiving, demodulating, decoding, storing, and serving **NOAA GOES-R Series HRIT/EMWIN** (GOES-18 West and GOES-19 East) standalone on the **LILYGO T-Display-P4** (ESP32-P4 **chip rev v1.0 @ 360 MHz**, ESP-IDF v5.4.1) using an **Elonics E4000 RTL-SDR** (`Nooelec NESDR SMArTee XTR`) + **Nooelec SAWbird+ GOES** LNA/filter + 1.7 GHz linear-polarized grid dish.
 
-> **Status & Discipline:** Design & planning phase — **no GOES firmware code** lands until current PRs and dongle bring-up wrap up. Numbers marked *measured* come from existing builds or hardware tests; hardware readings not yet collected on the GOES-West dish or ESP32-P4 are marked **`[TBD — measured]`** and indexed in [Section 8.3](#83-hardware-measurement-checklist-tbd--measured). Protocol constants not yet confirmed against a live capture are marked **`[verify on Step 0 capture]`**.
+> **Status & Discipline:** Step 0 hardware bring-up in progress — `sdr` tune/record/soak console (PR #36), GOES UI app shell (`G1`, PR #37), and RX-only HackRF One backend (PR #38) are merged on `main`, and **M3a** + **M3b** have passed on hardware. No GOES DSP firmware code lands until Step 0 captures and `harness/goes/` host tests settle the protocol constants below. Numbers marked *measured* come from existing builds or hardware tests; hardware readings not yet collected on the GOES-West dish or ESP32-P4 are marked **`[TBD — measured]`** and indexed in [Section 8.3](#83-hardware-measurement-checklist-tbd--measured). Protocol constants not yet confirmed against a live capture are marked **`[verify on Step 0 capture]`**.
 
 ---
 
@@ -412,11 +412,13 @@ Reuses `adsb-scope`'s existing 3-task lock-free USB pipeline (`sample_ring.h`, `
 | --- | --- | --- | --- |
 | **M1** | GOES-West dish SNR & Viterbi BER / `vit_avg` (SatDump + SMArTee XTR + SAWbird+ GOES; compare against NOAA 2.4–6.4 dB margin) | Reference baseline | `[TBD — measured]` |
 | **M2** | SMArTee XTR frequency offset & thermal drift at 1694.1 MHz | Within AFC pull-in (±25 kHz) | `[TBD — measured]` |
-| **M3a** | E4000 PLL lock at **1694.1 MHz** on our `librtlsdr.c` port (`E4K_SYNTH1_PLL_LOCK`) | Verified lock, no PLL error | `[TBD — measured]` |
-| **M3b** | ESP32-P4 USB Host soak at **2.400 MS/s** & **2.048 MS/s** (≥ 2 hr) | `sample_ring.dropped == 0` | `[TBD — measured]` |
+| **M3a** | E4000 PLL lock at **1694.1 MHz** on our `librtlsdr.c` port (`E4K_SYNTH1_PLL_LOCK`) | Verified lock, no PLL error | **PASS (measured, Unit 3):** E4000 (`NESDR SMArTee XTR`) and R820T (`NESDR SMArt v5`) both lock cleanly at 1694.1 MHz via `sdr tune` (PR #36); HackRF One (PR #38) also tunes 1694.1 MHz cleanly. |
+| **M3b** | ESP32-P4 USB Host soak at **2.400 MS/s** & **2.048 MS/s** (≥ 2 hr) | `sample_ring.dropped == 0` | **PASS on both rates (measured, Unit 3, `NESDR SMArt v5` via 4-port powered USB 2.0 hub, checked every 10 min):** **2.400 MS/s (2 h):** `17,280,000,000` samples, `0` gaps, `0` dropped transfers, `0` dry endpoints (DC −0.10/−0.10, RMS 0.58); **2.048 MS/s (2 h):** `14,745,600,000` samples, `0` gaps, `0` dropped transfers, `0` dry endpoints (DC −0.13/−0.13, RMS 0.57); clean automatic handback to ADS-B (`sdr adsb`, 99.8% capture). |
 | **M4** | ESP32-P4 VBUS 5 V current draw with SMArTee XTR + SAWbird+ GOES (~250–300 mA dongle + up to 180 mA bias-T LNA; USB-C & battery) | No brownout / USB reset; within 250 mA tee limit | `[TBD — measured]` |
 | **M5** | ESP32-P4 v1.0 (360 MHz) `viterbi_k7` micro-benchmark (scalar C vs PIE `int16`) at 463.5 kbit/s | Core 1 total < 75%; bit-exact vs scalar | `[TBD — measured]` |
-| **M6** | Full `goes_dsp` pipeline Core 1 % on P4 v1.0 replaying real GOES-18 IQ from SD | Zero ring drops, Core 1 < 75% | `[TBD — measured]` |
+| **M6** | Full `goes_dsp` pipeline Core 1 % on P4 v1.0 replaying real GOES-18 IQ from SD | Zero ring drops, Core 1 < 75% | `[TBD — measured]` *(note: SPI SD runs at ~1.05 MB/s below real-time IQ rate, so M6 measures `decode_busy_ms / signal_ms` + bit-exactness rather than live USB timing)* |
+
+> **Measured SPI SD throughput note (PR #36 `sdr rec` bring-up):** On the T-Display-P4, the microSD card runs on 20 MHz SPI with a sustained write ceiling of **~1.05 MB/s**. Live decoded GOES-HRIT product writes (~50 kB/s sustained) sit comfortably below that ceiling, while full-rate raw IQ captures (`4.8 MB/s` at 2.400 MS/s, `4.096 MB/s` at 2.048 MS/s) are captured lossless as PSRAM bursts (`~2.5 s` at 2.400 MS/s, `~3 s` at 2.048 MS/s) before flushing to SD. Longer Step 0 ground-truth baseband fixtures (`10–30 s`) should be recorded on a host PC / ClockworkPi SatDump rig.
 
 ---
 
