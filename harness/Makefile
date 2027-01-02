@@ -18,7 +18,8 @@
 #                 (test_ui_meshy), GOES HRIT app shell core (test_ui_goes),
 #                 the developer `sdr` command's arguments and recordings
 #                 through the sample ring (test_sdr_dev), the HackRF receive
-#                 backend's protocol arithmetic (test_hackrf),
+#                 backend's protocol arithmetic (test_hackrf), fixed-point
+#                 Q15 GOES BPSK demodulator (test_demod_bpsk),
 #                 and - against a simulated device on a
 #                 pseudo-terminal - the logger (link/check_fastlog.py, 2 min)
 #                 and the web app's own serial code (link/check_page.js,
@@ -45,7 +46,7 @@ CC     ?= gcc
 PYTHON ?= python3
 CFLAGS := -std=gnu17 -O2 -Wall
 LDLIBS := -lm
-BINS   := test_fields host_mode_s host_mode_s_plain host_mode_s_df18off host_mode_s_baseline test_fix_c test_batch test_ring sim_gain test_fmt test_link test_wifi_sup test_dm_picker test_tz test_sdr_logic test_ui_remote test_ondemand test_ui_router test_ui_model test_ui_model_tsan test_ui_adsb test_ui_meshy test_ui_goes test_emoji_pack test_sdr_dev test_hackrf sim_device
+BINS   := test_fields host_mode_s host_mode_s_plain host_mode_s_df18off host_mode_s_baseline test_fix_c test_batch test_ring sim_gain test_fmt test_link test_wifi_sup test_dm_picker test_tz test_sdr_logic test_ui_remote test_ondemand test_ui_router test_ui_model test_ui_model_tsan test_ui_adsb test_ui_meshy test_ui_goes test_emoji_pack test_sdr_dev test_hackrf test_demod_bpsk sim_device
 
 all: $(BINS)
 
@@ -205,6 +206,10 @@ test_sdr_dev: test_sdr_dev.c $(APP)/sdr_dev_core.c $(APP)/sdr_dev_core.h $(APP)/
 test_hackrf: test_hackrf.c $(APP)/hackrf_proto.c $(APP)/hackrf_proto.h
 	$(CC) $(CFLAGS) -Wextra -Werror -I$(APP) -o $@ test_hackrf.c $(APP)/hackrf_proto.c
 
+# Fixed-point Q15 BPSK demodulator (RRC + Costas + MM/Gardner TED) for GOES HRIT
+test_demod_bpsk: goes/test_demod_bpsk.c $(APP)/goes_demod.c $(APP)/goes_demod.h
+	$(CC) $(CFLAGS) -Wextra -Werror -I$(APP) -o $@ goes/test_demod_bpsk.c $(APP)/goes_demod.c $(LDLIBS)
+
 sim_device: link/sim_device.c $(APP)/console_link.c $(APP)/console_link.h
 	$(CC) $(CFLAGS) -Wextra -I$(APP) -o $@ link/sim_device.c $(APP)/console_link.c
 
@@ -235,6 +240,7 @@ check: all
 	./test_emoji_pack
 	./test_sdr_dev
 	./test_hackrf
+	./test_demod_bpsk
 	./test_ui_model
 	$(TSAN_RUN) ./test_ui_model_tsan
 	./test_ui_adsb
@@ -269,6 +275,7 @@ check-quick: all
 	./test_emoji_pack
 	./test_sdr_dev
 	./test_hackrf
+	./test_demod_bpsk
 	./test_ui_model
 	$(TSAN_RUN) ./test_ui_model_tsan
 	./test_ui_adsb
