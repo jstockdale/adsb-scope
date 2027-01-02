@@ -192,7 +192,7 @@ void transfer_read_cb(usb_transfer_t *transfer)
 
 int esp_libusb_bulk_transfer(class_driver_t *driver_obj, unsigned char endpoint, unsigned char *data, int length, int *transferred, unsigned int timeout)
 {
-    class_adsb_dev *d = driver_obj->usb;
+    class_adsb_dev *d = driver_obj ? driver_obj->usb : NULL;
     if (d == NULL || d->transfer == NULL) {
         ESP_LOGI(TAG_ADSB, "esp_libusb_bulk_transfer: no transfer allocated");
         return -1;
@@ -231,7 +231,7 @@ int esp_libusb_bulk_transfer(class_driver_t *driver_obj, unsigned char endpoint,
 
 int esp_libusb_control_transfer(class_driver_t *driver_obj, uint8_t bm_req_type, uint8_t b_request, uint16_t wValue, uint16_t wIndex, unsigned char *data, uint16_t wLength, unsigned int timeout)
 {
-    class_adsb_dev *d = driver_obj->usb;
+    class_adsb_dev *d = driver_obj ? driver_obj->usb : NULL;
     size_t sizePacket = sizeof(usb_setup_packet_t) + wLength;
 
     // Sanity check — control transfer must fit in pre-allocated buffer
@@ -258,7 +258,7 @@ int esp_libusb_control_transfer(class_driver_t *driver_obj, uint8_t bm_req_type,
 
     if (bm_req_type == CTRL_OUT)
     {
-        for (uint8_t i = 0; i < wLength; i++)
+        for (uint16_t i = 0; i < wLength; i++)
         {
             d->ctrl_transfer->data_buffer[sizeof(usb_setup_packet_t) + i] = data[i];
         }
@@ -292,7 +292,7 @@ int esp_libusb_control_transfer(class_driver_t *driver_obj, uint8_t bm_req_type,
          * worth spamming the console about on every demod read-back. */
         return -1;
     }
-    for (uint8_t i = 0; i < wLength; i++)
+    for (uint16_t i = 0; i < wLength; i++)
     {
         data[i] = d->response_buf[sizeof(usb_setup_packet_t) + i];
     }

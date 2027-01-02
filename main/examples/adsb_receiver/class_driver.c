@@ -61,26 +61,27 @@ _Static_assert(UI_ADSB_MAX_AIRCRAFT == ADSB_MAX_AIRCRAFT, "UI ADS-B snapshot cap
 #define AIRCRAFT_MAX_AGE_US   60000000LL   // 60 seconds: counted as active, listed
 #define AIRCRAFT_FORGET_US   180000000LL   // 3 minutes: removed (the scope shows aircraft this long)
 
-#define ADSB_READER_TASK_STACK  (8 * 1024)
-// The reader only moves finished USB transfers into the sample ring, and
-// has about 2 ms to do it before the endpoint runs dry (usb_stream.h). It
-// therefore runs above every application task – the decoder (3), MQTT (5),
-// audio (6) – and just below the USB host library task that hands it the
-// transfers (HOST_LIB_TASK_PRIORITY in main.cpp). Each wake-up is a 5.6 kB
-// copy, so the tasks below it lose very little.
+// While a dongle streams, class_driver_task (the one USB task) only moves
+// finished USB transfers into the sample ring, and has about 2 ms to do it
+// before the endpoint runs dry (usb_stream.h). For that time it therefore
+// runs above every application task – the decoder (3), MQTT (5), audio (6)
+// – and just below the USB host library task that hands it the transfers
+// (HOST_LIB_TASK_PRIORITY in main.cpp). Each wake-up is a 5.6 kB copy, so
+// the tasks below it lose very little.
 #define ADSB_READER_TASK_PRIO   11
 
 // ============================================================
 // ADSB reader task signaling
 // ============================================================
 
+// One task owns the USB client for as long as the host runs:
+// class_driver_task. It pumps the client's events, opens each dongle, runs
+// its sample stream (adsb_reader_session) and makes every rtlsdr_* call,
+// so no two tasks ever pump events on the one client (which corrupts the
+// heap). s_adsb_reader_task_hdl is that task while a dongle session runs,
+// NULL otherwise.
 static TaskHandle_t s_adsb_reader_task_hdl = NULL;
 static volatile bool s_adsb_reader_stop = false;
-
-// When true, class_driver_task must NOT call usb_host_client_handle_events —
-// the reader task becomes the sole USB event consumer to avoid concurrent
-// event pumping on the same client handle (which corrupts the heap).
-static volatile bool s_reader_owns_events = false;
 
 // One dongle at a time (for now): the reader task's own device, and one
 // that arrived while it was busy (behind a hub), to be taken when the first
@@ -140,7 +141,6 @@ static uint8_t pending_pop(void)
 }
 
 // Passed from event callback to the reader task
-static volatile uint8_t s_new_dev_addr = 0;
 
 // Pre-allocated demodulation magnitude buffer (allocated once in reader task)
 static uint16_t *s_mag_buf = NULL;
@@ -3830,13 +3830,17 @@ void adsb_sdr_usb_counters(uint32_t *starved, uint32_t *capture_permille)
     if (capture_permille) *capture_permille = s_usb_capture_permille;
 }
 
-static void adsb_reader_task(void *arg)
+// One dongle, from open to close, on class_driver_task (the USB task): it
+// returns when the dongle goes, the stream ends or the host shuts down.
+static void adsb_reader_session(class_driver_t *driver_obj, uint8_t dev_addr)
 {
-    class_driver_t *driver_obj = (class_driver_t *)arg;
     int r;
+    const UBaseType_t base_prio = uxTaskPriorityGet(NULL);
 
-    uint8_t dev_addr = s_new_dev_addr;
-    ESP_LOGI(TAG, "ADSB reader task started for device %d", dev_addr);
+    s_adsb_reader_stop = false;
+    s_adsb_reader_task_hdl = xTaskGetCurrentTaskHandle();
+    vTaskPrioritySet(NULL, ADSB_READER_TASK_PRIO);
+    ESP_LOGI(TAG, "ADSB reader session started for device %d", dev_addr);
     // Open and configure RTL-SDR
     r = rtlsdr_open(&rtldev, dev_addr,
         driver_obj->mux_protected.device[dev_addr].client_hdl);
@@ -4021,7 +4025,7 @@ static void adsb_reader_task(void *arg)
         int64_t  usb_win_start = esp_timer_get_time();
         uint64_t usb_win_bytes0 = s_usb_bytes_total;
         int      silent_windows = 0;
-        while (!s_adsb_reader_stop) {
+        while (!s_adsb_reader_stop && !driver_obj->mux_protected.flags.shutdown) {
             // Tuner and bias-T writes requested by other tasks: only this
             // task may talk to the device.
             if (s_sdr_op) {
@@ -4106,11 +4110,9 @@ done:
     // getting it back due to heap fragmentation.  alloc_adsb_transfer()
     // will see it's already allocated and skip on reconnect.
     sd_log_close();
-    // Release USB event pumping back to class_driver_task
-    s_reader_owns_events = false;
-    ESP_LOGI(TAG, "ADSB reader task exiting");
+    ESP_LOGI(TAG, "ADSB reader session ended");
     s_adsb_reader_task_hdl = NULL;
-    vTaskDelete(NULL);
+    vTaskPrioritySet(NULL, base_prio);
 }
 
 // ============================================================
@@ -4128,26 +4130,14 @@ static void client_event_cb(const usb_host_client_event_msg_t *event_msg, void *
         driver_obj->mux_protected.device[event_msg->new_dev.address].dev_addr = event_msg->new_dev.address;
         xSemaphoreGive(driver_obj->constant.mux_lock);
 
-        // Launch the reader task — don't block in the callback.
-        // Set the event ownership flag BEFORE creating the task so that
-        // class_driver_task sees it immediately when this callback returns,
-        // avoiding a window where both tasks pump USB events concurrently.
-        if (s_adsb_reader_task_hdl == NULL) {
-            s_new_dev_addr = event_msg->new_dev.address;
-            s_adsb_reader_stop = false;
-            s_reader_owns_events = true;
-            if (xTaskCreate(adsb_reader_task, "adsb_reader", ADSB_READER_TASK_STACK,
-                            (void *)driver_obj, ADSB_READER_TASK_PRIO,
-                            &s_adsb_reader_task_hdl) != pdPASS) {
-                // No reader: give the event pump back, or nothing handles USB events.
-                s_adsb_reader_task_hdl = NULL;
-                s_reader_owns_events = false;
-                ESP_LOGE(TAG, "could not start the reader task");
-            }
-        } else {
+        // Only note it: this runs inside usb_host_client_handle_events(),
+        // and opening the device pumps events itself. class_driver_task
+        // opens it from the queue when no dongle is in use.
+        if (refused_has(event_msg->new_dev.address)) break;   // known not to be an SDR
+        pending_push(event_msg->new_dev.address);
+        if (s_adsb_reader_task_hdl != NULL) {
             // A second dongle (behind a hub): one at a time for now. It is
             // taken when the one in use goes away.
-            pending_push(event_msg->new_dev.address);
             ESP_LOGW(TAG, "USB device %u connected while another is being used: waiting (one dongle at a time)",
                      (unsigned)event_msg->new_dev.address);
         }
@@ -4325,37 +4315,19 @@ void class_driver_task(void *arg)
             xSemaphoreGive(driver_obj.constant.mux_lock);
         } else if (driver_obj.mux_protected.flags.shutdown) {
             break;
-        } else if (s_adsb_reader_task_hdl == NULL && s_pending_n > 0) {
-            // No dongle in use (it went, or the last device tried was not
-            // one): try the next that was waiting.
-            s_new_dev_addr = pending_pop();
-            ESP_LOGI(TAG, "taking the waiting USB device %u", (unsigned)s_new_dev_addr);
-            s_adsb_reader_stop = false;
-            s_reader_owns_events = true;
-            if (xTaskCreate(adsb_reader_task, "adsb_reader", ADSB_READER_TASK_STACK,
-                            (void *)&driver_obj, ADSB_READER_TASK_PRIO,
-                            &s_adsb_reader_task_hdl) != pdPASS) {
-                s_adsb_reader_task_hdl = NULL;
-                s_reader_owns_events = false;
-                ESP_LOGE(TAG, "could not start the reader task");
-            }
-        } else if (s_reader_owns_events) {
-            // Reader task is pumping USB events via bulk/control transfers.
-            // We must NOT call usb_host_client_handle_events concurrently.
-            vTaskDelay(pdMS_TO_TICKS(100));
+        } else if (s_pending_n > 0) {
+            // No dongle in use (none yet, it went, or the last device tried
+            // was not one): open the next that is waiting, and run it here
+            // until it goes. Its session pumps this client's events.
+            const uint8_t addr = pending_pop();
+            ESP_LOGI(TAG, "taking USB device %u", (unsigned)addr);
+            adsb_reader_session(&driver_obj, addr);
         } else {
             // Use timeout instead of portMAX_DELAY so we stay responsive
             // to device reconnection events (USB host lib may need periodic
             // pumping to complete device enumeration after hot-plug).
             usb_host_client_handle_events(class_driver_client_hdl, pdMS_TO_TICKS(500));
         }
-    }
-
-    // If reader task is still running, signal it to stop and wait
-    if (s_adsb_reader_task_hdl != NULL) {
-        s_adsb_reader_stop = true;
-        for (int i = 0; i < 50 && s_adsb_reader_task_hdl != NULL; i++)
-            vTaskDelay(pdMS_TO_TICKS(100));
     }
 
     ESP_LOGI(TAG, "Deregistering Class Client");
