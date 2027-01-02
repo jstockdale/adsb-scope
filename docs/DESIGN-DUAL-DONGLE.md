@@ -44,9 +44,27 @@ host runs. It submits and resubmits the bulk transfers of every streaming
 slot, and each completion callback finds its slot through
 `transfer->context`. The callback does what the reader does today: stamp
 the time and push the buffer into that slot's sample ring (the ADS-B ring,
-the `sdr` job's ring, or a GOES ring). Control transfers from another task
-(tuning, gain) already wait on completion flags; those flags move into the
-per-device struct, so two dongles' control transfers don't share a flag.
+the `sdr` job's ring, or a GOES ring).
+
+Control transfers today pump `usb_host_client_handle_events()` on the
+caller's thread while they wait (`esp_libusb_control_transfer()`). So
+**every `rtlsdr_*` call (open, close, tune, gain, bias-T) runs on the USB
+task**, as requests the way `sdr_apply_now()` already works; no other task
+calls into `esp_libusb.c`. While one slot's control transfer waits, its
+event pumping keeps the other slot's bulk completions flowing. The
+completion flags (`is_done`, `is_success`, `stall_detected`) move into the
+per-device struct. Within that one task:
+
+- `NEW_DEV` in the client event callback only queues the address; the
+  open happens later in the task's loop, never inside the callback (which
+  would recurse into `usb_host_client_handle_events()`).
+- `esp_libusb_recover_stall()` already pumps events for its 50 ms instead
+  of `vTaskDelay()` when a stream runs; with two slots the test becomes
+  "any slot streaming", so one dongle's EP0 stall cannot starve the other
+  (3 transfers at 2.4 MS/s hold about 3.5 ms of samples).
+- `transfer->context` is set to `&driver_obj` today (the address of a
+  parameter; nothing reads it yet). It becomes the slot's
+  `class_adsb_dev *`, which is how completions find their slot.
 
 This is close to the reader task's loop today, so the change is mostly
 moving state into a struct. The per-slot work that is not in a callback
@@ -58,7 +76,7 @@ as `sdr_apply_now()` does now.
 | Resource | One dongle | Two dongles | Note |
 | --- | --- | --- | --- |
 | USB bandwidth | 4.8 MB/s (2.4 MS/s) | 9.6 MB/s worst case | HS hub, both devices HS: no transaction translator involved. Well under the ~35–40 MB/s practical. |
-| Internal DMA RAM | 3 × 5632 B + 1 kB control ≈ 18 kB | ≈ 36 kB | The second slot's transfers come from a second early reservation. If that is too much, a slow second dongle (ACARS at 256 ksps) can use 2 × 4 kB. |
+| Internal DMA RAM | 3 × 5632 B + 1 kB control + alignment ≈ 18–19 kB | ≈ 38 kB | Both slots' control and stream transfers are allocated at boot from one early reservation (about 40 kB, in place of today's 20 kB) and kept across unplug and replug, as slot 0's are today. Nothing is allocated from a fragmented heap at hot-plug. `response_buf` is not DMA and moves to PSRAM. If 40 kB is too much, a slow second role (ACARS at 256 ksps) can use 2 × 4 kB. |
 | PSRAM rings | ADS-B ring (existing) | + the second role's ring | Plenty (32 MB). |
 | CPU (USB callbacks) | RTL 9%, HackRF 15.5% | ≈ 18–25% of core 0 | Measured per dongle on unit 3. The ADS-B decoder stays on core 1. |
 | Host channels | 2 pipes (EP0 + bulk IN) | 4 + the hub's interrupt pipe | The P4's DWC host has enough channels. |
@@ -71,6 +89,9 @@ Each slot has a role: `adsb`, `sdr` (the developer job), later `goes`,
 
 1. A role saved in settings for that dongle's USB serial string (the
    NESDR and the XTR have distinct serials; HackRF has its serial number).
+   Stock dongles often share a default serial (`00000001`). When two
+   attached dongles have the same serial, saved roles are not applied to
+   either, they fall back to plug order, and `sdr list` says so.
 2. Otherwise the first dongle to enumerate takes `adsb`, and the second is
    left idle and listed (`sdr list`) until asked for. Idle means opened,
    not streaming.
@@ -88,7 +109,9 @@ queue from #40 still takes a third dongle when a slot frees.
 We cannot measure VBUS current from firmware. The hub's descriptor says
 whether it is self-powered (PR #40 logs it). Policy:
 
-- Behind a self-powered hub: allow two streaming slots.
+- Behind a self-powered hub: allow two streaming slots. Some cheap
+  bus-powered hubs report themselves self-powered, so this is a heuristic,
+  and the override below exists for both directions.
 - Directly on the board, or behind a bus-powered hub: allow the second
   slot to open, but only stream it after a console/Settings override, and
   say why in the status.
