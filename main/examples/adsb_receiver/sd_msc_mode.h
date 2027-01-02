@@ -178,7 +178,7 @@ static inline void sd_msc_exit(void) {
 
     // ── Step 5: Restart RTL-SDR USB host ──
     // Reinstalls USB host library (reclaims PHY) and class driver.
-    // adsb_reader_task will be spawned when the RTL-SDR device reconnects.
+    // class_driver_task opens the RTL-SDR again when it reconnects.
     ESP_LOGI(MSC_TAG, "Restarting RTL-SDR USB host...");
     rtlsdr_adsb_restart();
 

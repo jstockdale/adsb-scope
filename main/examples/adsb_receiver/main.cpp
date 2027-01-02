@@ -4015,7 +4015,7 @@ extern "C" void rtlsdr_adsb_start(void)
     ulTaskNotifyTake(false, 1000);
 
     // Pre-allocate USB transfer buffers NOW while internal RAM is still
-    // contiguous.  The class_driver_task + adsb_reader_task + rtlsdr_open()
+    // contiguous.  class_driver_task and its rtlsdr_open()
     // will fragment memory before they get around to allocating.
     // init_adsb_dev() is idempotent — if already called, rtlsdr_open() skips it.
     printf("[MEM] before USB transfer pre-alloc: internal=%u\n",
@@ -4048,7 +4048,7 @@ extern "C" void rtlsdr_adsb_start(void)
  *
  * Lifecycle:
  *   1. class_driver_client_deregister() signals shutdown + ACTION_CLOSE_DEV
- *   2. class_driver_task: closes devices → stops adsb_reader → deregisters client → suspends
+ *   2. class_driver_task: ends its dongle session (stream, decoder, close) → closes devices → deregisters client → suspends
  *   3. usb_host_lib_task: sees NO_CLIENTS → usb_host_uninstall() → suspends
  *   4. We delete the suspended tasks and clear handles
  *
@@ -4068,7 +4068,7 @@ void rtlsdr_adsb_stop(void)
     class_driver_client_deregister();
 
     // Step 2: Wait for class_driver_task to suspend.
-    // It will: process CLOSE_DEV → stop adsb_reader → deregister client → suspend.
+    // It will: end its dongle session → process CLOSE_DEV → deregister client → suspend.
     if (s_class_driver_task_hdl) {
         ESP_LOGI(TAG, "Waiting for class driver to shut down...");
         for (int i = 0; i < 100; i++) {  // 10s timeout
@@ -4134,7 +4134,7 @@ void rtlsdr_adsb_restart(void)
     // init_adsb_dev() is a no-op — adsbdev + transfers still allocated
     init_adsb_dev();
 
-    // Recreate class driver task — registers client, spawns adsb_reader on device connect
+    // Recreate class driver task — registers client, opens the dongle when it connects
     ok = xTaskCreateWithCaps(class_driver_task, "class",
                              16 * 1024, NULL, CLASS_TASK_PRIORITY,
                              &s_class_driver_task_hdl, MALLOC_CAP_SPIRAM);
