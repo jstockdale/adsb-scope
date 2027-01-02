@@ -1560,6 +1560,14 @@ int rtlsdr_open(rtlsdr_dev_t **out_dev, uint8_t index, usb_host_client_handle_t 
     }
     dev->driver_obj = driver_obj;
     init_adsb_dev();
+    driver_obj->usb = esp_libusb_slot(0);
+    if (driver_obj->usb == NULL) {
+        ESP_LOGE(TAG_ADSB, "USB device %u: no transfer slot", (unsigned)index);
+        usb_host_device_close(driver_obj->client_hdl, driver_obj->dev_hdl);
+        free(driver_obj);
+        free(dev);
+        return -ENOMEM;
+    }
 
     /* A HackRF answers none of the RTL2832 requests below: take it by its
      * USB IDs before the first one (hackrf_proto.h). */
