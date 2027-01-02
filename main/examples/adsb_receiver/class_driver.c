@@ -108,6 +108,19 @@ static void refused_add(uint8_t addr)
     if (s_refused_n < REFUSED_DEV_MAX) s_refused_devs[s_refused_n++] = addr;
 }
 
+// The device at this address was refused, but a new one has enumerated
+// there since: a device that is never opened sends no DEV_GONE, so its
+// address can come back as another device.
+static void refused_remove(uint8_t addr)
+{
+    for (int i = 0; i < s_refused_n; i++) {
+        if (s_refused_devs[i] != addr) continue;
+        for (int j = i + 1; j < s_refused_n; j++) s_refused_devs[j - 1] = s_refused_devs[j];
+        s_refused_n--;
+        return;
+    }
+}
+
 static bool refused_has(uint8_t addr)
 {
     for (int i = 0; i < s_refused_n; i++)
@@ -4133,7 +4146,9 @@ static void client_event_cb(const usb_host_client_event_msg_t *event_msg, void *
         // Only note it: this runs inside usb_host_client_handle_events(),
         // and opening the device pumps events itself. class_driver_task
         // opens it from the queue when no dongle is in use.
-        if (refused_has(event_msg->new_dev.address)) break;   // known not to be an SDR
+        // NEW_DEV comes once per enumeration, so a refusal noted for this
+        // address belonged to a device that has gone: try this one afresh.
+        refused_remove(event_msg->new_dev.address);
         pending_push(event_msg->new_dev.address);
         if (s_adsb_reader_task_hdl != NULL) {
             // A second dongle (behind a hub): one at a time for now. It is
@@ -4269,7 +4284,8 @@ static void class_driver_device_handle(usb_device_t *device_obj)
 
 void class_driver_task(void *arg)
 {
-    s_refused_n = 0;      // a new USB host: every device enumerates again
+    s_refused_n = 0;      // a new USB host: every device enumerates again,
+    s_pending_n = 0;      // so nothing from the last one is kept
     class_driver_t driver_obj = {0};
     usb_host_client_handle_t class_driver_client_hdl = NULL;
 
@@ -4347,6 +4363,7 @@ void class_driver_client_deregister(void)
     }
     s_driver_obj->mux_protected.flags.shutdown = 1;
     xSemaphoreGive(s_driver_obj->constant.mux_lock);
+    s_adsb_reader_stop = true;   // a running session ends at its next poll (volatile, unlike the bitfield)
     ESP_ERROR_CHECK(usb_host_client_unblock(s_driver_obj->constant.client_hdl));
 }
 
