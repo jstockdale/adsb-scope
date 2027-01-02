@@ -46,4 +46,5 @@ harness/test_ui_model_tsan
 harness/test_ui_adsb
 harness/test_ui_meshy
 harness/test_ui_goes
+harness/test_viterbi
 /dependencies.lock
