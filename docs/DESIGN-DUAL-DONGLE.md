@@ -144,6 +144,13 @@ Each step is a PR that is device-tested before it merges.
 | **3d** | Roles saved by serial, power policy, status bar and Settings. | Replug in either order gives the saved roles; bus-powered case refuses to stream the second slot without the override. |
 | **3e** | GOES / ACARS consumers plug into a slot role. | With the GOES DSP from `harness/goes/`. |
 
+**CPU placement for 3e.** The Mode-S decoder takes about 55% of core 1
+(unit 3, live traffic). DESIGN-GOES-HRIT budgets core 1 < 75% for the GOES
+DSP alone (demod + Viterbi + RS). Both at once do not fit on core 1, so
+3e either puts the GOES chain on core 0 (next to USB, LVGL and Wi-Fi,
+after M6 measures its real cost on the P4), or lightens ADS-B decoding
+while GOES runs. ACARS at 256 ksps is small enough for either core.
+
 Host tests: the slot assignment and role rules are pure C (like
 `sdr_dev_core.c`) and get a `harness/` test covering plug order, unplug,
 saved roles, the queue, and the power policy.
